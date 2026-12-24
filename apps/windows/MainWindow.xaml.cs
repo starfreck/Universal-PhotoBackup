@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -205,6 +206,22 @@ public sealed partial class MainWindow : Window
                 Message = "On iPhone, open Settings -> Apps -> Photos -> Transfer to Mac or PC -> Keep Originals to avoid on-device JPEG conversion."
             };
 
+            var aboutRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(0, 6, 0, 0) };
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.svg");
+            if (File.Exists(iconPath))
+            {
+                aboutRow.Children.Add(new Image
+                {
+                    Source = new SvgImageSource(new Uri(iconPath)),
+                    Width = 48,
+                    Height = 48
+                });
+            }
+            var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.0 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutRow.Children.Add(aboutText);
+
             var panel = new StackPanel { Spacing = 8 };
             panel.Children.Add(folderBtn);
             panel.Children.Add(autoSw);
@@ -212,6 +229,7 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(aaeSw);
             panel.Children.Add(pruneSw);
             panel.Children.Add(tipBanner);
+            panel.Children.Add(aboutRow);
 
             var dlg = new ContentDialog
             {

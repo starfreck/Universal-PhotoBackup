@@ -18,6 +18,13 @@ qt_add_resources(universal-photobackup-kde "qml"
         src/Main.qml
 )
 
+qt_add_resources(universal-photobackup-kde "assets"
+    PREFIX "/"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/icon.svg"
+)
+
 target_link_libraries(universal-photobackup-kde PRIVATE
     Qt6::Core
     Qt6::Gui

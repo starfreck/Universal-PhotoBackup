@@ -118,6 +118,22 @@ Kirigami.ApplicationWindow {
                 text: "Settings → Photos → Transfer to Mac or PC → Keep Originals"
                 opacity: 0.75
             }
+            RowLayout {
+                Kirigami.FormData.label: "About:"
+                spacing: Kirigami.Units.largeSpacing
+                Image {
+                    source: "qrc:/assets/icon.svg"
+                    Layout.preferredWidth: 56
+                    Layout.preferredHeight: 56
+                    sourceSize: Qt.size(56, 56)
+                    fillMode: Image.PreserveAspectFit
+                }
+                ColumnLayout {
+                    spacing: 2
+                    Controls.Label { text: "Universal PhotoBackup"; font.bold: true }
+                    Controls.Label { text: "Version 0.1.0 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
+                }
+            }
         }
     }
 

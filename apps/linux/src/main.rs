@@ -528,6 +528,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Universal PhotoBackup")
+        .icon_name("universal-photobackup-gnome")
         .default_width(1100)
         .default_height(740)
         .content(&split)
@@ -1142,7 +1143,58 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
     safety_group.add(&cache_row);
     general_page.add(&safety_group);
 
+    let about_page = adw::PreferencesPage::builder()
+        .title("About")
+        .icon_name("help-about-symbolic")
+        .build();
+    let about_group = adw::PreferencesGroup::new();
+    let about_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(10)
+        .halign(gtk4::Align::Center)
+        .margin_top(16)
+        .margin_bottom(16)
+        .build();
+    let app_icon = if let Ok(tex) = gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_static(include_bytes!(
+        "../../../assets/icon.svg"
+    ))) {
+        gtk4::Image::builder()
+            .paintable(&tex)
+            .pixel_size(84)
+            .build()
+    } else {
+        gtk4::Image::builder()
+            .icon_name("universal-photobackup-gnome")
+            .pixel_size(84)
+            .build()
+    };
+    about_box.append(&app_icon);
+    about_box.append(
+        &gtk4::Label::builder()
+            .label("Universal PhotoBackup")
+            .css_classes(["title-2"])
+            .build(),
+    );
+    about_box.append(
+        &gtk4::Label::builder()
+            .label("Version 0.1.0")
+            .css_classes(["caption", "dim-label"])
+            .build(),
+    );
+    about_box.append(
+        &gtk4::Label::builder()
+            .label("Fast, memory-safe incremental raw photo & video backup powered by Rust, idevice AFC, and BLAKE3.")
+            .wrap(true)
+            .justify(gtk4::Justification::Center)
+            .max_width_chars(44)
+            .css_classes(["dim-label"])
+            .build(),
+    );
+    about_group.add(&about_box);
+    about_page.add(&about_group);
+
     dialog.add(&devices_page);
     dialog.add(&general_page);
+    dialog.add(&about_page);
     dialog.present(Some(parent));
 }

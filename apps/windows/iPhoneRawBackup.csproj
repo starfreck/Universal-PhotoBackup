@@ -15,6 +15,8 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.240923002" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="..\..\assets\icon.svg" Link="Assets\icon.svg" />
+    <Content Include="..\..\assets\icon.svg" Link="Assets\icon.svg">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 </Project>
