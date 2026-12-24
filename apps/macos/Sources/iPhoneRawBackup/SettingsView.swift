@@ -127,9 +127,10 @@ struct SettingsView: View {
     private var aboutTab: some View {
         VStack(spacing: 12) {
             Spacer()
-            Image(systemName: "photo.stack.fill")
-                .font(.system(size: 44))
-                .foregroundStyle(.tint)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 84, height: 84)
             Text("Universal PhotoBackup")
                 .font(.title2.weight(.semibold))
             Text("Version 0.1.0")
