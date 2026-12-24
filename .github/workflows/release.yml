@@ -71,7 +71,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libgtk-4-dev libadwaita-1-dev cmake qt6-base-dev qt6-declarative-dev \
-            qml6-module-org-kde-kirigami qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-org-kde-kirigami qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs \
             rpm ruby ruby-dev build-essential libfuse2 usbmuxd
           sudo gem install fpm --no-document
           curl -fsSL -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage

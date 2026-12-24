@@ -38,8 +38,8 @@
                 </Grid.RowDefinitions>
 
                 <CommandBar DefaultLabelPosition="Right" Background="Transparent">
-                    <AppBarButton Icon="OpenFolder" Label="Import" Click="OnImportClick" />
-                    <AppBarButton Icon="Shield" Label="Verify" Click="OnVerifyClick" />
+                    <AppBarButton Icon="Folder" Label="Import" Click="OnImportClick" />
+                    <AppBarButton Icon="ProtectedDocument" Label="Verify" Click="OnVerifyClick" />
                     <AppBarButton Icon="Refresh" Label="Scan" Click="OnScanClick" />
                     <AppBarButton x:Name="BackupBtn" Icon="Play" Label="Start Backup" Click="OnBackupClick" />
                     <CommandBar.SecondaryCommands>

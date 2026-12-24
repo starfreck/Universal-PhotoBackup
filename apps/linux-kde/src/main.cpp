@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
     WorkerBridge bridge;
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("bridge", &bridge);
-    engine.loadFromModule("UniversalPhotoBackup", "Main");
+    engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
     if (engine.rootObjects().isEmpty()) return 1;
     return app.exec();
 }

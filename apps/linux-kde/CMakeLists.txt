@@ -11,10 +11,10 @@ qt_add_executable(universal-photobackup-kde
     src/main.cpp
 )
 
-qt_add_qml_module(universal-photobackup-kde
-    URI UniversalPhotoBackup
-    VERSION 1.0
-    QML_FILES
+qt_add_resources(universal-photobackup-kde "qml"
+    PREFIX "/"
+    BASE "src"
+    FILES
         src/Main.qml
 )
 
