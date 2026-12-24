@@ -46,6 +46,75 @@ pub fn is_supported_media(file_name: &str, filter: MediaFilter) -> bool {
     }
 }
 
+/// Returns free bytes available on the filesystem containing `path`.
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let check = if path.exists() {
+            path
+        } else {
+            path.parent().filter(|p| p.exists())?
+        };
+        let c_path = CString::new(check.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let check = if path.exists() {
+            path
+        } else {
+            path.parent().filter(|p| p.exists())?
+        };
+        let wide: Vec<u16> = check.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_avail)
+    }
+}
+
+/// Formats `original` with an opt-in `YYYY-MM-DD_` capture date prefix in flat storage.
+pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
+    if original.len() >= 11
+        && original.as_bytes()[4] == b'-'
+        && original.as_bytes()[7] == b'-'
+        && original.as_bytes()[10] == b'_'
+    {
+        return original.to_string();
+    }
+    let days = mtime_secs.div_euclid(86_400);
+    // Howard Hinnant civil-from-days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}_{original}")
+}
+
 /// Computes a non-colliding flat destination filename inside `backup_dir`.
 pub fn resolve_dest_filename(
     backup_dir: &Path,
@@ -159,7 +228,12 @@ where
         }
 
         tmp_file.sync_all().await?;
-        drop(tmp_file);
+        let std_file = tmp_file.into_std().await;
+        if mtime_secs > 0 {
+            let captured = UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs as u64);
+            let _ = std_file.set_modified(captured);
+        }
+        drop(std_file);
 
         let dest_name = resolve_dest_filename(backup_dir, desired_name, &blake3_hex, mtime_secs);
         let dest_path = backup_dir.join(&dest_name);
@@ -252,6 +326,25 @@ pub async fn run_backup<S, E>(
     backup_dir: &Path,
     filter: MediaFilter,
     cancel: Arc<AtomicBool>,
+    emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    S: MediaSource + ?Sized,
+    E: FnMut(WorkerEvent),
+{
+    run_backup_with_options(source, udid, backup_dir, filter, None, false, cancel, emit).await
+}
+
+/// Incremental flat backup with optional selective path filter and `YYYY-MM-DD_` prefix naming.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_backup_with_options<S, E>(
+    source: &S,
+    udid: &str,
+    backup_dir: &Path,
+    filter: MediaFilter,
+    only_remote_paths: Option<&HashSet<String>>,
+    date_prefix: bool,
+    cancel: Arc<AtomicBool>,
     mut emit: E,
 ) -> Result<(usize, usize, usize), BackupError>
 where
@@ -265,6 +358,22 @@ where
     let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
     index.upsert_dir_cache(&updated_dirs)?;
 
+    let pending_bytes: u64 = remote_files
+        .iter()
+        .filter(|rf| only_remote_paths.is_none_or(|set| set.contains(&rf.remote_path)))
+        .filter(|rf| is_already_backed_up(rf, &known, backup_dir).is_none())
+        .map(|rf| rf.size)
+        .sum();
+    if let Some(free) = available_disk_bytes(backup_dir)
+        && pending_bytes > free
+    {
+        return Err(BackupError::Device(format!(
+            "insufficient free disk space: need {:.1} MB, {:.1} MB available",
+            pending_bytes as f64 / (1024.0 * 1024.0),
+            free as f64 / (1024.0 * 1024.0),
+        )));
+    }
+
     let mut copied_count = 0usize;
     let mut skipped_count = 0usize;
     let mut failed_count = 0usize;
@@ -277,6 +386,11 @@ where
     for rf in remote_files {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if let Some(only) = only_remote_paths
+            && !only.contains(&rf.remote_path)
+        {
+            continue;
         }
 
         if is_already_backed_up(&rf, &known, backup_dir).is_some() {
@@ -297,7 +411,11 @@ where
         };
 
         let remote_path_clone = rf.remote_path.clone();
-        let file_name_clone = rf.file_name.clone();
+        let desired_name = if date_prefix {
+            format_date_prefix(rf.mtime_secs, &rf.file_name)
+        } else {
+            rf.file_name.clone()
+        };
         let total_bytes = rf.size;
         let udid_str = udid.to_string();
 
@@ -306,7 +424,7 @@ where
             backup_dir,
             &meta_dir,
             udid,
-            &rf.file_name,
+            &desired_name,
             rf.mtime_secs,
             |hash| {
                 known_hashes
@@ -318,7 +436,7 @@ where
                 emit(WorkerEvent::FileProgress {
                     udid: udid_str.clone(),
                     remote_path: remote_path_clone.clone(),
-                    dest_name: file_name_clone.clone(),
+                    dest_name: desired_name.clone(),
                     bytes_written,
                     total_bytes,
                 });
@@ -582,6 +700,23 @@ pub async fn import_existing_backup<E>(
     source_dir: &Path,
     filter: MediaFilter,
     cancel: Arc<AtomicBool>,
+    emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    import_existing_backup_with_options(udid, backup_dir, source_dir, filter, false, cancel, emit)
+        .await
+}
+
+/// Imports manually backed-up photos with optional `YYYY-MM-DD_` flat filename prefix.
+pub async fn import_existing_backup_with_options<E>(
+    udid: &str,
+    backup_dir: &Path,
+    source_dir: &Path,
+    filter: MediaFilter,
+    date_prefix: bool,
+    cancel: Arc<AtomicBool>,
     mut emit: E,
 ) -> Result<(usize, usize, usize), BackupError>
 where
@@ -673,7 +808,11 @@ where
             }
         };
 
-        let file_name_clone = rf.file_name.clone();
+        let desired_name = if date_prefix {
+            format_date_prefix(rf.mtime_secs, &rf.file_name)
+        } else {
+            rf.file_name.clone()
+        };
         let udid_str = udid.to_string();
         let total_bytes = rf.size;
 
@@ -682,7 +821,7 @@ where
             backup_dir,
             &meta_dir,
             udid,
-            &rf.file_name,
+            &desired_name,
             rf.mtime_secs,
             |hash| {
                 known_hashes
@@ -694,7 +833,7 @@ where
                 emit(WorkerEvent::FileProgress {
                     udid: udid_str.clone(),
                     remote_path: remote_key.clone(),
-                    dest_name: file_name_clone.clone(),
+                    dest_name: desired_name.clone(),
                     bytes_written,
                     total_bytes,
                 });

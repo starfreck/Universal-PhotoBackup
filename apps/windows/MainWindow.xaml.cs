@@ -1,6 +1,7 @@
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System;
@@ -80,6 +81,7 @@ public sealed class DeviceConfigModel
     public bool include_videos { get; set; } = true;
     public bool include_aae { get; set; }
     public bool prune_orphan_aae { get; set; } = true;
+    public bool date_prefix { get; set; }
 }
 
 public sealed partial class MainWindow : Window
@@ -96,10 +98,12 @@ public sealed partial class MainWindow : Window
     private bool _isVerifying;
     private double _completedBytes;
     private double _totalPendingBytes;
+    private readonly Stopwatch _transferWatch = new();
     private bool _autoBackup;
     private bool _includeVideos = true;
     private bool _includeAae;
     private bool _pruneOrphanAae = true;
+    private bool _datePrefix;
     private readonly List<MediaItemView> _items = new();
     private List<MediaItemView> _filtered = new();
     private readonly HashSet<string> _requestedThumbs = new();
@@ -145,6 +149,7 @@ public sealed partial class MainWindow : Window
                 include_videos = _includeVideos,
                 include_aae = _includeAae,
                 prune_orphan_aae = _pruneOrphanAae,
+                date_prefix = _datePrefix,
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
@@ -159,6 +164,7 @@ public sealed partial class MainWindow : Window
             _includeVideos = cfg.include_videos;
             _includeAae = cfg.include_aae;
             _pruneOrphanAae = cfg.prune_orphan_aae;
+            _datePrefix = cfg.date_prefix;
         }
         else
         {
@@ -167,6 +173,7 @@ public sealed partial class MainWindow : Window
             _includeVideos = true;
             _includeAae = false;
             _pruneOrphanAae = true;
+            _datePrefix = false;
         }
     }
 
@@ -237,7 +244,10 @@ public sealed partial class MainWindow : Window
                 _items.Add(new MediaItemView(remotePath, name, ext, size, mtime, status, destName));
             }
             _totalPendingBytes = root.TryGetProperty("total_pending_bytes", out var tpb) ? tpb.GetDouble() : 0;
-            StatusText.Text = $"{root.GetProperty("total_files").GetInt32()} items • {root.GetProperty("pending_files").GetInt32()} pending";
+            var freeStr = root.TryGetProperty("free_space_bytes", out var fsb) && fsb.ValueKind == JsonValueKind.Number
+                ? $" • {fsb.GetDouble() / (1024 * 1024 * 1024):F1} GB free"
+                : "";
+            StatusText.Text = $"{root.GetProperty("total_files").GetInt32()} items • {root.GetProperty("pending_files").GetInt32()} pending{freeStr}";
             RefreshViews();
             RequestMissingThumbnails();
         }
@@ -266,11 +276,22 @@ public sealed partial class MainWindow : Window
             }
             else
             {
+                var done = _completedBytes + written;
                 if (_totalPendingBytes > 0)
                 {
-                    BackupProgress.Value = Math.Min(1.0, (_completedBytes + written) / _totalPendingBytes);
+                    BackupProgress.Value = Math.Min(1.0, done / _totalPendingBytes);
                 }
-                StatusText.Text = $"Backing up {destName}...";
+                var speedSuffix = "";
+                var secs = _transferWatch.Elapsed.TotalSeconds;
+                if (secs > 0.25 && done > 0)
+                {
+                    var bps = done / secs;
+                    var mbps = bps / (1024 * 1024);
+                    speedSuffix = _totalPendingBytes > done && bps > 0
+                        ? $" • {mbps:F1} MB/s • ~{(long)((_totalPendingBytes - done) / bps)}s left"
+                        : $" • {mbps:F1} MB/s";
+                }
+                StatusText.Text = $"Backing up {destName}{speedSuffix}";
             }
         }
         else if (type == "file_completed")
@@ -357,9 +378,20 @@ public sealed partial class MainWindow : Window
     private void OnFilterChanged(object sender, SelectionChangedEventArgs e) => RefreshViews();
     private void OnSearchChanged(object sender, TextChangedEventArgs e) => RefreshViews();
 
+    private void OnFocusSearch(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        SearchBox.Focus(FocusState.Programmatic);
+        args.Handled = true;
+    }
+
     private void OnPhotoSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var idx = LayoutToggle.IsChecked == true ? PhotoTable.SelectedIndex : PhotoGrid.SelectedIndex;
+        var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;
+        var count = listControl.SelectedItems.Count;
+        BackupSelectedBtn.Visibility = count > 0 && !_isRunning ? Visibility.Visible : Visibility.Collapsed;
+        if (count > 0) BackupSelectedBtn.Label = $"Back Up Selected ({count})";
+
+        var idx = listControl.SelectedIndex;
         if (idx >= 0 && idx < _filtered.Count)
         {
             _selectedItem = _filtered[idx];
@@ -450,6 +482,7 @@ public sealed partial class MainWindow : Window
             var vidSw = new ToggleSwitch { Header = "Include Videos (.MOV / .MP4)", IsOn = _includeVideos };
             var aaeSw = new ToggleSwitch { Header = "Include .AAE Edit Sidecars", IsOn = _includeAae };
             var pruneSw = new ToggleSwitch { Header = "Auto-Prune Orphan .AAE Files", IsOn = _pruneOrphanAae };
+            var dateSw = new ToggleSwitch { Header = "Prefix Filenames with Date (YYYY-MM-DD_)", IsOn = _datePrefix };
             var folderBtn = new Button { Content = string.IsNullOrEmpty(_backupDir) ? "Choose Locked Folder..." : _backupDir };
             folderBtn.Click += async (_, _) =>
             {
@@ -491,7 +524,7 @@ public sealed partial class MainWindow : Window
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.2 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.3 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
@@ -500,6 +533,7 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(vidSw);
             panel.Children.Add(aaeSw);
             panel.Children.Add(pruneSw);
+            panel.Children.Add(dateSw);
             panel.Children.Add(tipBanner);
             panel.Children.Add(aboutRow);
 
@@ -509,6 +543,7 @@ public sealed partial class MainWindow : Window
             _includeVideos = vidSw.IsOn;
             _includeAae = aaeSw.IsOn;
             _pruneOrphanAae = pruneSw.IsOn;
+            _datePrefix = dateSw.IsOn;
             SaveConfigs();
             OnScanClick(this, new RoutedEventArgs());
         }
@@ -526,6 +561,26 @@ public sealed partial class MainWindow : Window
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
     }
 
+    private void OnBackupSelectedClick(object sender, RoutedEventArgs e)
+    {
+        var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;
+        var selected = listControl.SelectedItems.OfType<MediaItemView>().Select(i => i.RemotePath).ToArray();
+        if (_activeUdid is null || _backupDir is null || selected.Length == 0) return;
+        _completedBytes = 0;
+        _transferWatch.Restart();
+        SetRunning(true, verifying: false);
+        _worker?.Send(new
+        {
+            type = "start_backup",
+            udid = _activeUdid,
+            backup_dir = _backupDir,
+            include_videos = _includeVideos,
+            include_aae = _includeAae,
+            only_remote_paths = selected,
+            date_prefix = _datePrefix
+        });
+    }
+
     private void OnBackupClick(object sender, RoutedEventArgs e)
     {
         if (_isRunning)
@@ -537,13 +592,15 @@ public sealed partial class MainWindow : Window
         }
         if (_activeUdid is null || _backupDir is null) return;
         _completedBytes = 0;
+        _transferWatch.Restart();
         SetRunning(true, verifying: false);
-        _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
+        _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix });
     }
 
     private void OnVerifyClick(object sender, RoutedEventArgs e)
     {
         if (_activeUdid is null || _backupDir is null) return;
+        _transferWatch.Restart();
         SetRunning(true, verifying: true);
         _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae });
     }
@@ -556,7 +613,8 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
+        _transferWatch.Restart();
         SetRunning(true, verifying: false);
-        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae });
+        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix });
     }
 }

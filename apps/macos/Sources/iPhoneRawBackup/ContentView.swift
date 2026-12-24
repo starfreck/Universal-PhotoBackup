@@ -172,12 +172,7 @@ struct DeviceDetailView: View {
                     description: Text("No items match this filter.")
                 )
             } else if session.viewMode == .table {
-                Table(filteredItems, selection: Binding(
-                    get: { session.selectedItem?.id },
-                    set: { id in
-                        session.selectedItem = filteredItems.first { $0.id == id }
-                    }
-                )) {
+                Table(filteredItems, selection: $session.selectedIds) {
                     TableColumn("Name") { item in
                         HStack(spacing: 8) {
                             if let thumb = session.thumbnails[item.remotePath],
@@ -215,6 +210,9 @@ struct DeviceDetailView: View {
                     }
                     .width(100)
                 }
+                .onChange(of: session.selectedIds) { _, newSet in
+                    session.selectedItem = filteredItems.first { newSet.contains($0.id) }
+                }
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 3) {
@@ -222,23 +220,30 @@ struct DeviceDetailView: View {
                             PhotoTileView(
                                 item: item,
                                 thumbURL: session.thumbnails[item.remotePath],
-                                isSelected: session.selectedItem?.id == item.id
+                                isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
                             )
                             .onAppear {
                                 session.requestThumbnails(for: [item], cfg: cfg)
                             }
                             .onTapGesture(count: 2) {
                                 session.selectedItem = item
-                                if let dest = item.destName {
-                                    QuickLookCoordinator.shared.preview(
-                                        url: URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
-                                    )
-                                } else if let thumb = session.thumbnails[item.remotePath] {
-                                    QuickLookCoordinator.shared.preview(url: thumb)
-                                }
+                                session.selectedIds = [item.id]
+                                previewItem(item)
                             }
                             .onTapGesture {
-                                session.selectedItem = item
+                                if NSEvent.modifierFlags.contains(.command) {
+                                    if session.selectedIds.contains(item.id) {
+                                        session.selectedIds.remove(item.id)
+                                    } else {
+                                        session.selectedIds.insert(item.id)
+                                    }
+                                    session.selectedItem = session.selectedIds.first.flatMap { id in
+                                        filteredItems.first { $0.id == id }
+                                    }
+                                } else {
+                                    session.selectedIds = [item.id]
+                                    session.selectedItem = item
+                                }
                             }
                         }
                     }
@@ -249,6 +254,13 @@ struct DeviceDetailView: View {
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
         .searchable(text: $session.searchText, prompt: "Search photos & videos")
+        .onKeyPress(.space) {
+            if let item = session.selectedItem {
+                previewItem(item)
+                return .handled
+            }
+            return .ignored
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Import", systemImage: "folder.badge.plus") {
@@ -265,11 +277,17 @@ struct DeviceDetailView: View {
                 Button("Scan", systemImage: "arrow.clockwise") {
                     session.scan(cfg: cfg)
                 }
+                .keyboardShortcut("r", modifiers: .command)
                 if session.isRunning {
                     Button("Pause", systemImage: "pause.fill") {
                         session.cancel()
                     }
                 } else {
+                    if !session.selectedIds.isEmpty {
+                        Button("Back Up Selected (\(session.selectedIds.count))") {
+                            session.startBackup(cfg: cfg, onlyRemotePaths: Array(session.selectedIds))
+                        }
+                    }
                     Button("Start Backup", systemImage: "play.fill") {
                         session.startBackup(cfg: cfg)
                     }
@@ -329,6 +347,16 @@ struct DeviceDetailView: View {
                 .padding(16)
                 .inspectorColumnWidth(min: 240, ideal: 260)
             }
+        }
+    }
+
+    private func previewItem(_ item: MediaItemInfo) {
+        if let dest = item.destName {
+            QuickLookCoordinator.shared.preview(
+                url: URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
+            )
+        } else if let thumb = session.thumbnails[item.remotePath] {
+            QuickLookCoordinator.shared.preview(url: thumb)
         }
     }
 

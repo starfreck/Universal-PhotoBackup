@@ -57,6 +57,33 @@ struct DeviceConfig: Codable, Hashable {
     var includeVideos: Bool = true
     var includeAae: Bool = false
     var pruneOrphanAae: Bool = true
+    var datePrefix: Bool = false
+
+    init(
+        backupDir: String,
+        autoBackup: Bool = false,
+        includeVideos: Bool = true,
+        includeAae: Bool = false,
+        pruneOrphanAae: Bool = true,
+        datePrefix: Bool = false
+    ) {
+        self.backupDir = backupDir
+        self.autoBackup = autoBackup
+        self.includeVideos = includeVideos
+        self.includeAae = includeAae
+        self.pruneOrphanAae = pruneOrphanAae
+        self.datePrefix = datePrefix
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.backupDir = try c.decode(String.self, forKey: .backupDir)
+        self.autoBackup = try c.decodeIfPresent(Bool.self, forKey: .autoBackup) ?? false
+        self.includeVideos = try c.decodeIfPresent(Bool.self, forKey: .includeVideos) ?? true
+        self.includeAae = try c.decodeIfPresent(Bool.self, forKey: .includeAae) ?? false
+        self.pruneOrphanAae = try c.decodeIfPresent(Bool.self, forKey: .pruneOrphanAae) ?? true
+        self.datePrefix = try c.decodeIfPresent(Bool.self, forKey: .datePrefix) ?? false
+    }
 
     enum CodingKeys: String, CodingKey {
         case backupDir = "backup_dir"
@@ -64,6 +91,7 @@ struct DeviceConfig: Codable, Hashable {
         case includeVideos = "include_videos"
         case includeAae = "include_aae"
         case pruneOrphanAae = "prune_orphan_aae"
+        case datePrefix = "date_prefix"
     }
 }
 
@@ -166,6 +194,8 @@ final class DeviceSession: ObservableObject {
     @Published var statusLine = "Ready — click Scan to load photos"
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
+    @Published var selectedIds: Set<String> = []
+    @Published var freeSpaceBytes: UInt64?
     @Published var showDeleteConfirm = false
 
     var mockSourceDir: String?
@@ -174,6 +204,7 @@ final class DeviceSession: ObservableObject {
     private var requestedThumbs: Set<String> = []
     private var pendingThumbBatch: [MediaItemInfo] = []
     private var thumbFlushTask: Task<Void, Never>?
+    private var transferStartedAt: Date?
     private var completedBytes: UInt64 = 0
     private var totalPendingBytes: UInt64 = 0
 
@@ -203,20 +234,31 @@ final class DeviceSession: ObservableObject {
         worker?.send(cmd)
     }
 
-    func startBackup(cfg: DeviceConfig) {
+    func startBackup(cfg: DeviceConfig, onlyRemotePaths: [String]? = nil) {
         lastConfig = cfg
         isRunning = true
         isVerifying = false
         completedBytes = 0
         progressValue = 0
-        statusLine = "Backing up pending raw photos..."
+        transferStartedAt = Date()
+        if let only = onlyRemotePaths, !only.isEmpty {
+            let set = Set(only)
+            totalPendingBytes = items.filter { set.contains($0.remotePath) && $0.status == .pending }.reduce(0) { $0 + $1.size }
+            statusLine = "Backing up \(only.count) selected item(s)..."
+        } else {
+            statusLine = "Backing up pending raw photos..."
+        }
         var cmd: [String: Any] = [
             "type": "start_backup",
             "udid": device.udid,
             "backup_dir": cfg.backupDir,
             "include_videos": cfg.includeVideos,
             "include_aae": cfg.includeAae,
+            "date_prefix": cfg.datePrefix,
         ]
+        if let onlyRemotePaths, !onlyRemotePaths.isEmpty {
+            cmd["only_remote_paths"] = onlyRemotePaths
+        }
         if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
         worker?.send(cmd)
     }
@@ -225,6 +267,7 @@ final class DeviceSession: ObservableObject {
         worker?.send(["type": "cancel"])
         isRunning = false
         isVerifying = false
+        transferStartedAt = nil
         statusLine = "Paused"
     }
 
@@ -233,6 +276,7 @@ final class DeviceSession: ObservableObject {
         isRunning = true
         isVerifying = true
         progressValue = 0
+        transferStartedAt = Date()
         statusLine = "Verifying BLAKE3 hashes..."
         worker?.send([
             "type": "verify_backup",
@@ -245,6 +289,7 @@ final class DeviceSession: ObservableObject {
     func importFolder(sourceDir: String, cfg: DeviceConfig) {
         lastConfig = cfg
         isRunning = true
+        transferStartedAt = Date()
         statusLine = "Importing from \(URL(fileURLWithPath: sourceDir).lastPathComponent)..."
         worker?.send([
             "type": "import_folder",
@@ -253,6 +298,7 @@ final class DeviceSession: ObservableObject {
             "source_dir": sourceDir,
             "include_videos": cfg.includeVideos,
             "include_aae": cfg.includeAae,
+            "date_prefix": cfg.datePrefix,
         ])
     }
 
@@ -332,7 +378,9 @@ final class DeviceSession: ObservableObject {
             let backed = event["backed_up_files"] as? Int ?? 0
             let archived = event["archived_files"] as? Int ?? 0
             self.totalPendingBytes = (event["total_pending_bytes"] as? NSNumber)?.uint64Value ?? 0
-            self.statusLine = "\(total) items • \(backed) on phone • \(archived) on disk only • \(pending) pending"
+            self.freeSpaceBytes = (event["free_space_bytes"] as? NSNumber)?.uint64Value
+            let freeStr = freeSpaceBytes.map { " • \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)) free" } ?? ""
+            self.statusLine = "\(total) items • \(backed) on phone • \(archived) on disk only • \(pending) pending\(freeStr)"
         case "file_progress":
             let name = event["dest_name"] as? String ?? ""
             let written = (event["bytes_written"] as? NSNumber)?.uint64Value ?? 0
@@ -341,10 +389,25 @@ final class DeviceSession: ObservableObject {
                 progressValue = min(1.0, Double(written) / Double(total))
                 statusLine = "Verifying \(name) (\(written)/\(total))..."
             } else {
-                if totalPendingBytes > 0 {
-                    progressValue = min(1.0, Double(completedBytes + written) / Double(totalPendingBytes))
+                let doneBytes = completedBytes + written
+                var speedSuffix = ""
+                if let started = transferStartedAt {
+                    let elapsed = Date().timeIntervalSince(started)
+                    if elapsed > 0.25 && doneBytes > 0 {
+                        let bps = Double(doneBytes) / elapsed
+                        let mbps = bps / (1024 * 1024)
+                        if totalPendingBytes > doneBytes && bps > 0 {
+                            let remSecs = Int((Double(totalPendingBytes - doneBytes) / bps).rounded())
+                            speedSuffix = String(format: " • %.1f MB/s • ~%ds left", mbps, remSecs)
+                        } else {
+                            speedSuffix = String(format: " • %.1f MB/s", mbps)
+                        }
+                    }
                 }
-                statusLine = "Backing up \(name)..."
+                if totalPendingBytes > 0 {
+                    progressValue = min(1.0, Double(doneBytes) / Double(totalPendingBytes))
+                }
+                statusLine = "Backing up \(name)\(speedSuffix)"
             }
         case "file_completed":
             if let rp = event["remote_path"] as? String,
@@ -361,14 +424,17 @@ final class DeviceSession: ObservableObject {
             }
         case "backup_complete":
             isRunning = false
+            transferStartedAt = nil
             progressValue = 1.0
             let copied = event["copied_count"] as? Int ?? 0
             let skipped = event["skipped_count"] as? Int ?? 0
             let failed = event["failed_count"] as? Int ?? 0
             statusLine = "Done: \(copied) copied, \(skipped) skipped, \(failed) failed"
+            if let cfg = lastConfig { scan(cfg: cfg) }
         case "verify_complete":
             isRunning = false
             isVerifying = false
+            transferStartedAt = nil
             progressValue = 1.0
             let ok = event["verified_count"] as? Int ?? 0
             let miss = event["missing_count"] as? Int ?? 0

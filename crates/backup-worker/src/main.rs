@@ -7,8 +7,8 @@ use backup_core::device::{AfcMediaSource, LocalMockSource, MediaSource, list_con
 use backup_core::ipc::{FileStatus, WorkerCommand, WorkerEvent};
 use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
-    MediaFilter, delete_photo_from_disk, import_existing_backup, run_backup, scan_device,
-    verify_backup_with_progress,
+    MediaFilter, available_disk_bytes, delete_photo_from_disk, import_existing_backup_with_options,
+    run_backup_with_options, scan_device, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_batch,
@@ -186,6 +186,7 @@ async fn main() {
                             .map(|i| i.size)
                             .sum();
 
+                        let free_space_bytes = available_disk_bytes(&backup_dir);
                         emit_event(&WorkerEvent::ScanComplete {
                             udid,
                             total_files,
@@ -193,6 +194,7 @@ async fn main() {
                             backed_up_files,
                             archived_files,
                             total_pending_bytes,
+                            free_space_bytes,
                             items,
                         });
                     }
@@ -208,6 +210,8 @@ async fn main() {
                 include_videos,
                 include_aae,
                 mock_source_dir,
+                only_remote_paths,
+                date_prefix,
             } => {
                 cancel.store(false, Ordering::Relaxed);
                 let source = match connect_source(&udid, mock_source_dir).await {
@@ -223,11 +227,15 @@ async fn main() {
                     include_videos,
                     include_aae,
                 };
-                match run_backup(
+                let only_set: Option<std::collections::HashSet<String>> =
+                    only_remote_paths.map(|v| v.into_iter().collect());
+                match run_backup_with_options(
                     source.as_ref(),
                     &udid,
                     &backup_dir,
                     filter,
+                    only_set.as_ref(),
+                    date_prefix,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )
@@ -347,6 +355,7 @@ async fn main() {
                 source_dir,
                 include_videos,
                 include_aae,
+                date_prefix,
             } => {
                 cancel.store(false, Ordering::Relaxed);
                 let filter = MediaFilter {
@@ -354,11 +363,12 @@ async fn main() {
                     include_aae,
                 };
                 let udid_clone = udid.clone();
-                match import_existing_backup(
+                match import_existing_backup_with_options(
                     &udid,
                     &backup_dir,
                     &source_dir,
                     filter,
+                    date_prefix,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )

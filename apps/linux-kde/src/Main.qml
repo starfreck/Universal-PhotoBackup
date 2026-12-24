@@ -10,6 +10,19 @@ Kirigami.ApplicationWindow {
     width: 1120
     height: 760
     property bool tableMode: false
+    property var selectedPaths: ({})
+    property int selectedCount: 0
+
+    function togglePathSelection(path) {
+        var next = Object.assign({}, selectedPaths)
+        if (next[path]) { delete next[path] } else { next[path] = true }
+        selectedPaths = next
+        selectedCount = Object.keys(next).length
+    }
+
+    Shortcut { sequence: "Ctrl+,"; onActivated: settingsSheet.open() }
+    Shortcut { sequence: "F5"; onActivated: bridge.scan() }
+    Shortcut { sequence: "Ctrl+F"; onActivated: searchField.forceActiveFocus() }
 
     globalDrawer: Kirigami.GlobalDrawer {
         title: "Devices"
@@ -39,6 +52,12 @@ Kirigami.ApplicationWindow {
             Kirigami.Action { text: "Verify"; icon.name: "security-high"; onTriggered: bridge.verify() },
             Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; onTriggered: bridge.scan() },
             Kirigami.Action {
+                text: "Back Up Selected (" + root.selectedCount + ")"
+                icon.name: "emblem-ok"
+                visible: root.selectedCount > 0 && !bridge.isRunning
+                onTriggered: bridge.startBackupSelected(Object.keys(root.selectedPaths))
+            },
+            Kirigami.Action {
                 text: bridge.isRunning ? "Pause" : "Start Backup"
                 icon.name: bridge.isRunning ? "media-playback-pause" : "media-playback-start"
                 onTriggered: bridge.isRunning ? bridge.cancel() : bridge.startBackup()
@@ -65,6 +84,7 @@ Kirigami.ApplicationWindow {
                 }
 
                 Controls.TextField {
+                    id: searchField
                     placeholderText: "Search photos..."
                     Layout.preferredWidth: 190
                     onTextChanged: bridge.searchText = text
@@ -132,7 +152,14 @@ Kirigami.ApplicationWindow {
                                 height: 48
                             }
                         }
-                        Controls.Label { text: modelData.file_name; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                        RowLayout {
+                            spacing: 4
+                            Controls.CheckBox {
+                                checked: Boolean(root.selectedPaths[modelData.remote_path])
+                                onToggled: root.togglePathSelection(modelData.remote_path)
+                            }
+                            Controls.Label { text: modelData.file_name; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                        }
                         Controls.Label { text: modelData.status; font.pointSize: 9; opacity: 0.7 }
                     }
                 }
@@ -204,6 +231,7 @@ Kirigami.ApplicationWindow {
             Controls.Switch { Kirigami.FormData.label: "Include Videos:"; checked: bridge.includeVideos; onToggled: bridge.includeVideos = checked }
             Controls.Switch { Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
             Controls.Switch { Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
+            Controls.Switch { Kirigami.FormData.label: "Date Prefix (YYYY-MM-DD_):"; checked: bridge.datePrefix; onToggled: bridge.datePrefix = checked }
             Controls.Label {
                 Kirigami.FormData.label: "iPhone Tip:"
                 text: "Settings → Photos → Transfer to Mac or PC → Keep Originals"
@@ -222,7 +250,7 @@ Kirigami.ApplicationWindow {
                 ColumnLayout {
                     spacing: 2
                     Controls.Label { text: "Universal PhotoBackup"; font.bold: true }
-                    Controls.Label { text: "Version 0.1.2 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
+                    Controls.Label { text: "Version 0.1.3 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
                 }
             }
         }

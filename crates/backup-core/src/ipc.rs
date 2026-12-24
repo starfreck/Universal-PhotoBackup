@@ -15,13 +15,20 @@ pub enum WorkerCommand {
         /// Optional local directory source for testing without a physical iPhone.
         mock_source_dir: Option<PathBuf>,
     },
-    /// Start or resume backing up all pending files.
+    /// Start or resume backing up all pending files (or an explicit `only_remote_paths` selection).
     StartBackup {
         udid: String,
         backup_dir: PathBuf,
         include_videos: bool,
         include_aae: bool,
+        /// Optional local directory source for testing without a physical iPhone.
         mock_source_dir: Option<PathBuf>,
+        /// Optional subset of remote paths to back up (selective backup).
+        #[serde(default)]
+        only_remote_paths: Option<Vec<String>>,
+        /// Prepend `YYYY-MM-DD_` capture date prefix while keeping flat folder layout.
+        #[serde(default)]
+        date_prefix: bool,
     },
     /// Generate cached JPEG thumbnails for the requested remote paths.
     GenerateThumbnails {
@@ -52,6 +59,9 @@ pub enum WorkerCommand {
         source_dir: PathBuf,
         include_videos: bool,
         include_aae: bool,
+        /// Prepend `YYYY-MM-DD_` capture date prefix while keeping flat folder layout.
+        #[serde(default)]
+        date_prefix: bool,
     },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
@@ -94,6 +104,8 @@ pub enum WorkerEvent {
         backed_up_files: usize,
         archived_files: usize,
         total_pending_bytes: u64,
+        #[serde(default)]
+        free_space_bytes: Option<u64>,
         items: Vec<MediaItemInfo>,
     },
     FileProgress {

@@ -86,6 +86,7 @@ struct SettingsView: View {
                         Toggle("Include Videos (.MOV / .MP4)", isOn: binding(for: udid, keyPath: \.includeVideos, rescan: true))
                         Toggle("Include .AAE Edit Sidecars", isOn: binding(for: udid, keyPath: \.includeAae, rescan: true))
                         Toggle("Auto-Prune Orphan .AAE Files", isOn: binding(for: udid, keyPath: \.pruneOrphanAae))
+                        Toggle("Prefix Filenames with Date (YYYY-MM-DD_)", isOn: binding(for: udid, keyPath: \.datePrefix))
                     }
                 }
             }
@@ -133,7 +134,7 @@ struct SettingsView: View {
                 .frame(width: 84, height: 84)
             Text("Universal PhotoBackup")
                 .font(.title2.weight(.semibold))
-            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2")")
+            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("Fast, memory-safe incremental raw photo & video backup powered by Rust, idevice AFC, and BLAKE3.")

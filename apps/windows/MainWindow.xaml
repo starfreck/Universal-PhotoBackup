@@ -32,6 +32,9 @@
             </SplitView.Pane>
 
             <Grid Padding="16" RowSpacing="10">
+                <Grid.KeyboardAccelerators>
+                    <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearch" />
+                </Grid.KeyboardAccelerators>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -42,14 +45,19 @@
                 <CommandBar DefaultLabelPosition="Right" Background="Transparent">
                     <AppBarButton Icon="Folder" Label="Import" Click="OnImportClick" />
                     <AppBarButton Icon="ProtectedDocument" Label="Verify" Click="OnVerifyClick" />
-                    <AppBarButton Icon="Refresh" Label="Scan" Click="OnScanClick" />
+                    <AppBarButton x:Name="ScanBtn" Icon="Refresh" Label="Scan" Click="OnScanClick">
+                        <AppBarButton.KeyboardAccelerators>
+                            <KeyboardAccelerator Key="F5" />
+                        </AppBarButton.KeyboardAccelerators>
+                    </AppBarButton>
+                    <AppBarButton x:Name="BackupSelectedBtn" Icon="Accept" Label="Back Up Selected" Visibility="Collapsed" Click="OnBackupSelectedClick" />
                     <AppBarButton x:Name="BackupBtn" Icon="Play" Label="Start Backup" Click="OnBackupClick" />
                     <CommandBar.SecondaryCommands>
                         <AppBarToggleButton x:Name="LayoutToggle" Icon="List" Label="Table View" Click="OnLayoutToggle" />
                     </CommandBar.SecondaryCommands>
                     <CommandBar.Content>
                         <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                            <TextBox x:Name="SearchBox" PlaceholderText="Search..." Width="160" TextChanged="OnSearchChanged" />
+                            <TextBox x:Name="SearchBox" PlaceholderText="Search... (Ctrl+F)" Width="170" TextChanged="OnSearchChanged" />
                             <ComboBox x:Name="FilterBox" SelectedIndex="0" SelectionChanged="OnFilterChanged" Width="136">
                                 <ComboBoxItem Content="All" />
                                 <ComboBoxItem Content="Pending" />
@@ -64,7 +72,7 @@
                 <InfoBar x:Name="StatusBanner" Grid.Row="1" IsOpen="False" IsClosable="True" />
                 <ProgressBar x:Name="BackupProgress" Grid.Row="2" Minimum="0" Maximum="1" Value="0" Visibility="Collapsed" />
 
-                <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionChanged="OnPhotoSelectionChanged">
+                <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
                     <GridView.ItemTemplate>
                         <DataTemplate x:DataType="local:MediaItemView">
                             <Border Width="148" Height="156" CornerRadius="6" Padding="6"
@@ -85,7 +93,7 @@
                     </GridView.ItemTemplate>
                 </GridView>
 
-                <ListView x:Name="PhotoTable" Grid.Row="3" Visibility="Collapsed" SelectionChanged="OnPhotoSelectionChanged">
+                <ListView x:Name="PhotoTable" Grid.Row="3" Visibility="Collapsed" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
                     <ListView.ItemTemplate>
                         <DataTemplate x:DataType="local:MediaItemView">
                             <Grid ColumnSpacing="12" Padding="4,6">

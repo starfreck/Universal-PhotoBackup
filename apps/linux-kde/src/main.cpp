@@ -1,6 +1,7 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
 #include <QHash>
@@ -33,6 +34,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool includeVideos READ includeVideos WRITE setIncludeVideos NOTIFY settingsChanged)
     Q_PROPERTY(bool includeAae READ includeAae WRITE setIncludeAae NOTIFY settingsChanged)
     Q_PROPERTY(bool pruneAae READ pruneAae WRITE setPruneAae NOTIFY settingsChanged)
+    Q_PROPERTY(bool datePrefix READ datePrefix WRITE setDatePrefix NOTIFY settingsChanged)
 
 public:
     explicit WorkerBridge(QObject* parent = nullptr) : QObject(parent) {
@@ -72,6 +74,7 @@ public:
     bool includeVideos() const { return includeVideos_; }
     bool includeAae() const { return includeAae_; }
     bool pruneAae() const { return pruneAae_; }
+    bool datePrefix() const { return datePrefix_; }
 
     void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
     void setSearchText(const QString& q) { searchText_ = q; emit filterChanged(); rebuildFiltered(); }
@@ -96,6 +99,7 @@ public:
     void setIncludeVideos(bool v) { includeVideos_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
     void setIncludeAae(bool v) { includeAae_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
     void setPruneAae(bool v) { pruneAae_ = v; saveActiveConfig(); emit settingsChanged(); }
+    void setDatePrefix(bool v) { datePrefix_ = v; saveActiveConfig(); emit settingsChanged(); }
 
     Q_INVOKABLE void refreshDevices() {
         if (devicePollProc_ && devicePollProc_->state() != QProcess::NotRunning) return;
@@ -140,14 +144,30 @@ public:
     }
 
     Q_INVOKABLE void startBackup() {
+        startBackupSelected(QStringList{});
+    }
+
+    Q_INVOKABLE void startBackupSelected(const QStringList& remotePaths) {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = false;
         completedBytes_ = 0;
         progressValue_ = 0.0;
+        transferTimer_.restart();
         emit runningChanged();
         emit progressChanged();
-        send({{"type", "start_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
+        QJsonObject cmd{
+            {"type", "start_backup"},
+            {"udid", activeUdid_},
+            {"backup_dir", backupDir_},
+            {"include_videos", includeVideos_},
+            {"include_aae", includeAae_},
+            {"date_prefix", datePrefix_}
+        };
+        if (!remotePaths.isEmpty()) {
+            cmd["only_remote_paths"] = QJsonArray::fromStringList(remotePaths);
+        }
+        send(cmd);
     }
 
     Q_INVOKABLE void cancel() {
@@ -173,8 +193,9 @@ public:
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = false;
+        transferTimer_.restart();
         emit runningChanged();
-        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
+        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}});
     }
 
     Q_INVOKABLE void deleteSelected() {
@@ -234,6 +255,7 @@ private:
         obj["include_videos"] = includeVideos_;
         obj["include_aae"] = includeAae_;
         obj["prune_orphan_aae"] = pruneAae_;
+        obj["date_prefix"] = datePrefix_;
         configs_[activeUdid_] = obj;
         QFile f(configPath());
         if (f.open(QIODevice::WriteOnly)) {
@@ -249,12 +271,14 @@ private:
             includeVideos_ = obj["include_videos"].toBool(true);
             includeAae_ = obj["include_aae"].toBool(false);
             pruneAae_ = obj["prune_orphan_aae"].toBool(true);
+            datePrefix_ = obj["date_prefix"].toBool(false);
         } else {
             backupDir_.clear();
             autoBackup_ = false;
             includeVideos_ = true;
             includeAae_ = false;
             pruneAae_ = true;
+            datePrefix_ = false;
         }
     }
 
@@ -312,11 +336,17 @@ private:
             items_.clear();
             for (const auto& v : ev["items"].toArray()) items_.append(v.toObject().toVariantMap());
             totalPendingBytes_ = ev["total_pending_bytes"].toDouble();
-            statusLine_ = QString("%1 items • %2 on phone • %3 on disk only • %4 pending")
+            QString freeStr;
+            if (!ev["free_space_bytes"].isNull()) {
+                double freeGb = ev["free_space_bytes"].toDouble() / (1024.0 * 1024.0 * 1024.0);
+                freeStr = QString(" • %1 GB free").arg(freeGb, 0, 'f', 1);
+            }
+            statusLine_ = QString("%1 items • %2 on phone • %3 on disk only • %4 pending%5")
                 .arg(ev["total_files"].toInt())
                 .arg(ev["backed_up_files"].toInt())
                 .arg(ev["archived_files"].toInt())
-                .arg(ev["pending_files"].toInt());
+                .arg(ev["pending_files"].toInt())
+                .arg(freeStr);
             rebuildFiltered();
             requestMissingThumbnails();
             emit statusChanged();
@@ -331,10 +361,23 @@ private:
                 progressValue_ = qMin(1.0, written / total);
                 statusLine_ = QString("Verifying %1...").arg(dn);
             } else {
+                const double done = completedBytes_ + written;
                 if (totalPendingBytes_ > 0) {
-                    progressValue_ = qMin(1.0, (completedBytes_ + written) / totalPendingBytes_);
+                    progressValue_ = qMin(1.0, done / totalPendingBytes_);
                 }
-                statusLine_ = QString("Backing up %1...").arg(dn);
+                QString speedStr;
+                const double secs = transferTimer_.isValid() ? (transferTimer_.elapsed() / 1000.0) : 0.0;
+                if (secs > 0.25 && done > 0.0) {
+                    const double bps = done / secs;
+                    const double mbps = bps / (1024.0 * 1024.0);
+                    if (totalPendingBytes_ > done && bps > 0.0) {
+                        const qint64 rem = static_cast<qint64>((totalPendingBytes_ - done) / bps);
+                        speedStr = QString(" • %1 MB/s • ~%2s left").arg(mbps, 0, 'f', 1).arg(rem);
+                    } else {
+                        speedStr = QString(" • %1 MB/s").arg(mbps, 0, 'f', 1);
+                    }
+                }
+                statusLine_ = QString("Backing up %1%2").arg(dn, speedStr);
             }
             emit progressChanged();
             emit statusChanged();
@@ -399,10 +442,12 @@ private:
     double progressValue_{0.0};
     double completedBytes_{0.0};
     double totalPendingBytes_{0.0};
+    QElapsedTimer transferTimer_;
     bool autoBackup_{false};
     bool includeVideos_{true};
     bool includeAae_{false};
     bool pruneAae_{true};
+    bool datePrefix_{false};
 };
 
 int main(int argc, char** argv) {

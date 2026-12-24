@@ -51,6 +51,7 @@ dependencies = [
  "idevice",
  "image",
  "kamadak-exif",
+ "libc",
  "rayon",
  "rusqlite",
  "serde",

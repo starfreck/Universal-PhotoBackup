@@ -1,16 +1,18 @@
+use std::collections::HashSet;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, UNIX_EPOCH};
 
 use backup_core::BackupError;
 use backup_core::device::LocalMockSource;
 use backup_core::ipc::FileStatus;
 use backup_core::lock::{META_DIR_NAME, UDID_FILE_NAME, ensure_folder_lock};
 use backup_core::sync::{
-    MediaFilter, delete_photo_from_disk, import_existing_backup, run_backup, scan_device,
-    verify_backup,
+    MediaFilter, available_disk_bytes, delete_photo_from_disk, import_existing_backup, run_backup,
+    run_backup_with_options, scan_device, verify_backup,
 };
-use backup_core::thumbnails::ensure_thumbnail;
+use backup_core::thumbnails::{ensure_thumbnail, generate_thumbnails_batch};
 use tempfile::tempdir;
 
 #[test]
@@ -313,4 +315,67 @@ async fn import_existing_backup_deduplicates_with_current_and_future_iphone_sync
     assert!(entries.contains(&"IMG_0001.JPG".to_string()));
     assert!(entries.contains(&"IMG_0002.JPG".to_string()));
     assert!(entries.contains(&"IMG_0003.JPG".to_string()));
+}
+
+#[tokio::test]
+async fn preserves_mtime_supports_date_prefix_selective_backup_and_skips_remote_mov_thumbs() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let cache_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0033";
+
+    let photo_a = src_dir.path().join("IMG_1001.JPG");
+    let photo_b = src_dir.path().join("IMG_1002.JPG");
+    let mov_c = src_dir.path().join("IMG_1003.MOV");
+    fs::write(&photo_a, b"photo-alpha").unwrap();
+    fs::write(&photo_b, b"photo-beta").unwrap();
+    fs::write(&mov_c, vec![0u8; 256 * 1024]).unwrap();
+
+    // Pin photo_a mtime to 2024-03-15 00:00:00 UTC (1710460800).
+    let pinned = UNIX_EPOCH + Duration::from_secs(1_710_460_800);
+    fs::File::options().write(true).open(&photo_a).unwrap().set_modified(pinned).unwrap();
+
+    // Free space preflight check returns a sane positive number.
+    assert!(available_disk_bytes(dst_dir.path()).unwrap() > 0);
+
+    // Remote .MOV without local copy must return empty without crashing/OOM.
+    let source = LocalMockSource::new(src_dir.path());
+    let thumbs = generate_thumbnails_batch(
+        &source,
+        cache_dir.path(),
+        None,
+        &[("/IMG_1003.MOV".into(), 256 * 1024, 1_710_460_800, None)],
+    )
+    .await
+    .unwrap();
+    assert!(thumbs.is_empty());
+
+    // Selective backup of only photo_a with date_prefix = true.
+    let only = HashSet::from(["/IMG_1001.JPG".to_string()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (copied, _, _) = run_backup_with_options(
+        &source,
+        udid,
+        dst_dir.path(),
+        MediaFilter::default(),
+        Some(&only),
+        true,
+        cancel,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(copied, 1);
+
+    let dated = dst_dir.path().join("2024-03-15_IMG_1001.JPG");
+    assert!(dated.exists());
+    assert!(!dst_dir.path().join("2024-03-15_IMG_1002.JPG").exists());
+    let copied_mtime = fs::metadata(&dated)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(copied_mtime, 1_710_460_800);
 }

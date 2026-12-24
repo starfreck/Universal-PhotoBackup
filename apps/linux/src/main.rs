@@ -31,6 +31,8 @@ struct DeviceConfig {
     include_aae: bool,
     #[serde(default = "default_true")]
     prune_orphan_aae: bool,
+    #[serde(default)]
+    date_prefix: bool,
 }
 
 impl DeviceConfig {
@@ -41,6 +43,7 @@ impl DeviceConfig {
             include_videos: true,
             include_aae: false,
             prune_orphan_aae: true,
+            date_prefix: false,
         }
     }
 }
@@ -121,6 +124,7 @@ struct DeviceSession {
     progress_fraction: f64,
     completed_bytes: u64,
     total_pending_bytes: u64,
+    transfer_started_at: Option<std::time::Instant>,
     selected_item: Option<MediaItemInfo>,
     mock_source_dir: Option<PathBuf>,
 }
@@ -161,6 +165,7 @@ impl DeviceSession {
             progress_fraction: 0.0,
             completed_bytes: 0,
             total_pending_bytes: 0,
+            transfer_started_at: None,
             selected_item: None,
             mock_source_dir,
         }
@@ -179,12 +184,16 @@ impl DeviceSession {
         }
     }
 
-    fn start_backup(&mut self, cfg: &DeviceConfig) {
+    fn start_backup(&mut self, cfg: &DeviceConfig, only_remote_paths: Option<Vec<String>>) {
         self.is_running = true;
         self.is_verifying = false;
         self.completed_bytes = 0;
         self.progress_fraction = 0.0;
-        self.status_line = "Backing up pending raw photos...".into();
+        self.transfer_started_at = Some(std::time::Instant::now());
+        self.status_line = match &only_remote_paths {
+            Some(list) => format!("Backing up {} selected item(s)...", list.len()),
+            None => "Backing up pending raw photos...".into(),
+        };
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::StartBackup {
                 udid: self.device.udid.clone(),
@@ -192,6 +201,8 @@ impl DeviceSession {
                 include_videos: cfg.include_videos,
                 include_aae: cfg.include_aae,
                 mock_source_dir: self.mock_source_dir.clone(),
+                only_remote_paths,
+                date_prefix: cfg.date_prefix,
             });
         }
     }
@@ -202,6 +213,7 @@ impl DeviceSession {
         }
         self.is_running = false;
         self.is_verifying = false;
+        self.transfer_started_at = None;
         self.status_line = "Paused".into();
     }
 
@@ -209,6 +221,7 @@ impl DeviceSession {
         self.is_running = true;
         self.is_verifying = true;
         self.progress_fraction = 0.0;
+        self.transfer_started_at = Some(std::time::Instant::now());
         self.status_line = "Verifying BLAKE3 hashes...".into();
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::VerifyBackup {
@@ -221,6 +234,7 @@ impl DeviceSession {
 
     fn import_folder(&mut self, source_dir: PathBuf, cfg: &DeviceConfig) {
         self.is_running = true;
+        self.transfer_started_at = Some(std::time::Instant::now());
         self.status_line = format!("Importing from {}...", source_dir.display());
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::ImportFolder {
@@ -229,6 +243,7 @@ impl DeviceSession {
                 source_dir,
                 include_videos: cfg.include_videos,
                 include_aae: cfg.include_aae,
+                date_prefix: cfg.date_prefix,
             });
         }
     }
@@ -396,6 +411,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .icon_name("view-refresh-symbolic")
         .tooltip_text("Scan")
         .build();
+    let backup_sel_btn = gtk4::Button::builder()
+        .label("Back Up Selected")
+        .visible(false)
+        .build();
     let backup_btn = gtk4::Button::builder()
         .label("Start Backup")
         .css_classes(["suggested-action"])
@@ -405,6 +424,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title_widget));
     header.pack_end(&backup_btn);
+    header.pack_end(&backup_sel_btn);
     header.pack_end(&scan_btn);
     header.pack_end(&verify_btn);
     header.pack_end(&import_btn);
@@ -476,7 +496,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .valign(gtk4::Align::Start)
         .max_children_per_line(8)
         .min_children_per_line(2)
-        .selection_mode(gtk4::SelectionMode::Single)
+        .selection_mode(gtk4::SelectionMode::Multiple)
         .row_spacing(4)
         .column_spacing(4)
         .margin_start(12)
@@ -785,7 +805,46 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 if sess.is_running {
                     sess.cancel();
                 } else {
-                    sess.start_backup(&cfg);
+                    sess.start_backup(&cfg, None);
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let fg = flow_grid.clone();
+        let bsb = backup_sel_btn.clone();
+        flow_grid.connect_selected_children_changed(move |_| {
+            let count = fg.selected_children().len();
+            bsb.set_visible(count > 0);
+            if count > 0 {
+                bsb.set_label(&format!("Back Up Selected ({count})"));
+            }
+        });
+        let st_bs = st;
+        let fg_bs = flow_grid.clone();
+        backup_sel_btn.connect_clicked(move |_| {
+            let selected_idxs: HashSet<usize> = fg_bs
+                .selected_children()
+                .into_iter()
+                .filter_map(|c| usize::try_from(c.index()).ok())
+                .collect();
+            let mut st = st_bs.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                let paths: Vec<String> = sess
+                    .items
+                    .iter()
+                    .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
+                    .enumerate()
+                    .filter(|(idx, _)| selected_idxs.contains(idx))
+                    .map(|(_, it)| it.remote_path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    sess.start_backup(&cfg, Some(paths));
                 }
             }
         });
@@ -1016,7 +1075,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             if let Some(cfg) = st.configs.get(&d.udid) {
                                 s.scan(cfg);
                                 if cfg.auto_backup {
-                                    s.start_backup(cfg);
+                                    s.start_backup(cfg, None);
                                 }
                             }
                             st.sessions.insert(d.udid, s);
@@ -1049,13 +1108,17 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             backed_up_files,
                             archived_files,
                             total_pending_bytes,
+                            free_space_bytes,
                             items,
                             ..
                         } => {
                             sess.items = items;
                             sess.total_pending_bytes = total_pending_bytes;
+                            let free_str = free_space_bytes
+                                .map(|b| format!(" • {:.1} GB free", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                                .unwrap_or_default();
                             sess.status_line = format!(
-                                "{total_files} items • {backed_up_files} on phone • {archived_files} on disk only • {pending_files} pending"
+                                "{total_files} items • {backed_up_files} on phone • {archived_files} on disk only • {pending_files} pending{free_str}"
                             );
                         }
                         WorkerEvent::FileProgress {
@@ -1068,10 +1131,27 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
                                 sess.status_line = format!("Verifying {dest_name} ({bytes_written}/{total_bytes})...");
                             } else {
+                                let done = sess.completed_bytes + bytes_written;
                                 if sess.total_pending_bytes > 0 {
-                                    sess.progress_fraction = ((sess.completed_bytes + bytes_written) as f64 / sess.total_pending_bytes as f64).min(1.0);
+                                    sess.progress_fraction = (done as f64 / sess.total_pending_bytes as f64).min(1.0);
                                 }
-                                sess.status_line = format!("Backing up {dest_name}...");
+                                let speed = sess
+                                    .transfer_started_at
+                                    .and_then(|t| {
+                                        let sec = t.elapsed().as_secs_f64();
+                                        (sec > 0.25 && done > 0).then(|| {
+                                            let bps = done as f64 / sec;
+                                            let mbps = bps / (1024.0 * 1024.0);
+                                            if sess.total_pending_bytes > done && bps > 0.0 {
+                                                let rem = ((sess.total_pending_bytes - done) as f64 / bps) as u64;
+                                                format!(" • {mbps:.1} MB/s • ~{rem}s left")
+                                            } else {
+                                                format!(" • {mbps:.1} MB/s")
+                                            }
+                                        })
+                                    })
+                                    .unwrap_or_default();
+                                sess.status_line = format!("Backing up {dest_name}{speed}");
                             }
                         }
                         WorkerEvent::FileCompleted {
@@ -1100,6 +1180,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         } => {
                             sess.is_running = false;
                             sess.is_verifying = false;
+                            sess.transfer_started_at = None;
                             sess.progress_fraction = 1.0;
                             sess.status_line = format!(
                                 "Done: {copied_count} copied, {skipped_count} skipped, {failed_count} failed"
@@ -1114,6 +1195,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         } => {
                             sess.is_running = false;
                             sess.is_verifying = false;
+                            sess.transfer_started_at = None;
                             sess.progress_fraction = 1.0;
                             sess.status_line = format!(
                                 "Verified: {verified_count} OK, {missing_count} missing, {corrupted_count} corrupted, {orphan_aae_removed} orphan .AAE removed"
@@ -1155,6 +1237,30 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         }
         glib::ControlFlow::Continue
     });
+
+    // Keyboard shortcuts: Ctrl+F search, Ctrl+, settings, F5 scan
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let search_ref = search_entry.clone();
+    let settings_ref = settings_btn.clone();
+    let scan_ref = scan_btn.clone();
+    key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+        if mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK) {
+            if key == gtk4::gdk::Key::f || key == gtk4::gdk::Key::F {
+                search_ref.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            if key == gtk4::gdk::Key::comma {
+                settings_ref.emit_clicked();
+                return glib::Propagation::Stop;
+            }
+        }
+        if key == gtk4::gdk::Key::F5 {
+            scan_ref.emit_clicked();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(key_ctrl);
 
     refresh_ui();
     window.present();
@@ -1247,12 +1353,17 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
             .title("Auto-Prune Orphan .AAE Files")
             .active(cfg.prune_orphan_aae)
             .build();
+        let sw_date = adw::SwitchRow::builder()
+            .title("Prefix Filenames with Date (YYYY-MM-DD_)")
+            .active(cfg.date_prefix)
+            .build();
 
         for (sw, field) in [
             (&sw_auto, "auto"),
             (&sw_vid, "vid"),
             (&sw_aae, "aae"),
             (&sw_prune, "prune"),
+            (&sw_date, "date"),
         ] {
             let st_sw = Rc::clone(&state);
             let u_sw = udid.clone();
@@ -1266,6 +1377,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
                         "vid" => c.include_videos = val,
                         "aae" => c.include_aae = val,
                         "prune" => c.prune_orphan_aae = val,
+                        "date" => c.date_prefix = val,
                         _ => {}
                     }
                     let snap = c.clone();
@@ -1283,6 +1395,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
         rules_group.add(&sw_vid);
         rules_group.add(&sw_aae);
         rules_group.add(&sw_prune);
+        rules_group.add(&sw_date);
 
         devices_page.add(&dest_group);
         devices_page.add(&rules_group);
@@ -1361,7 +1474,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
     );
     about_box.append(
         &gtk4::Label::builder()
-            .label("Version 0.1.2")
+            .label("Version 0.1.3")
             .css_classes(["caption", "dim-label"])
             .build(),
     );

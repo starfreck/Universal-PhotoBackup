@@ -12,6 +12,7 @@ use crate::device::MediaSource;
 
 const THUMB_MAX_DIM: u32 = 256;
 const PREFIX_READ_BYTES: usize = 128 * 1024;
+const MAX_REMOTE_IMAGE_THUMB_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_THUMB_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Batch-generates thumbnails: fetches remote bytes over the persistent USB connection,
@@ -71,7 +72,8 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
             }
         }
 
-        // Fetch 128 KiB EXIF prefix over USB; if standard image without EXIF, fetch full bytes.
+        // Fetch 128 KiB EXIF prefix over USB; only download full image (<= 50 MiB) when EXIF thumbnail missing.
+        // Never stream multi-GB .MOV/.MP4 videos over USB just to generate a thumbnail.
         let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
         if extract_exif_thumbnail(&prefix).is_some() {
             jobs.push(DecodeJob::Bytes {
@@ -81,11 +83,12 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
                 ext,
                 is_prefix_only: true,
             });
-        } else if matches!(
-            ext.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp" | "heic" | "heif" | "mov"
-                | "mp4"
-        ) {
+        } else if *size <= MAX_REMOTE_IMAGE_THUMB_BYTES
+            && matches!(
+                ext.as_str(),
+                "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp" | "heic" | "heif"
+            )
+        {
             let mut reader = source.open_reader(remote_path).await?;
             let mut full = Vec::with_capacity((*size).min(16 * 1024 * 1024) as usize);
             reader.read_to_end(&mut full).await?;
@@ -282,8 +285,8 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
         return Ok(res.ok().map(|_| out_path));
     }
 
-    // Path 4: HEIC/HEIF/MOV/MP4 via OS-native tools (sips/qlmanage/heif-convert/ffmpeg).
-    if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
+    // Path 4: Remote still HEIC/HEIF (<= 50 MiB) via OS-native tools; skip downloading multi-GB videos.
+    if size <= MAX_REMOTE_IMAGE_THUMB_BYTES && matches!(ext.as_str(), "heic" | "heif") {
         let tmp_in = cache_dir.join(format!("tmp_in_{}.{ext}", std::process::id()));
         let mut reader = source.open_reader(remote_path).await?;
         let mut file = tokio::fs::File::create(&tmp_in).await?;
@@ -369,8 +372,13 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
     }
 
     // `ffmpeg` (cross-platform if installed) handles both MOV/MP4 video frames and HEIC.
-    let ffmpeg_ok = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+    let mut ffmpeg_cmd = Command::new("ffmpeg");
+    ffmpeg_cmd.args(["-y", "-loglevel", "error"]);
+    if matches!(ext, "mov" | "mp4") {
+        ffmpeg_cmd.args(["-ss", "0.5"]);
+    }
+    let ffmpeg_ok = ffmpeg_cmd
+        .arg("-i")
         .arg(input)
         .args(["-vframes", "1", "-vf", "scale=256:-1"])
         .arg(output)
@@ -381,8 +389,69 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
         return true;
     }
 
-    // Linux `heif-convert` fallback for HEIC/HEIF.
+    // macOS `qlmanage` handles local videos and QuickLook-supported media without ffmpeg.
+    if cfg!(target_os = "macos")
+        && let Some(parent) = output.parent()
+    {
+        let ql_ok = Command::new("qlmanage")
+            .args(["-t", "-s", "256", "-o"])
+            .arg(parent)
+            .arg(input)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ql_ok && let Some(name) = input.file_name().and_then(|n| n.to_str()) {
+            let generated = parent.join(format!("{name}.png"));
+            if generated.exists() {
+                let ok = fs::read(&generated)
+                    .ok()
+                    .and_then(|b| resize_and_save_jpeg(&b, output).ok())
+                    .is_some();
+                let _ = fs::remove_file(&generated);
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Linux `ffmpegthumbnailer` fallback for local MOV/MP4 videos.
+    if matches!(ext, "mov" | "mp4")
+        && Command::new("ffmpegthumbnailer")
+            .arg("-i")
+            .arg(input)
+            .arg("-o")
+            .arg(output)
+            .args(["-s", "256"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        && output.exists()
+    {
+        return true;
+    }
+
+    // Linux `heif-thumbnailer` / `heif-convert` fallback for HEIC/HEIF.
     if matches!(ext, "heic" | "heif") {
+        let tmp_png = output.with_extension("thumb.png");
+        if Command::new("heif-thumbnailer")
+            .arg(input)
+            .arg(&tmp_png)
+            .args(["-s", "256"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            && tmp_png.exists()
+        {
+            let ok = fs::read(&tmp_png)
+                .ok()
+                .and_then(|b| resize_and_save_jpeg(&b, output).ok())
+                .is_some();
+            let _ = fs::remove_file(&tmp_png);
+            if ok {
+                return true;
+            }
+        }
         let tmp_jpg = output.with_extension("full.jpg");
         let converted = Command::new("heif-convert")
             .arg(input)
