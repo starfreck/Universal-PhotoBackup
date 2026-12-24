@@ -20,7 +20,7 @@ if [[ "$FLAVOR" == "gnome" ]]; then
 elif [[ "$FLAVOR" == "kde" ]]; then
   cmake -S "$ROOT_DIR/apps/linux-kde" -B "$ROOT_DIR/apps/linux-kde/build" -DCMAKE_BUILD_TYPE=Release
   cmake --build "$ROOT_DIR/apps/linux-kde/build" -j"$(nproc)"
-  APP_BIN="$ROOT_DIR/apps/linux-kde/build/iphone-raw-backup-kde"
+  APP_BIN="$ROOT_DIR/apps/linux-kde/build/universal-photobackup-kde"
   EXEC_NAME="universal-photobackup-kde"
   DISPLAY_NAME="Universal PhotoBackup (KDE)"
 else
@@ -82,5 +82,5 @@ fi
 
 # 4. Build .AppImage (via appimagetool if available)
 if command -v appimagetool >/dev/null 2>&1; then
-  ARCH=x86_64 appimagetool "$APPDIR" "$DIST_DIR/${PKG_NAME}-${VERSION}-x86_64.AppImage"
+  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 appimagetool "$APPDIR" "$DIST_DIR/${PKG_NAME}-${VERSION}-x86_64.AppImage"
 fi
