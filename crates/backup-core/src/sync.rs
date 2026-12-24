@@ -501,6 +501,15 @@ pub fn delete_photo_from_disk(
     dest_name: &str,
     remove_orphan_aae: bool,
 ) -> Result<usize, BackupError> {
+    let valid_single_name = Path::new(dest_name)
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(dest_name));
+    if !valid_single_name || dest_name.is_empty() {
+        return Err(BackupError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid backup filename: {dest_name}"),
+        )));
+    }
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let mut index = BackupIndex::open(&meta_dir)?;
 
@@ -533,6 +542,9 @@ where
     E: FnMut(WorkerEvent),
 {
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    if source_dir == backup_dir {
+        return Ok((0, 0, 0));
+    }
     let mut index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
 
@@ -554,7 +566,7 @@ where
             break;
         }
         // Skip anything inside an existing .iphone-backup metadata directory.
-        if rf.remote_path.contains("/.iphone-backup/") {
+        if rf.remote_path.split('/').any(|seg| seg == ".iphone-backup") {
             continue;
         }
 

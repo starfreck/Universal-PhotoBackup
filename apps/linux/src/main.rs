@@ -585,6 +585,49 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             progress_bar.set_fraction(sess.progress_fraction);
             backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
 
+            let mut thumbs_to_fetch = Vec::new();
+            for item in &sess.items {
+                let matches = match sess.filter {
+                    FilterMode::All => true,
+                    FilterMode::Pending => item.status == FileStatus::Pending,
+                    FilterMode::BackedUp => item.status == FileStatus::BackedUp,
+                    FilterMode::Archived => item.status == FileStatus::Archived,
+                };
+                if matches
+                    && !sess.thumbnails.contains_key(&item.remote_path)
+                    && !sess.requested_thumbs.contains(&item.remote_path)
+                {
+                    thumbs_to_fetch.push((
+                        item.remote_path.clone(),
+                        item.size,
+                        item.mtime_secs,
+                        item.dest_name.clone(),
+                    ));
+                }
+            }
+            let thumb_cfg = st.configs.get(udid).cloned();
+            let thumb_udid = udid.clone();
+            drop(st);
+            if !thumbs_to_fetch.is_empty() {
+                let mut st = state.borrow_mut();
+                if let Some(sess) = st.sessions.get_mut(&thumb_udid) {
+                    for (rp, _, _, _) in &thumbs_to_fetch {
+                        sess.requested_thumbs.insert(rp.clone());
+                    }
+                    if let Some(w) = &mut sess.worker {
+                        w.send(&WorkerCommand::GenerateThumbnails {
+                            udid: thumb_udid.clone(),
+                            backup_dir: thumb_cfg.map(|c| c.backup_dir),
+                            items: thumbs_to_fetch,
+                            mock_source_dir: sess.mock_source_dir.clone(),
+                        });
+                    }
+                }
+            }
+            let st = state.borrow();
+            let Some(sess) = st.sessions.get(&thumb_udid) else {
+                return;
+            };
             let filtered: Vec<&MediaItemInfo> = sess
                 .items
                 .iter()
@@ -797,6 +840,80 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 }
                 ref_ui();
             }
+        });
+    }
+
+    // Wire device selection & photo selection for right Inspector
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        sidebar_list.connect_row_activated(move |_, row| {
+            let idx = row.index() as usize;
+            let mut changed = false;
+            {
+                let mut st = st.borrow_mut();
+                if let Some(udid) = st.devices.get(idx).map(|d| d.udid.clone()) {
+                    st.selected_udid = Some(udid);
+                    changed = true;
+                }
+            }
+            if changed {
+                ref_ui();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        flow_grid.connect_child_activated(move |_, child| {
+            let idx = child.index() as usize;
+            {
+                let mut st = st.borrow_mut();
+                if let Some(udid) = st.selected_udid.clone()
+                    && let Some(sess) = st.sessions.get_mut(&udid)
+                {
+                    let filtered: Vec<MediaItemInfo> = sess
+                        .items
+                        .iter()
+                        .filter(|item| match sess.filter {
+                            FilterMode::All => true,
+                            FilterMode::Pending => item.status == FileStatus::Pending,
+                            FilterMode::BackedUp => item.status == FileStatus::BackedUp,
+                            FilterMode::Archived => item.status == FileStatus::Archived,
+                        })
+                        .cloned()
+                        .collect();
+                    sess.selected_item = filtered.get(idx).cloned();
+                }
+            }
+            ref_ui();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        table_list.connect_row_activated(move |_, row| {
+            let idx = row.index() as usize;
+            {
+                let mut st = st.borrow_mut();
+                if let Some(udid) = st.selected_udid.clone()
+                    && let Some(sess) = st.sessions.get_mut(&udid)
+                {
+                    let filtered: Vec<MediaItemInfo> = sess
+                        .items
+                        .iter()
+                        .filter(|item| match sess.filter {
+                            FilterMode::All => true,
+                            FilterMode::Pending => item.status == FileStatus::Pending,
+                            FilterMode::BackedUp => item.status == FileStatus::BackedUp,
+                            FilterMode::Archived => item.status == FileStatus::Archived,
+                        })
+                        .cloned()
+                        .collect();
+                    sess.selected_item = filtered.get(idx).cloned();
+                }
+            }
+            ref_ui();
         });
     }
 
@@ -1177,7 +1294,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
     );
     about_box.append(
         &gtk4::Label::builder()
-            .label("Version 0.1.0")
+            .label("Version 0.1.1")
             .css_classes(["caption", "dim-label"])
             .build(),
     );

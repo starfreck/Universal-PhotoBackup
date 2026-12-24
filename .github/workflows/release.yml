@@ -18,7 +18,7 @@ jobs:
       - name: Build release backup-worker + SwiftUI .app
         run: |
           chmod +x apps/macos/bundle_app.sh
-          ./apps/macos/bundle_app.sh --release
+          APP_VERSION="${GITHUB_REF_NAME#v}" ./apps/macos/bundle_app.sh --release
           mkdir -p dist/dmg
           cp -R "apps/macos/build/Universal PhotoBackup.app" dist/dmg/
           ln -s /Applications dist/dmg/Applications

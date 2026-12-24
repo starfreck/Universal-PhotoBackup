@@ -14,12 +14,13 @@ namespace iPhoneRawBackup;
 
 public sealed partial class MainWindow : Window
 {
-    private record MediaItem(string RemotePath, string Name, string Type, ulong Size, string Status, string? LocalPath);
+    private record MediaItem(string RemotePath, string Name, string Type, ulong Size, string Status, string? DestName);
 
     private readonly string _workerPath;
     private WorkerClient? _worker;
     private string? _activeUdid;
     private string? _backupDir;
+    private bool _isRunning;
     private bool _autoBackup;
     private bool _includeVideos = true;
     private bool _includeAae;
@@ -61,6 +62,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void SetRunning(bool running)
+    {
+        _isRunning = running;
+        BackupProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        BackupBtn.Label = running ? "Pause" : "Start Backup";
+        BackupBtn.Icon = new SymbolIcon(running ? Symbol.Pause : Symbol.Play);
+    }
+
     private void HandleWorkerEvent(string? type, JsonElement root)
     {
         if (type == "scan_complete")
@@ -73,17 +82,42 @@ public sealed partial class MainWindow : Window
                 var ext = Path.GetExtension(name).TrimStart('.').ToUpperInvariant();
                 var size = it.GetProperty("size").GetUInt64();
                 var status = it.GetProperty("status").GetString() ?? "";
-                string? localPath = it.TryGetProperty("local_path", out var lp) && lp.ValueKind == JsonValueKind.String
-                    ? lp.GetString()
+                string? destName = it.TryGetProperty("dest_name", out var dn) && dn.ValueKind == JsonValueKind.String
+                    ? dn.GetString()
                     : null;
-                _items.Add(new MediaItem(remotePath, name, ext, size, status, localPath));
+                _items.Add(new MediaItem(remotePath, name, ext, size, status, destName));
             }
             StatusText.Text = $"{root.GetProperty("total_files").GetInt32()} items • {root.GetProperty("pending_files").GetInt32()} pending";
             RefreshViews();
         }
+        else if (type == "file_progress")
+        {
+            var destName = root.GetProperty("dest_name").GetString() ?? "";
+            StatusText.Text = $"Backing up {destName}...";
+        }
+        else if (type == "file_completed")
+        {
+            var rp = root.GetProperty("remote_path").GetString() ?? "";
+            var dn = root.GetProperty("dest_name").GetString();
+            var idx = _items.FindIndex(i => i.RemotePath == rp);
+            if (idx >= 0)
+            {
+                _items[idx] = _items[idx] with { Status = "backed_up", DestName = dn };
+                RefreshViews();
+            }
+        }
+        else if (type == "deleted_from_disk")
+        {
+            var rp = root.GetProperty("remote_path").GetString() ?? "";
+            _items.RemoveAll(i => i.RemotePath == rp);
+            _selectedItem = null;
+            InspectorSplit.IsPaneOpen = false;
+            RefreshViews();
+            OnScanClick(this, new RoutedEventArgs());
+        }
         else if (type == "backup_complete" || type == "verify_complete" || type == "import_complete")
         {
-            BackupProgress.Visibility = Visibility.Collapsed;
+            SetRunning(false);
             StatusBanner.Severity = InfoBarSeverity.Success;
             StatusBanner.Title = "Complete";
             StatusBanner.Message = $"Finished: {type}";
@@ -92,7 +126,7 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "error")
         {
-            BackupProgress.Visibility = Visibility.Collapsed;
+            SetRunning(false);
             StatusBanner.Severity = InfoBarSeverity.Error;
             StatusBanner.Title = "Error";
             StatusBanner.Message = root.GetProperty("message").GetString() ?? "Unknown error";
@@ -144,15 +178,19 @@ public sealed partial class MainWindow : Window
 
     private void OnRevealClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedItem?.LocalPath is { Length: > 0 } path && File.Exists(path))
+        if (_backupDir is not null && _selectedItem?.DestName is { Length: > 0 } dest)
         {
-            Process.Start("explorer.exe", $"/select,\"{path}\"");
+            var path = Path.Combine(_backupDir, dest);
+            if (File.Exists(path))
+            {
+                Process.Start("explorer.exe", $"/select,\"{path}\"");
+            }
         }
     }
 
     private async void OnDeleteClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedItem is null || _activeUdid is null || _backupDir is null) return;
+        if (_selectedItem?.DestName is not { Length: > 0 } dest || _activeUdid is null || _backupDir is null) return;
         var confirm = new ContentDialog
         {
             Title = "Delete from Disk?",
@@ -166,13 +204,40 @@ public sealed partial class MainWindow : Window
         {
             _worker?.Send(new
             {
-                type = "delete_photo",
+                type = "delete_from_disk",
                 udid = _activeUdid,
                 backup_dir = _backupDir,
                 remote_path = _selectedItem.RemotePath,
-                prune_aae = _pruneOrphanAae
+                dest_name = dest,
+                remove_orphan_aae = _pruneOrphanAae
             });
-            InspectorSplit.IsPaneOpen = false;
+        }
+    }
+
+    private bool TryLockFolder(string dir, string udid, out string? error)
+    {
+        error = null;
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = _workerPath,
+                Arguments = $"--lock-folder \"{dir}\" \"{udid}\"",
+                UseShellExecute = false,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            });
+            if (proc is null) return false;
+            var err = proc.StandardError.ReadToEnd().Trim();
+            proc.WaitForExit();
+            if (proc.ExitCode == 0) return true;
+            error = string.IsNullOrEmpty(err) ? "Folder is locked to another iPhone." : err;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
         }
     }
 
@@ -187,14 +252,25 @@ public sealed partial class MainWindow : Window
             var folderBtn = new Button { Content = string.IsNullOrEmpty(_backupDir) ? "Choose Locked Folder..." : _backupDir };
             folderBtn.Click += async (_, _) =>
             {
+                if (_activeUdid is null) return;
                 var picker = new FolderPicker();
                 picker.FileTypeFilter.Add("*");
                 InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
                 var folder = await picker.PickSingleFolderAsync();
                 if (folder is not null)
                 {
-                    _backupDir = folder.Path;
-                    folderBtn.Content = _backupDir;
+                    if (TryLockFolder(folder.Path, _activeUdid, out var err))
+                    {
+                        _backupDir = folder.Path;
+                        folderBtn.Content = _backupDir;
+                    }
+                    else
+                    {
+                        StatusBanner.Severity = InfoBarSeverity.Error;
+                        StatusBanner.Title = "Folder Lock Error";
+                        StatusBanner.Message = err ?? "Cannot lock folder";
+                        StatusBanner.IsOpen = true;
+                    }
                 }
             };
             var tipBanner = new InfoBar
@@ -205,7 +281,6 @@ public sealed partial class MainWindow : Window
                 Title = "iPhone Raw Transfer Tip",
                 Message = "On iPhone, open Settings -> Apps -> Photos -> Transfer to Mac or PC -> Keep Originals to avoid on-device JPEG conversion."
             };
-
             var aboutRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(0, 6, 0, 0) };
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.svg");
             if (File.Exists(iconPath))
@@ -219,7 +294,7 @@ public sealed partial class MainWindow : Window
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.0 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.1 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
@@ -260,15 +335,22 @@ public sealed partial class MainWindow : Window
 
     private void OnBackupClick(object sender, RoutedEventArgs e)
     {
+        if (_isRunning)
+        {
+            _worker?.Send(new { type = "cancel" });
+            SetRunning(false);
+            StatusText.Text = "Paused";
+            return;
+        }
         if (_activeUdid is null || _backupDir is null) return;
-        BackupProgress.Visibility = Visibility.Visible;
+        SetRunning(true);
         _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
     }
 
     private void OnVerifyClick(object sender, RoutedEventArgs e)
     {
         if (_activeUdid is null || _backupDir is null) return;
-        BackupProgress.Visibility = Visibility.Visible;
+        SetRunning(true);
         _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae });
     }
 
@@ -280,7 +362,7 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
-        BackupProgress.Visibility = Visibility.Visible;
+        SetRunning(true);
         _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae });
     }
 }

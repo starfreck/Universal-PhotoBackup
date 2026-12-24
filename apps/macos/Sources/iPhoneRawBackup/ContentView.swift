@@ -64,6 +64,14 @@ struct ContentView: View {
                 openSettings()
             }
         }
+        .alert("Folder Lock Error", isPresented: Binding(
+            get: { store.alertMessage != nil },
+            set: { if !$0 { store.alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { store.alertMessage = nil }
+        } message: {
+            Text(store.alertMessage ?? "")
+        }
     }
 }
 

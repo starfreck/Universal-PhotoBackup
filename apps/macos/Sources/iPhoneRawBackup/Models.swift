@@ -83,6 +83,26 @@ enum ViewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private final class LineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func appendAndDrainLines(_ chunk: Data) -> [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        data.append(chunk)
+        var lines: [Data] = []
+        while let nl = data.firstIndex(of: 0x0A) {
+            let lineData = data.subdata(in: data.startIndex..<nl)
+            data.removeSubrange(data.startIndex...nl)
+            if !lineData.isEmpty {
+                lines.append(lineData)
+            }
+        }
+        return lines
+    }
+}
+
 final class WorkerClient {
     private let process: Process
     private let stdinPipe: Pipe
@@ -96,13 +116,15 @@ final class WorkerClient {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
 
+        let lineBuffer = LineBuffer()
         outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for line in text.split(separator: "\n") {
-                if let lineData = line.data(using: .utf8) {
-                    onEvent(lineData)
-                }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            for lineData in lineBuffer.appendAndDrainLines(chunk) {
+                onEvent(lineData)
             }
         }
 
@@ -146,6 +168,8 @@ final class DeviceSession: ObservableObject {
 
     var mockSourceDir: String?
     private var worker: WorkerClient?
+    private var lastConfig: DeviceConfig?
+    private var requestedThumbs: Set<String> = []
     private var completedBytes: UInt64 = 0
     private var totalPendingBytes: UInt64 = 0
 
@@ -162,6 +186,7 @@ final class DeviceSession: ObservableObject {
     }
 
     func scan(cfg: DeviceConfig) {
+        lastConfig = cfg
         statusLine = "Scanning iPhone DCIM..."
         var cmd: [String: Any] = [
             "type": "scan",
@@ -175,6 +200,7 @@ final class DeviceSession: ObservableObject {
     }
 
     func startBackup(cfg: DeviceConfig) {
+        lastConfig = cfg
         isRunning = true
         completedBytes = 0
         progressValue = 0
@@ -197,6 +223,7 @@ final class DeviceSession: ObservableObject {
     }
 
     func verify(cfg: DeviceConfig) {
+        lastConfig = cfg
         isRunning = true
         statusLine = "Verifying BLAKE3 hashes..."
         worker?.send([
@@ -208,6 +235,7 @@ final class DeviceSession: ObservableObject {
     }
 
     func importFolder(sourceDir: String, cfg: DeviceConfig) {
+        lastConfig = cfg
         isRunning = true
         statusLine = "Importing from \(URL(fileURLWithPath: sourceDir).lastPathComponent)..."
         worker?.send([
@@ -234,7 +262,10 @@ final class DeviceSession: ObservableObject {
 
     func requestThumbnails(for batch: [MediaItemInfo], cfg: DeviceConfig) {
         let req = batch.compactMap { item -> [Any]? in
-            if thumbnails[item.remotePath] != nil { return nil }
+            if thumbnails[item.remotePath] != nil || requestedThumbs.contains(item.remotePath) {
+                return nil
+            }
+            requestedThumbs.insert(item.remotePath)
             return [item.remotePath, item.size, item.mtimeSecs, item.destName as Any]
         }
         guard !req.isEmpty else { return }
@@ -295,9 +326,21 @@ final class DeviceSession: ObservableObject {
             let miss = event["missing_count"] as? Int ?? 0
             let corr = event["corrupted_count"] as? Int ?? 0
             statusLine = "Verified: \(ok) OK, \(miss) missing, \(corr) corrupted"
+            if let cfg = lastConfig { scan(cfg: cfg) }
+        case "import_complete":
+            isRunning = false
+            progressValue = 1.0
+            let imp = event["imported_count"] as? Int ?? 0
+            let dup = event["deduped_count"] as? Int ?? 0
+            statusLine = "Imported \(imp) files (\(dup) duplicates skipped)"
+            if let cfg = lastConfig { scan(cfg: cfg) }
         case "deleted_from_disk":
+            if let rp = event["remote_path"] as? String {
+                items.removeAll { $0.remotePath == rp }
+            }
             selectedItem = nil
             statusLine = "Deleted from disk"
+            if let cfg = lastConfig { scan(cfg: cfg) }
         case "error":
             isRunning = false
             statusLine = "Error: \(event["message"] as? String ?? "unknown")"
@@ -314,6 +357,7 @@ final class AppStore: ObservableObject {
     @Published var sessions: [String: DeviceSession] = [:]
     @Published var selectedDeviceId: String?
     @Published var settingsDeviceId: String?
+    @Published var alertMessage: String?
 
     let demoMode: Bool
     let workerURL: URL
@@ -353,9 +397,16 @@ final class AppStore: ObservableObject {
         let lockProc = Process()
         lockProc.executableURL = workerURL
         lockProc.arguments = ["--lock-folder", url.path, udid]
+        let errPipe = Pipe()
+        lockProc.standardError = errPipe
         try? lockProc.run()
         lockProc.waitUntilExit()
-        guard lockProc.terminationStatus == 0 else { return nil }
+        guard lockProc.terminationStatus == 0 else {
+            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            alertMessage = (msg?.isEmpty == false ? msg! : "Folder is already locked to a different iPhone.")
+            return nil
+        }
 
         var cfg = configs[udid] ?? DeviceConfig(backupDir: url.path)
         cfg.backupDir = url.path
@@ -419,7 +470,15 @@ final class AppStore: ObservableObject {
            FileManager.default.isExecutableFile(atPath: bundled.path) {
             return bundled
         }
-        return URL(fileURLWithPath: "/Users/vasu/.gemini/antigravity/scratch/iphone-backup/target/debug/backup-worker")
+        let cwd = FileManager.default.currentDirectoryPath
+        for candidate in [
+            "\(cwd)/target/release/backup-worker",
+            "\(cwd)/target/debug/backup-worker",
+            "/usr/local/bin/backup-worker"
+        ] where FileManager.default.isExecutableFile(atPath: candidate) {
+            return URL(fileURLWithPath: candidate)
+        }
+        return URL(fileURLWithPath: "backup-worker")
     }
 
     private static func prepareDemoData(

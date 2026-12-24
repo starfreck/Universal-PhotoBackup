@@ -67,29 +67,49 @@ async fn main() {
         return;
     }
 
-    let stdin = io::stdin();
     let cancel = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCommand>();
+    let cancel_reader = Arc::clone(&cancel);
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let cmd: WorkerCommand = match serde_json::from_str(trimmed) {
-            Ok(c) => c,
-            Err(err) => {
-                emit_event(&WorkerEvent::Error {
-                    udid: String::new(),
-                    message: format!("invalid command JSON: {err}"),
-                });
+    // Read stdin on a dedicated blocking thread so Cancel flips immediately mid-transfer.
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-        };
+            match serde_json::from_str::<WorkerCommand>(trimmed) {
+                Ok(WorkerCommand::Cancel) => {
+                    cancel_reader.store(true, Ordering::Relaxed);
+                }
+                Ok(WorkerCommand::Shutdown) => {
+                    cancel_reader.store(true, Ordering::Relaxed);
+                    let _ = cmd_tx.send(WorkerCommand::Shutdown);
+                    break;
+                }
+                Ok(cmd) => {
+                    if cmd_tx.send(cmd).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    emit_event(&WorkerEvent::Error {
+                        udid: String::new(),
+                        message: format!("invalid command JSON: {err}"),
+                    });
+                }
+            }
+        }
+    });
 
+    let mut afc_cache: std::collections::HashMap<String, AfcMediaSource> =
+        std::collections::HashMap::new();
+
+    while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             WorkerCommand::Shutdown => break,
             WorkerCommand::Cancel => {
@@ -103,19 +123,49 @@ async fn main() {
                 mock_source_dir,
             } => {
                 cancel.store(false, Ordering::Relaxed);
-                let source = match connect_source(&udid, mock_source_dir).await {
-                    Ok(s) => s,
-                    Err(message) => {
-                        emit_event(&WorkerEvent::Error { udid, message });
-                        continue;
+                let res = if let Some(dir) = mock_source_dir {
+                    let src = LocalMockSource::new(dir);
+                    scan_device(
+                        &src,
+                        &udid,
+                        &backup_dir,
+                        MediaFilter {
+                            include_videos,
+                            include_aae,
+                        },
+                    )
+                    .await
+                } else {
+                    if !afc_cache.contains_key(&udid) {
+                        match AfcMediaSource::connect_by_udid(&udid).await {
+                            Ok(afc) => {
+                                afc_cache.insert(udid.clone(), afc);
+                            }
+                            Err(err) => {
+                                emit_event(&WorkerEvent::Error {
+                                    udid,
+                                    message: err.to_string(),
+                                });
+                                continue;
+                            }
+                        }
                     }
+                    let filter = MediaFilter {
+                        include_videos,
+                        include_aae,
+                    };
+                    let mut first = scan_device(&afc_cache[&udid], &udid, &backup_dir, filter).await;
+                    if first.is_err() {
+                        afc_cache.remove(&udid);
+                        if let Ok(fresh) = AfcMediaSource::connect_by_udid(&udid).await {
+                            afc_cache.insert(udid.clone(), fresh);
+                            first = scan_device(&afc_cache[&udid], &udid, &backup_dir, filter).await;
+                        }
+                    }
+                    first
                 };
 
-                let filter = MediaFilter {
-                    include_videos,
-                    include_aae,
-                };
-                match scan_device(source.as_ref(), &udid, &backup_dir, filter).await {
+                match res {
                     Ok((_, items)) => {
                         let total_files = items.len();
                         let pending_files = items
@@ -203,23 +253,23 @@ async fn main() {
                 items,
                 mock_source_dir,
             } => {
-                let source = match connect_source(&udid, mock_source_dir).await {
-                    Ok(s) => s,
-                    Err(message) => {
-                        emit_event(&WorkerEvent::Error { udid, message });
-                        continue;
-                    }
-                };
                 let cache_dir = device_thumb_cache_dir(&udid);
                 let _ = prune_thumb_cache(&cache_dir, DEFAULT_THUMB_CACHE_MAX_BYTES);
-                if let Ok(results) = generate_thumbnails_batch(
-                    source.as_ref(),
-                    &cache_dir,
-                    backup_dir.as_deref(),
-                    &items,
-                )
-                .await
-                {
+                let res = if let Some(dir) = mock_source_dir {
+                    let src = LocalMockSource::new(dir);
+                    generate_thumbnails_batch(&src, &cache_dir, backup_dir.as_deref(), &items).await
+                } else {
+                    if !afc_cache.contains_key(&udid)
+                        && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
+                    {
+                        afc_cache.insert(udid.clone(), afc);
+                    }
+                    let Some(src) = afc_cache.get(&udid) else {
+                        continue;
+                    };
+                    generate_thumbnails_batch(src, &cache_dir, backup_dir.as_deref(), &items).await
+                };
+                if let Ok(results) = res {
                     for (remote_path, thumb_path) in results {
                         emit_event(&WorkerEvent::ThumbnailReady {
                             udid: udid.clone(),

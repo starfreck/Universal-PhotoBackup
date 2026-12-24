@@ -55,7 +55,21 @@ public:
     bool includeAae() const { return includeAae_; }
     bool pruneAae() const { return pruneAae_; }
 
-    void setBackupDir(const QString& v) { backupDir_ = v; emit settingsChanged(); }
+    void setBackupDir(const QString& v) {
+        if (v.isEmpty() || activeUdid_.isEmpty()) return;
+        QProcess lock;
+        lock.start(workerBinary(), {"--lock-folder", v, activeUdid_});
+        lock.waitForFinished(3000);
+        if (lock.exitCode() != 0) {
+            statusLine_ = QString::fromUtf8(lock.readAllStandardError()).trimmed();
+            if (statusLine_.isEmpty()) statusLine_ = "Folder is locked to a different iPhone";
+            emit statusChanged();
+            return;
+        }
+        backupDir_ = v;
+        emit settingsChanged();
+        scan();
+    }
     void setAutoBackup(bool v) { autoBackup_ = v; emit settingsChanged(); }
     void setIncludeVideos(bool v) { includeVideos_ = v; emit settingsChanged(); scan(); }
     void setIncludeAae(bool v) { includeAae_ = v; emit settingsChanged(); scan(); }
@@ -148,6 +162,15 @@ private:
             statusLine_ = QString("Finished: %1").arg(type);
             emit runningChanged();
             emit statusChanged();
+        } else if (type == "deleted_from_disk") {
+            const QString rp = ev["remote_path"].toString();
+            for (qsizetype i = items_.size() - 1; i >= 0; --i) {
+                if (items_[i].toMap()["remote_path"].toString() == rp) {
+                    items_.removeAt(i);
+                }
+            }
+            emit itemsChanged();
+            scan();
         } else if (type == "error") {
             isRunning_ = false;
             statusLine_ = ev["message"].toString();

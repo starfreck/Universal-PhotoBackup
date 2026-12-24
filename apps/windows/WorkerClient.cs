@@ -52,27 +52,40 @@ public sealed class WorkerClient : IDisposable
         }
     }
 
+    private readonly object _writeLock = new();
+
     public void Send(object command)
     {
         var json = JsonSerializer.Serialize(command);
-        _process.StandardInput.WriteLine(json);
-        _process.StandardInput.Flush();
+        lock (_writeLock)
+        {
+            _process.StandardInput.WriteLine(json);
+            _process.StandardInput.Flush();
+        }
     }
 
     public static List<ConnectedDevice> ListDevices(string workerExePath)
     {
-        using var proc = Process.Start(new ProcessStartInfo
+        try
         {
-            FileName = workerExePath,
-            Arguments = "--list-devices",
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-        });
-        if (proc is null) return new();
-        var output = proc.StandardOutput.ReadToEnd();
-        proc.WaitForExit();
-        return JsonSerializer.Deserialize<List<ConnectedDevice>>(output) ?? new();
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = workerExePath,
+                Arguments = "--list-devices",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+            });
+            if (proc is null) return new();
+            var output = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit();
+            if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(output)) return new();
+            return JsonSerializer.Deserialize<List<ConnectedDevice>>(output) ?? new();
+        }
+        catch
+        {
+            return new();
+        }
     }
 
     public void Dispose()
