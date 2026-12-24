@@ -1,0 +1,650 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::fs::File;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+use crate::BackupError;
+use crate::device::{MediaSource, RemoteMediaFile};
+use crate::index::{BackedUpEntry, BackupIndex, KnownFile};
+use crate::ipc::{FileStatus, MediaItemInfo, WorkerEvent};
+use crate::lock::ensure_folder_lock;
+
+const COPY_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB sequential chunks
+const DB_COMMIT_BATCH_SIZE: usize = 50;
+
+/// Controls which media types are included during scan and backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFilter {
+    pub include_videos: bool,
+    pub include_aae: bool,
+}
+
+impl Default for MediaFilter {
+    fn default() -> Self {
+        Self {
+            include_videos: true,
+            include_aae: false,
+        }
+    }
+}
+
+/// Returns true if `file_name` matches the active `MediaFilter`.
+pub fn is_supported_media(file_name: &str, filter: MediaFilter) -> bool {
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "heic" | "heif" | "png" | "dng" | "raw" | "gif" | "tiff" | "tif" => true,
+        "mov" | "mp4" => filter.include_videos,
+        "aae" => filter.include_aae,
+        _ => false,
+    }
+}
+
+/// Computes a non-colliding flat destination filename inside `backup_dir`.
+pub fn resolve_dest_filename(
+    backup_dir: &Path,
+    desired_name: &str,
+    blake3_hex: &str,
+    mtime_secs: i64,
+) -> String {
+    if !backup_dir.join(desired_name).exists() {
+        return desired_name.to_string();
+    }
+
+    let path = Path::new(desired_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(desired_name);
+    let ext = path.extension().and_then(|e| e.to_str());
+    let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
+
+    let mut attempt = 0u32;
+    loop {
+        let suffix = if attempt == 0 {
+            format!("{mtime_secs}_{short_hash}")
+        } else {
+            format!("{mtime_secs}_{short_hash}_{attempt}")
+        };
+        let candidate = match ext {
+            Some(e) => format!("{stem}_{suffix}.{e}"),
+            None => format!("{stem}_{suffix}"),
+        };
+        if !backup_dir.join(&candidate).exists() {
+            return candidate;
+        }
+        attempt += 1;
+    }
+}
+
+/// Streams `reader` through a bounded 4 MiB pipeline into `.iphone-backup/`,
+/// overlapping USB reads with BLAKE3 hashing and SSD writes, then atomically renames.
+pub async fn atomic_copy_and_hash<R, F, H>(
+    reader: &mut R,
+    backup_dir: &Path,
+    meta_dir: &Path,
+    udid: &str,
+    desired_name: &str,
+    mtime_secs: i64,
+    find_existing_by_hash: H,
+    mut on_progress: F,
+) -> Result<(String, String, u64), BackupError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(u64),
+    H: FnOnce(&str) -> Option<String>,
+{
+    let short_udid: String = udid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let tmp_name = format!("tmp_{short_udid}_{desired_name}");
+    let tmp_path = meta_dir.join(tmp_name);
+
+    let result = async {
+        let mut tmp_file = File::create(&tmp_path).await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+
+        let read_fut = async {
+            loop {
+                let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+                let mut filled = 0usize;
+                while filled < COPY_CHUNK_BYTES {
+                    let n = reader.read(&mut chunk[filled..]).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
+                    break;
+                }
+                chunk.truncate(filled);
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            drop(tx);
+            Ok::<_, BackupError>(())
+        };
+
+        let write_fut = async {
+            let mut hasher = blake3::Hasher::new();
+            let mut total_written = 0u64;
+            while let Some(chunk) = rx.recv().await {
+                hasher.update(&chunk);
+                tmp_file.write_all(&chunk).await?;
+                total_written += chunk.len() as u64;
+                on_progress(total_written);
+            }
+            Ok::<_, BackupError>((hasher, total_written))
+        };
+
+        let (read_res, write_res) = tokio::join!(read_fut, write_fut);
+        read_res?;
+        let (hasher, total_written) = write_res?;
+
+        let blake3_hex = hasher.finalize().to_hex().to_string();
+
+        // Deduplicate: if identical content already exists in backup_dir, keep existing file.
+        if let Some(existing_dest) = find_existing_by_hash(&blake3_hex)
+            && backup_dir.join(&existing_dest).exists()
+        {
+            drop(tmp_file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Ok((existing_dest, blake3_hex, total_written));
+        }
+
+        tmp_file.sync_all().await?;
+        drop(tmp_file);
+
+        let dest_name = resolve_dest_filename(backup_dir, desired_name, &blake3_hex, mtime_secs);
+        let dest_path = backup_dir.join(&dest_name);
+        tokio::fs::rename(&tmp_path, &dest_path).await?;
+
+        Ok::<_, BackupError>((dest_name, blake3_hex, total_written))
+    }
+    .await;
+
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    result
+}
+
+/// Checks whether a remote file is already backed up and present on disk.
+fn is_already_backed_up(
+    remote: &RemoteMediaFile,
+    known: &HashMap<String, KnownFile>,
+    backup_dir: &Path,
+) -> Option<String> {
+    let entry = known.get(&remote.remote_path)?;
+    if entry.file_size == remote.size
+        && entry.mtime_secs == remote.mtime_secs
+        && backup_dir.join(&entry.dest_name).exists()
+    {
+        Some(entry.dest_name.clone())
+    } else {
+        None
+    }
+}
+
+/// Scans `source` against `backup_dir`'s locked index and returns per-file status.
+pub async fn scan_device<S: MediaSource + ?Sized>(
+    source: &S,
+    udid: &str,
+    backup_dir: &Path,
+    filter: MediaFilter,
+) -> Result<(PathBuf, Vec<MediaItemInfo>), BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+    let dir_cache = index.load_dir_cache()?;
+
+    let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
+    index.upsert_dir_cache(&updated_dirs)?;
+    let mut on_device = HashSet::with_capacity(remote_files.len());
+    let mut items: Vec<MediaItemInfo> = remote_files
+        .into_iter()
+        .map(|rf| {
+            on_device.insert(rf.remote_path.clone());
+            let dest_name = is_already_backed_up(&rf, &known, backup_dir);
+            let status = if dest_name.is_some() {
+                FileStatus::BackedUp
+            } else {
+                FileStatus::Pending
+            };
+            MediaItemInfo {
+                remote_path: rf.remote_path,
+                file_name: rf.file_name,
+                size: rf.size,
+                mtime_secs: rf.mtime_secs,
+                status,
+                dest_name,
+            }
+        })
+        .collect();
+
+    // Include archived items: present in backup folder + index.db, but removed from iPhone.
+    for (remote_path, entry) in &known {
+        if !on_device.contains(remote_path) && backup_dir.join(&entry.dest_name).exists() {
+            items.push(MediaItemInfo {
+                remote_path: remote_path.clone(),
+                file_name: entry.dest_name.clone(),
+                size: entry.file_size,
+                mtime_secs: entry.mtime_secs,
+                status: FileStatus::Archived,
+                dest_name: Some(entry.dest_name.clone()),
+            });
+        }
+    }
+
+    Ok((meta_dir, items))
+}
+
+/// Runs an incremental flat backup of all pending files from `source` to `backup_dir`.
+pub async fn run_backup<S, E>(
+    source: &S,
+    udid: &str,
+    backup_dir: &Path,
+    filter: MediaFilter,
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    S: MediaSource + ?Sized,
+    E: FnMut(WorkerEvent),
+{
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+    let dir_cache = index.load_dir_cache()?;
+    let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
+    index.upsert_dir_cache(&updated_dirs)?;
+
+    let mut copied_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
+    let mut known_hashes: HashMap<String, String> = known
+        .values()
+        .map(|k| (k.blake3_hex.clone(), k.dest_name.clone()))
+        .collect();
+
+    for rf in remote_files {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if is_already_backed_up(&rf, &known, backup_dir).is_some() {
+            skipped_count += 1;
+            continue;
+        }
+
+        let mut reader = match source.open_reader(&rf.remote_path).await {
+            Ok(r) => r,
+            Err(err) => {
+                failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to open {}: {err}", rf.remote_path),
+                });
+                continue;
+            }
+        };
+
+        let remote_path_clone = rf.remote_path.clone();
+        let file_name_clone = rf.file_name.clone();
+        let total_bytes = rf.size;
+        let udid_str = udid.to_string();
+
+        let copy_res = atomic_copy_and_hash(
+            &mut reader,
+            backup_dir,
+            &meta_dir,
+            udid,
+            &rf.file_name,
+            rf.mtime_secs,
+            |hash| {
+                known_hashes
+                    .get(hash)
+                    .cloned()
+                    .or_else(|| index.find_by_hash(hash).ok().flatten())
+            },
+            |bytes_written| {
+                emit(WorkerEvent::FileProgress {
+                    udid: udid_str.clone(),
+                    remote_path: remote_path_clone.clone(),
+                    dest_name: file_name_clone.clone(),
+                    bytes_written,
+                    total_bytes,
+                });
+            },
+        )
+        .await;
+
+        match copy_res {
+            Ok((dest_name, blake3_hex, actual_size)) => {
+                known_hashes.insert(blake3_hex.clone(), dest_name.clone());
+                copied_count += 1;
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+
+                emit(WorkerEvent::FileCompleted {
+                    udid: udid.to_string(),
+                    remote_path: rf.remote_path.clone(),
+                    dest_name: dest_name.clone(),
+                    blake3_hex: blake3_hex.clone(),
+                });
+
+                pending_batch.push(BackedUpEntry {
+                    remote_path: rf.remote_path,
+                    file_size: actual_size,
+                    mtime_secs: rf.mtime_secs,
+                    blake3_hex,
+                    dest_name,
+                    backed_up_at: now_secs,
+                });
+
+                if pending_batch.len() >= DB_COMMIT_BATCH_SIZE {
+                    index.insert_batch(&pending_batch)?;
+                    pending_batch.clear();
+                }
+            }
+            Err(err) => {
+                failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to copy {}: {err}", rf.remote_path),
+                });
+            }
+        }
+    }
+
+    if !pending_batch.is_empty() {
+        index.insert_batch(&pending_batch)?;
+    }
+
+    Ok((copied_count, skipped_count, failed_count))
+}
+
+/// Re-hashes all backed-up files in `backup_dir` against `index.db` using BLAKE3.
+/// Missing or corrupted entries are removed from the index so the next scan marks them Pending.
+/// When `prune_orphan_aae_files` is true, `.AAE` sidecars with no matching media stem are deleted.
+pub async fn verify_backup(
+    udid: &str,
+    backup_dir: &Path,
+    prune_orphan_aae_files: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<(usize, usize, usize, usize), BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+
+    let mut verified_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut corrupted_count = 0usize;
+    let mut invalid_paths = Vec::new();
+    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+
+    for (remote_path, entry) in known {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let disk_path = backup_dir.join(&entry.dest_name);
+        if !disk_path.exists() {
+            missing_count += 1;
+            invalid_paths.push(remote_path);
+            continue;
+        }
+
+        let mut file = match File::open(&disk_path).await {
+            Ok(f) => f,
+            Err(_) => {
+                missing_count += 1;
+                invalid_paths.push(remote_path);
+                continue;
+            }
+        };
+
+        let mut hasher = blake3::Hasher::new();
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual_hex = hasher.finalize().to_hex().to_string();
+        if actual_hex == entry.blake3_hex {
+            verified_count += 1;
+        } else {
+            corrupted_count += 1;
+            invalid_paths.push(remote_path);
+        }
+    }
+
+    index.remove_paths(&invalid_paths)?;
+    let orphan_aae_removed = if prune_orphan_aae_files && !cancel.load(Ordering::Relaxed) {
+        prune_orphan_aae(backup_dir, &mut index)?
+    } else {
+        0
+    };
+
+    Ok((
+        verified_count,
+        missing_count,
+        corrupted_count,
+        orphan_aae_removed,
+    ))
+}
+
+/// Removes `.AAE` sidecar files in `backup_dir` that no longer have a matching media file stem.
+pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<usize, BackupError> {
+    let mut media_stems = HashSet::new();
+    let mut aae_files = Vec::new();
+
+    for entry in std::fs::read_dir(backup_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("aae") {
+            aae_files.push((path.clone(), stem.to_ascii_lowercase()));
+        } else {
+            media_stems.insert(stem.to_ascii_lowercase());
+        }
+    }
+
+    let orphan_names: HashSet<String> = aae_files
+        .into_iter()
+        .filter(|(_, stem)| !media_stems.contains(stem))
+        .filter_map(|(path, _)| {
+            let name = path.file_name()?.to_string_lossy().to_string();
+            std::fs::remove_file(&path).ok().map(|_| name)
+        })
+        .collect();
+
+    if orphan_names.is_empty() {
+        return Ok(0);
+    }
+
+    let known = index.load_known_map()?;
+    let to_remove: Vec<String> = known
+        .into_iter()
+        .filter(|(_, k)| orphan_names.contains(&k.dest_name))
+        .map(|(rp, _)| rp)
+        .collect();
+    index.remove_paths(&to_remove)?;
+
+    Ok(orphan_names.len())
+}
+
+/// Deletes `dest_name` from `backup_dir` and unindexes `remote_path`.
+/// If `remove_orphan_aae` is true, also removes any orphaned `.AAE` sidecars.
+pub fn delete_photo_from_disk(
+    udid: &str,
+    backup_dir: &Path,
+    remote_path: &str,
+    dest_name: &str,
+    remove_orphan_aae: bool,
+) -> Result<usize, BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+
+    let target = backup_dir.join(dest_name);
+    if target.exists() {
+        std::fs::remove_file(&target)?;
+    }
+    index.remove_paths(&[remote_path.to_string()])?;
+
+    if remove_orphan_aae {
+        prune_orphan_aae(backup_dir, &mut index)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Imports manually backed-up photos from `source_dir` flat into `backup_dir`.
+///
+/// Deduplicates by BLAKE3 hash against `index.db` by default, resolves filename
+/// collisions, and indexes imported files so future iPhone backups skip duplicates.
+pub async fn import_existing_backup<E>(
+    udid: &str,
+    backup_dir: &Path,
+    source_dir: &Path,
+    filter: MediaFilter,
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+
+    let mut known_hashes: HashMap<String, String> = known
+        .values()
+        .map(|k| (k.blake3_hex.clone(), k.dest_name.clone()))
+        .collect();
+
+    let source = crate::device::LocalMockSource::new(source_dir);
+    let files = source.list_media(filter).await?;
+
+    let mut imported_count = 0usize;
+    let mut deduped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
+
+    for rf in files {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        // Skip anything inside an existing .iphone-backup metadata directory.
+        if rf.remote_path.contains("/.iphone-backup/") {
+            continue;
+        }
+
+        let mut reader = match source.open_reader(&rf.remote_path).await {
+            Ok(r) => r,
+            Err(err) => {
+                failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to open {}: {err}", rf.remote_path),
+                });
+                continue;
+            }
+        };
+
+        let mut was_deduped = false;
+        let file_name_clone = rf.file_name.clone();
+        let remote_key = format!("imported://{}", rf.remote_path.trim_start_matches('/'));
+        let udid_str = udid.to_string();
+        let total_bytes = rf.size;
+
+        let copy_res = atomic_copy_and_hash(
+            &mut reader,
+            backup_dir,
+            &meta_dir,
+            udid,
+            &rf.file_name,
+            rf.mtime_secs,
+            |hash| {
+                let found = known_hashes
+                    .get(hash)
+                    .cloned()
+                    .or_else(|| index.find_by_hash(hash).ok().flatten());
+                if found.is_some() {
+                    was_deduped = true;
+                }
+                found
+            },
+            |bytes_written| {
+                emit(WorkerEvent::FileProgress {
+                    udid: udid_str.clone(),
+                    remote_path: remote_key.clone(),
+                    dest_name: file_name_clone.clone(),
+                    bytes_written,
+                    total_bytes,
+                });
+            },
+        )
+        .await;
+
+        match copy_res {
+            Ok((dest_name, blake3_hex, actual_size)) => {
+                if was_deduped {
+                    deduped_count += 1;
+                    continue;
+                }
+                imported_count += 1;
+                known_hashes.insert(blake3_hex.clone(), dest_name.clone());
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+
+                pending_batch.push(BackedUpEntry {
+                    remote_path: remote_key,
+                    file_size: actual_size,
+                    mtime_secs: rf.mtime_secs,
+                    blake3_hex,
+                    dest_name,
+                    backed_up_at: now_secs,
+                });
+
+                if pending_batch.len() >= DB_COMMIT_BATCH_SIZE {
+                    index.insert_batch(&pending_batch)?;
+                    pending_batch.clear();
+                }
+            }
+            Err(err) => {
+                failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to import {}: {err}", rf.remote_path),
+                });
+            }
+        }
+    }
+
+    if !pending_batch.is_empty() {
+        index.insert_batch(&pending_batch)?;
+    }
+
+    Ok((imported_count, deduped_count, failed_count))
+}

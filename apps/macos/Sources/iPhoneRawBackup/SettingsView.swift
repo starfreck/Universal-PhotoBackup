@@ -1,0 +1,167 @@
+import SwiftUI
+import AppKit
+
+struct SettingsView: View {
+    @ObservedObject var store: AppStore
+
+    private var activeSettingsUdid: String? {
+        store.settingsDeviceId ?? store.selectedDeviceId ?? store.devices.first?.udid
+    }
+
+    var body: some View {
+        TabView {
+            devicesTab
+                .tabItem { Label("Devices", systemImage: "iphone") }
+
+            generalTab
+                .tabItem { Label("General", systemImage: "gearshape") }
+
+            aboutTab
+                .tabItem { Label("About", systemImage: "info.circle") }
+        }
+        .frame(width: 540, height: 420)
+        .containerBackground(.ultraThinMaterial, for: .window)
+    }
+
+    @ViewBuilder
+    private var devicesTab: some View {
+        Form {
+            if store.devices.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        "No iPhones Connected",
+                        systemImage: "iphone.slash",
+                        description: Text("Plug in an iPhone over USB and tap Trust to configure its backup folder.")
+                    )
+                }
+            } else {
+                Section {
+                    Picker("iPhone", selection: Binding(
+                        get: { activeSettingsUdid ?? "" },
+                        set: { store.settingsDeviceId = $0 }
+                    )) {
+                        ForEach(store.devices) { dev in
+                            Label(dev.name, systemImage: "iphone").tag(dev.udid)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if let udid = activeSettingsUdid,
+                   let dev = store.devices.first(where: { $0.udid == udid }) {
+                    let cfg = store.configs[udid] ?? DeviceConfig(backupDir: "")
+
+                    Section("Backup Destination") {
+                        LabeledContent {
+                            HStack(spacing: 8) {
+                                if !cfg.backupDir.isEmpty {
+                                    Button("Reveal") {
+                                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: cfg.backupDir)
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Button("Choose...") {
+                                    if store.pickFolder(for: dev.udid) != nil,
+                                       let updated = store.configs[dev.udid] {
+                                        store.sessions[dev.udid]?.scan(cfg: updated)
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Locked Folder")
+                                Text(cfg.backupDir.isEmpty ? "Not selected" : cfg.backupDir)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                    }
+
+                    Section("Sync & Media Rules") {
+                        Toggle("Auto-Backup on USB Connect", isOn: binding(for: udid, keyPath: \.autoBackup))
+                        Toggle("Include Videos (.MOV / .MP4)", isOn: binding(for: udid, keyPath: \.includeVideos, rescan: true))
+                        Toggle("Include .AAE Edit Sidecars", isOn: binding(for: udid, keyPath: \.includeAae, rescan: true))
+                        Toggle("Auto-Prune Orphan .AAE Files", isOn: binding(for: udid, keyPath: \.pruneOrphanAae))
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var generalTab: some View {
+        Form {
+            Section("iPhone Transfer Setting (Recommended)") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Settings → Photos → Transfer to Mac or PC → Keep Originals")
+                        .font(.callout.weight(.medium))
+                    Text("Disables on-the-fly HEIC/MOV conversion on your iPhone so raw originals and BLAKE3 hashes stay intact.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("Safety & Deduplication") {
+                LabeledContent("Folder Lock", value: "1 iPhone = 1 Folder")
+                LabeledContent("Duplicate Handling", value: "Automatic (BLAKE3)")
+                LabeledContent("Database", value: "Portable per-folder SQLite")
+            }
+            Section("Thumbnail Cache") {
+                LabeledContent("Cache Limit", value: "512 MB (LRU)")
+                Button("Clear Thumbnail Cache") {
+                    if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                        let thumbDir = caches.appendingPathComponent("iphone-backup/thumbs")
+                        try? FileManager.default.removeItem(at: thumbDir)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+    }
+
+    private var aboutTab: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "photo.stack.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(.tint)
+            Text("Universal PhotoBackup")
+                .font(.title2.weight(.semibold))
+            Text("Version 0.1.0")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("Fast, memory-safe incremental raw photo & video backup powered by Rust, idevice AFC, and BLAKE3.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func binding(
+        for udid: String,
+        keyPath: WritableKeyPath<DeviceConfig, Bool>,
+        rescan: Bool = false
+    ) -> Binding<Bool> {
+        Binding(
+            get: { store.configs[udid]?[keyPath: keyPath] ?? false },
+            set: { newVal in
+                guard var cfg = store.configs[udid] else { return }
+                cfg[keyPath: keyPath] = newVal
+                store.configs[udid] = cfg
+                store.saveConfigs()
+                if rescan {
+                    store.sessions[udid]?.scan(cfg: cfg)
+                }
+            }
+        )
+    }
+}

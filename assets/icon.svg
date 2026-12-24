@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="0.38" cy="0.3" r="0.7">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titanium" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="50%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="photoCard" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+    <linearGradient id="mountain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="syncBadge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <!-- macOS Squircle -->
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#bg)"/>
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="url(#ambient)"/>
+  <rect x="52" y="52" width="920" height="920" rx="216" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="6"/>
+
+  <!-- Sleek Titanium iPhone (iPhone Mirroring style) -->
+  <g filter="url(#drop)">
+    <rect x="216" y="156" width="380" height="712" rx="72" fill="url(#titanium)"/>
+    <rect x="228" y="168" width="356" height="688" rx="62" fill="#090D16"/>
+    <!-- Screen -->
+    <rect x="244" y="184" width="324" height="656" rx="48" fill="url(#screen)"/>
+    <!-- Dynamic Island -->
+    <rect x="352" y="206" width="108" height="30" rx="15" fill="#090D16"/>
+    <!-- Sun & Mountains on iPhone Screen -->
+    <circle cx="476" cy="346" r="34" fill="#FDE047"/>
+    <path d="M244 640 L348 492 L438 594 L502 520 L568 620 L568 840 L244 840 Z" fill="#0F172A" fill-opacity="0.32"/>
+  </g>
+
+  <!-- Floating Photo Card (Image Capture style) -->
+  <g filter="url(#drop)" transform="rotate(6 680 560)">
+    <rect x="504" y="344" width="336" height="388" rx="40" fill="url(#photoCard)"/>
+    <rect x="532" y="372" width="280" height="252" rx="22" fill="url(#mountain)"/>
+    <circle cx="748" cy="436" r="28" fill="#FDE047"/>
+    <path d="M532 624 L616 512 L688 584 L742 530 L812 624 Z" fill="#0F172A" fill-opacity="0.38"/>
+  </g>
+
+  <!-- Green Sync / Verified Transfer Badge -->
+  <g filter="url(#drop)">
+    <circle cx="764" cy="744" r="96" fill="url(#syncBadge)" stroke="#FFFFFF" stroke-width="10"/>
+    <path d="M722 746 L752 776 L808 714" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

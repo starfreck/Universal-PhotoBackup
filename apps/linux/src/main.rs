@@ -1,0 +1,1148 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+
+use backup_core::device::ConnectedDevice;
+use backup_core::ipc::{FileStatus, MediaItemInfo, WorkerCommand, WorkerEvent};
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeviceConfig {
+    backup_dir: PathBuf,
+    #[serde(default)]
+    auto_backup: bool,
+    #[serde(default = "default_true")]
+    include_videos: bool,
+    #[serde(default)]
+    include_aae: bool,
+    #[serde(default = "default_true")]
+    prune_orphan_aae: bool,
+}
+
+impl DeviceConfig {
+    fn with_dir(backup_dir: PathBuf) -> Self {
+        Self {
+            backup_dir,
+            auto_backup: false,
+            include_videos: true,
+            include_aae: false,
+            prune_orphan_aae: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    All,
+    Pending,
+    BackedUp,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Grid,
+    Table,
+}
+
+struct WorkerHandle {
+    stdin: ChildStdin,
+    child: Child,
+    events: Receiver<WorkerEvent>,
+}
+
+impl WorkerHandle {
+    fn spawn() -> std::io::Result<Self> {
+        let mut child = Command::new(worker_binary())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(ev) = serde_json::from_str::<WorkerEvent>(&line) {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stdin,
+            child,
+            events: rx,
+        })
+    }
+
+    fn send(&mut self, cmd: &WorkerCommand) {
+        if let Ok(line) = serde_json::to_string(cmd) {
+            let _ = writeln!(self.stdin, "{line}");
+            let _ = self.stdin.flush();
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.send(&WorkerCommand::Shutdown);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct DeviceSession {
+    device: ConnectedDevice,
+    worker: Option<WorkerHandle>,
+    items: Vec<MediaItemInfo>,
+    thumbnails: HashMap<String, PathBuf>,
+    requested_thumbs: HashSet<String>,
+    filter: FilterMode,
+    view_mode: ViewMode,
+    is_running: bool,
+    status_line: String,
+    progress_fraction: f64,
+    selected_item: Option<MediaItemInfo>,
+    mock_source_dir: Option<PathBuf>,
+}
+
+impl DeviceSession {
+    fn new(device: ConnectedDevice, mock_source_dir: Option<PathBuf>) -> Self {
+        Self {
+            device,
+            worker: WorkerHandle::spawn().ok(),
+            items: Vec::new(),
+            thumbnails: HashMap::new(),
+            requested_thumbs: HashSet::new(),
+            filter: FilterMode::All,
+            view_mode: ViewMode::Grid,
+            is_running: false,
+            status_line: "Ready — click Scan to load photos".into(),
+            progress_fraction: 0.0,
+            selected_item: None,
+            mock_source_dir,
+        }
+    }
+
+    fn scan(&mut self, cfg: &DeviceConfig) {
+        self.status_line = "Scanning iPhone DCIM...".into();
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::Scan {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                include_videos: cfg.include_videos,
+                include_aae: cfg.include_aae,
+                mock_source_dir: self.mock_source_dir.clone(),
+            });
+        }
+    }
+
+    fn start_backup(&mut self, cfg: &DeviceConfig) {
+        self.is_running = true;
+        self.progress_fraction = 0.0;
+        self.status_line = "Backing up pending raw photos...".into();
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::StartBackup {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                include_videos: cfg.include_videos,
+                include_aae: cfg.include_aae,
+                mock_source_dir: self.mock_source_dir.clone(),
+            });
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::Cancel);
+        }
+        self.is_running = false;
+        self.status_line = "Paused".into();
+    }
+
+    fn verify(&mut self, cfg: &DeviceConfig) {
+        self.is_running = true;
+        self.status_line = "Verifying BLAKE3 hashes...".into();
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::VerifyBackup {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                prune_orphan_aae: cfg.prune_orphan_aae,
+            });
+        }
+    }
+
+    fn import_folder(&mut self, source_dir: PathBuf, cfg: &DeviceConfig) {
+        self.is_running = true;
+        self.status_line = format!("Importing from {}...", source_dir.display());
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::ImportFolder {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                source_dir,
+                include_videos: cfg.include_videos,
+                include_aae: cfg.include_aae,
+            });
+        }
+    }
+
+    fn delete_from_disk(&mut self, item: &MediaItemInfo, cfg: &DeviceConfig) {
+        if let Some(dest) = &item.dest_name
+            && let Some(w) = &mut self.worker
+        {
+            w.send(&WorkerCommand::DeleteFromDisk {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                remote_path: item.remote_path.clone(),
+                dest_name: dest.clone(),
+                remove_orphan_aae: cfg.prune_orphan_aae,
+            });
+        }
+    }
+}
+
+struct AppState {
+    devices: Vec<ConnectedDevice>,
+    configs: HashMap<String, DeviceConfig>,
+    sessions: HashMap<String, DeviceSession>,
+    selected_udid: Option<String>,
+    demo_mode: bool,
+}
+
+fn worker_binary() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("backup-worker")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("backup-worker"))
+}
+
+fn config_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("iphone-backup")
+        .join("devices.json")
+}
+
+fn load_configs() -> HashMap<String, DeviceConfig> {
+    fs::read_to_string(config_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_configs(map: &HashMap<String, DeviceConfig>) {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn lock_folder(dir: &Path, udid: &str) -> bool {
+    Command::new(worker_binary())
+        .args(["--lock-folder", &dir.to_string_lossy(), udid])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn list_usb_devices() -> Vec<ConnectedDevice> {
+    Command::new(worker_binary())
+        .arg("--list-devices")
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default()
+}
+
+fn main() {
+    let demo_mode = std::env::args().any(|a| a == "--demo");
+    let app = adw::Application::builder()
+        .application_id("dev.universalphotobackup.Linux")
+        .build();
+
+    app.connect_activate(move |app| build_ui(app, demo_mode));
+    app.run();
+}
+
+fn build_ui(app: &adw::Application, demo_mode: bool) {
+    let mut configs = load_configs();
+    let mut devices = Vec::new();
+    let mut sessions = HashMap::new();
+    let mut selected_udid = None;
+
+    if demo_mode {
+        let base = std::env::temp_dir().join("iphone-backup-linux-demo");
+        let dcim = base.join("iphone_dcim/DCIM/100APPLE");
+        let dst = base.join("backups/Vasu_iPhone_16_Pro");
+        let _ = fs::create_dir_all(&dcim);
+        let _ = fs::create_dir_all(&dst);
+        let _ = fs::write(dcim.join("IMG_0001.JPG"), b"demo-jpg");
+        let _ = fs::write(dcim.join("IMG_0002.HEIC"), b"demo-heic");
+        let _ = fs::write(dcim.join("IMG_0003.MOV"), b"demo-mov");
+
+        let d1 = ConnectedDevice {
+            udid: "00008140-001A2B3C4D5E0001".into(),
+            device_id: 1,
+            name: "Vasu's iPhone 16 Pro".into(),
+        };
+        let d2 = ConnectedDevice {
+            udid: "00008130-009F8E7D6C5B0002".into(),
+            device_id: 2,
+            name: "Work iPhone 15".into(),
+        };
+        let cfg = DeviceConfig::with_dir(dst);
+        let mut s1 = DeviceSession::new(d1.clone(), Some(base.join("iphone_dcim")));
+        s1.scan(&cfg);
+        configs.insert(d1.udid.clone(), cfg);
+        sessions.insert(d1.udid.clone(), s1);
+        devices = vec![d1.clone(), d2];
+        selected_udid = Some(d1.udid);
+    }
+
+    let state = Rc::new(RefCell::new(AppState {
+        devices,
+        configs,
+        sessions,
+        selected_udid,
+        demo_mode,
+    }));
+
+    // Sidebar widgets
+    let sidebar_list = gtk4::ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::Single)
+        .css_classes(["navigation-sidebar"])
+        .build();
+    let settings_btn = gtk4::Button::builder()
+        .icon_name("emblem-system-symbolic")
+        .label("Settings")
+        .css_classes(["flat"])
+        .build();
+
+    let sidebar_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let sidebar_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&sidebar_list)
+        .build();
+    sidebar_box.append(&sidebar_scroll);
+    sidebar_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    sidebar_box.append(&settings_btn);
+
+    let sidebar_page = adw::NavigationPage::builder()
+        .title("Devices")
+        .child(&adw::ToolbarView::builder().content(&sidebar_box).build())
+        .build();
+
+    // HeaderBar actions (matching macOS toolbar)
+    let import_btn = gtk4::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .tooltip_text("Import Folder")
+        .build();
+    let verify_btn = gtk4::Button::builder()
+        .icon_name("security-high-symbolic")
+        .tooltip_text("Verify BLAKE3")
+        .build();
+    let scan_btn = gtk4::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Scan")
+        .build();
+    let backup_btn = gtk4::Button::builder()
+        .label("Start Backup")
+        .css_classes(["suggested-action"])
+        .build();
+
+    let title_widget = adw::WindowTitle::new("Universal PhotoBackup", "");
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&title_widget));
+    header.pack_end(&backup_btn);
+    header.pack_end(&scan_btn);
+    header.pack_end(&verify_btn);
+    header.pack_end(&import_btn);
+
+    // Filter + Layout bar
+    let status_label = gtk4::Label::builder()
+        .label("Ready")
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let filter_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .build();
+    let f_all = gtk4::ToggleButton::with_label("All");
+    f_all.set_active(true);
+    let f_pend = gtk4::ToggleButton::with_label("Pending");
+    f_pend.set_group(Some(&f_all));
+    let f_done = gtk4::ToggleButton::with_label("Backed Up");
+    f_done.set_group(Some(&f_all));
+    let f_arch = gtk4::ToggleButton::with_label("On Disk Only");
+    f_arch.set_group(Some(&f_all));
+    filter_box.append(&f_all);
+    filter_box.append(&f_pend);
+    filter_box.append(&f_done);
+    filter_box.append(&f_arch);
+
+    let layout_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .build();
+    let v_grid = gtk4::ToggleButton::builder()
+        .icon_name("view-grid-symbolic")
+        .active(true)
+        .build();
+    let v_table = gtk4::ToggleButton::builder()
+        .icon_name("view-list-symbolic")
+        .group(&v_grid)
+        .build();
+    layout_box.append(&v_grid);
+    layout_box.append(&v_table);
+
+    let subbar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .margin_bottom(8)
+        .build();
+    subbar.append(&status_label);
+    subbar.append(&filter_box);
+    subbar.append(&layout_box);
+
+    let progress_bar = gtk4::ProgressBar::builder()
+        .margin_start(12)
+        .margin_end(12)
+        .visible(false)
+        .build();
+
+    // Content stack: empty vs grid vs table
+    let flow_grid = gtk4::FlowBox::builder()
+        .valign(gtk4::Align::Start)
+        .max_children_per_line(8)
+        .min_children_per_line(2)
+        .selection_mode(gtk4::SelectionMode::Single)
+        .row_spacing(4)
+        .column_spacing(4)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    let grid_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&flow_grid)
+        .build();
+
+    let table_list = gtk4::ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::Single)
+        .css_classes(["boxed-list"])
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    let table_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&table_list)
+        .build();
+
+    let empty_page = adw::StatusPage::builder()
+        .icon_name("phone-symbolic")
+        .title("No iPhone Selected")
+        .description("Plug in one or more iPhones via USB and tap Trust.")
+        .build();
+
+    let stack = gtk4::Stack::builder().vexpand(true).build();
+    stack.add_named(&empty_page, Some("empty"));
+    stack.add_named(&grid_scroll, Some("grid"));
+    stack.add_named(&table_scroll, Some("table"));
+
+    // Right Inspector pane
+    let inspector_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(10)
+        .width_request(260)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .visible(false)
+        .build();
+    let insp_name = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .css_classes(["heading"])
+        .build();
+    let insp_meta = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let insp_reveal = gtk4::Button::with_label("Reveal in Files");
+    let insp_delete = gtk4::Button::builder()
+        .label("Delete from Disk")
+        .css_classes(["destructive-action"])
+        .build();
+    inspector_box.append(&insp_name);
+    inspector_box.append(&insp_meta);
+    inspector_box.append(&insp_reveal);
+    inspector_box.append(&insp_delete);
+
+    let main_split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    main_split.append(&stack);
+    main_split.append(&inspector_box);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body.append(&subbar);
+    body.append(&progress_bar);
+    body.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    body.append(&main_split);
+
+    let content_view = adw::ToolbarView::builder().content(&body).build();
+    content_view.add_top_bar(&header);
+    let content_page = adw::NavigationPage::builder()
+        .title("Universal PhotoBackup")
+        .child(&content_view)
+        .build();
+
+    let split = adw::NavigationSplitView::builder()
+        .sidebar(&sidebar_page)
+        .content(&content_page)
+        .build();
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Universal PhotoBackup")
+        .default_width(1100)
+        .default_height(740)
+        .content(&split)
+        .build();
+
+    // Refresh UI helper
+    let refresh_ui = {
+        let state = Rc::clone(&state);
+        let sidebar_list = sidebar_list.clone();
+        let title_widget = title_widget.clone();
+        let status_label = status_label.clone();
+        let progress_bar = progress_bar.clone();
+        let backup_btn = backup_btn.clone();
+        let stack = stack.clone();
+        let flow_grid = flow_grid.clone();
+        let table_list = table_list.clone();
+        let inspector_box = inspector_box.clone();
+        let insp_name = insp_name.clone();
+        let insp_meta = insp_meta.clone();
+
+        Rc::new(move || {
+            let st = state.borrow();
+            while let Some(child) = sidebar_list.first_child() {
+                sidebar_list.remove(&child);
+            }
+            for dev in &st.devices {
+                let row = adw::ActionRow::builder()
+                    .title(&dev.name)
+                    .subtitle(&dev.udid)
+                    .build();
+                row.add_prefix(&gtk4::Image::from_icon_name("phone-symbolic"));
+                sidebar_list.append(&row);
+            }
+
+            let Some(udid) = &st.selected_udid else {
+                stack.set_visible_child_name("empty");
+                return;
+            };
+            let Some(sess) = st.sessions.get(udid) else {
+                stack.set_visible_child_name("empty");
+                return;
+            };
+
+            let folder_name = st
+                .configs
+                .get(udid)
+                .and_then(|c| c.backup_dir.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("No folder locked");
+            title_widget.set_title(&sess.device.name);
+            title_widget.set_subtitle(folder_name);
+            status_label.set_text(&sess.status_line);
+            progress_bar.set_visible(sess.is_running);
+            progress_bar.set_fraction(sess.progress_fraction);
+            backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
+
+            let filtered: Vec<&MediaItemInfo> = sess
+                .items
+                .iter()
+                .filter(|item| match sess.filter {
+                    FilterMode::All => true,
+                    FilterMode::Pending => item.status == FileStatus::Pending,
+                    FilterMode::BackedUp => item.status == FileStatus::BackedUp,
+                    FilterMode::Archived => item.status == FileStatus::Archived,
+                })
+                .collect();
+
+            while let Some(c) = flow_grid.first_child() {
+                flow_grid.remove(&c);
+            }
+            while let Some(c) = table_list.first_child() {
+                table_list.remove(&c);
+            }
+
+            match sess.view_mode {
+                ViewMode::Grid => {
+                    stack.set_visible_child_name("grid");
+                    for item in &filtered {
+                        let tile = gtk4::Box::builder()
+                            .orientation(gtk4::Orientation::Vertical)
+                            .width_request(144)
+                            .height_request(144)
+                            .spacing(4)
+                            .build();
+                        let thumb_widget: gtk4::Widget =
+                            if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
+                                let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
+                                pic.set_size_request(144, 116);
+                                pic.upcast()
+                            } else {
+                                gtk4::Image::builder()
+                                    .icon_name("image-x-generic-symbolic")
+                                    .pixel_size(48)
+                                    .height_request(116)
+                                    .build()
+                                    .upcast()
+                            };
+                        let badge_icon = match item.status {
+                            FileStatus::BackedUp => "emblem-ok-symbolic",
+                            FileStatus::Pending => "emblem-synchronizing-symbolic",
+                            FileStatus::Archived => "drive-harddisk-symbolic",
+                            FileStatus::Failed => "dialog-error-symbolic",
+                        };
+                        let badge = gtk4::Image::builder()
+                            .icon_name(badge_icon)
+                            .pixel_size(16)
+                            .halign(gtk4::Align::End)
+                            .valign(gtk4::Align::End)
+                            .margin_end(6)
+                            .margin_bottom(6)
+                            .build();
+                        let overlay = gtk4::Overlay::new();
+                        overlay.set_child(Some(&thumb_widget));
+                        overlay.add_overlay(&badge);
+                        tile.append(&overlay);
+                        tile.append(
+                            &gtk4::Label::builder()
+                                .label(&item.file_name)
+                                .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+                                .css_classes(["caption"])
+                                .build(),
+                        );
+                        flow_grid.insert(&tile, -1);
+                    }
+                }
+                ViewMode::Table => {
+                    stack.set_visible_child_name("table");
+                    for item in &filtered {
+                        let (status_str, badge_icon) = match item.status {
+                            FileStatus::BackedUp => ("Backed Up", "emblem-ok-symbolic"),
+                            FileStatus::Pending => ("Pending", "emblem-synchronizing-symbolic"),
+                            FileStatus::Archived => ("On Disk Only", "drive-harddisk-symbolic"),
+                            FileStatus::Failed => ("Failed", "dialog-error-symbolic"),
+                        };
+                        let row = adw::ActionRow::builder()
+                            .title(&item.file_name)
+                            .subtitle(format!("{} bytes • {status_str}", item.size))
+                            .build();
+                        if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
+                            let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
+                            pic.set_size_request(36, 36);
+                            row.add_prefix(&pic);
+                        } else {
+                            row.add_prefix(&gtk4::Image::from_icon_name("image-x-generic-symbolic"));
+                        }
+                        row.add_suffix(&gtk4::Image::from_icon_name(badge_icon));
+                        table_list.append(&row);
+                    }
+                }
+            }
+
+            if let Some(sel) = &sess.selected_item {
+                inspector_box.set_visible(true);
+                insp_name.set_text(&sel.file_name);
+                insp_meta.set_text(&format!("{} bytes", sel.size));
+            } else {
+                inspector_box.set_visible(false);
+            }
+        })
+    };
+
+    // Wire toolbar buttons
+    {
+        let st = Rc::clone(&state);
+        scan_btn.connect_clicked(move |_| {
+            let mut st = st.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                sess.scan(&cfg);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        backup_btn.connect_clicked(move |_| {
+            let mut st = st.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                if sess.is_running {
+                    sess.cancel();
+                } else {
+                    sess.start_backup(&cfg);
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        verify_btn.connect_clicked(move |_| {
+            let mut st = st.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                sess.verify(&cfg);
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        import_btn.connect_clicked(move |_| {
+            let dialog = gtk4::FileDialog::builder()
+                .title("Import Existing Manual Backup Folder")
+                .build();
+            let st_cb = Rc::clone(&st);
+            dialog.select_folder(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(src) = file.path()
+                {
+                    let mut st = st_cb.borrow_mut();
+                    let udid = st.selected_udid.clone();
+                    if let Some(udid) = udid
+                        && let Some(cfg) = st.configs.get(&udid).cloned()
+                        && let Some(sess) = st.sessions.get_mut(&udid)
+                    {
+                        sess.import_folder(src, &cfg);
+                    }
+                }
+            });
+        });
+    }
+
+    // Wire filter & layout toggles
+    for (btn, mode) in [
+        (&f_all, FilterMode::All),
+        (&f_pend, FilterMode::Pending),
+        (&f_done, FilterMode::BackedUp),
+        (&f_arch, FilterMode::Archived),
+    ] {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                {
+                    let mut st = st.borrow_mut();
+                    if let Some(udid) = st.selected_udid.clone()
+                        && let Some(s) = st.sessions.get_mut(&udid)
+                    {
+                        s.filter = mode;
+                    }
+                }
+                ref_ui();
+            }
+        });
+    }
+    for (btn, mode) in [(&v_grid, ViewMode::Grid), (&v_table, ViewMode::Table)] {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                {
+                    let mut st = st.borrow_mut();
+                    if let Some(udid) = st.selected_udid.clone()
+                        && let Some(s) = st.sessions.get_mut(&udid)
+                    {
+                        s.view_mode = mode;
+                    }
+                }
+                ref_ui();
+            }
+        });
+    }
+
+    // Wire Inspector Reveal + Delete confirmation
+    {
+        let st = Rc::clone(&state);
+        insp_reveal.connect_clicked(move |_| {
+            let st = st.borrow();
+            if let Some(udid) = &st.selected_udid
+                && let Some(cfg) = st.configs.get(udid)
+            {
+                let _ = Command::new("xdg-open").arg(&cfg.backup_dir).spawn();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        insp_delete.connect_clicked(move |_| {
+            let dialog = adw::AlertDialog::builder()
+                .heading("Delete from Backup Disk?")
+                .body("This removes the backed-up file from disk (and any orphan .AAE if enabled).")
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("delete", "Delete");
+            dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            let st_cb = Rc::clone(&st);
+            dialog.connect_response(None, move |_, resp| {
+                if resp == "delete" {
+                    let mut st = st_cb.borrow_mut();
+                    if let Some(udid) = st.selected_udid.clone()
+                        && let Some(cfg) = st.configs.get(&udid).cloned()
+                        && let Some(sess) = st.sessions.get_mut(&udid)
+                        && let Some(item) = sess.selected_item.clone()
+                    {
+                        sess.delete_from_disk(&item, &cfg);
+                    }
+                }
+            });
+            dialog.present(Some(&win));
+        });
+    }
+
+    // Wire Settings dialog (all options matching macOS)
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        settings_btn.connect_clicked(move |_| {
+            open_settings_dialog(&win, Rc::clone(&st));
+        });
+    }
+
+    // Periodic worker event drain + USB polling
+    let ref_tick = Rc::clone(&refresh_ui);
+    glib::timeout_add_local(Duration::from_millis(120), move || {
+        let mut changed = false;
+        {
+            let mut st = state.borrow_mut();
+            if !st.demo_mode && st.devices.is_empty() {
+                let devs = list_usb_devices();
+                if !devs.is_empty() {
+                    st.devices = devs.clone();
+                    if st.selected_udid.is_none() {
+                        st.selected_udid = Some(devs[0].udid.clone());
+                    }
+                    for d in devs {
+                        if !st.sessions.contains_key(&d.udid) {
+                            let mut s = DeviceSession::new(d.clone(), None);
+                            if let Some(cfg) = st.configs.get(&d.udid) {
+                                s.scan(cfg);
+                                if cfg.auto_backup {
+                                    s.start_backup(cfg);
+                                }
+                            }
+                            st.sessions.insert(d.udid, s);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+
+            let udids: Vec<String> = st.sessions.keys().cloned().collect();
+            for udid in udids {
+                let cfg_opt = st.configs.get(&udid).cloned();
+                let Some(sess) = st.sessions.get_mut(&udid) else {
+                    continue;
+                };
+                let mut drained = Vec::new();
+                if let Some(w) = &sess.worker {
+                    while let Ok(ev) = w.events.try_recv() {
+                        drained.push(ev);
+                    }
+                }
+                if !drained.is_empty() {
+                    changed = true;
+                }
+                for ev in drained {
+                    match ev {
+                        WorkerEvent::ScanComplete {
+                            total_files,
+                            pending_files,
+                            backed_up_files,
+                            archived_files,
+                            items,
+                            ..
+                        } => {
+                            sess.items = items;
+                            sess.status_line = format!(
+                                "{total_files} items • {backed_up_files} on phone • {archived_files} on disk only • {pending_files} pending"
+                            );
+                        }
+                        WorkerEvent::ThumbnailReady {
+                            remote_path,
+                            thumb_path,
+                            ..
+                        } => {
+                            sess.thumbnails.insert(remote_path, thumb_path);
+                        }
+                        WorkerEvent::BackupComplete {
+                            copied_count,
+                            skipped_count,
+                            failed_count,
+                            ..
+                        } => {
+                            sess.is_running = false;
+                            sess.status_line = format!(
+                                "Done: {copied_count} copied, {skipped_count} skipped, {failed_count} failed"
+                            );
+                        }
+                        WorkerEvent::VerifyComplete {
+                            verified_count,
+                            missing_count,
+                            corrupted_count,
+                            orphan_aae_removed,
+                            ..
+                        } => {
+                            sess.is_running = false;
+                            sess.status_line = format!(
+                                "Verified: {verified_count} OK, {missing_count} missing, {corrupted_count} corrupted, {orphan_aae_removed} orphan .AAE removed"
+                            );
+                        }
+                        WorkerEvent::DeletedFromDisk { .. } => {
+                            sess.selected_item = None;
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
+                        }
+                        WorkerEvent::ImportComplete {
+                            imported_count,
+                            deduped_count,
+                            ..
+                        } => {
+                            sess.is_running = false;
+                            sess.status_line = format!(
+                                "Imported {imported_count} files ({deduped_count} duplicates skipped)"
+                            );
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
+                        }
+                        WorkerEvent::Error { message, .. } => {
+                            sess.is_running = false;
+                            sess.status_line = format!("Error: {message}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if changed {
+            ref_tick();
+        }
+        glib::ControlFlow::Continue
+    });
+
+    refresh_ui();
+    window.present();
+}
+
+fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppState>>) {
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Settings")
+        .build();
+
+    let devices_page = adw::PreferencesPage::builder()
+        .title("Devices")
+        .icon_name("phone-symbolic")
+        .build();
+
+    let st_ref = state.borrow();
+    let udid_opt = st_ref
+        .selected_udid
+        .clone()
+        .or_else(|| st_ref.devices.first().map(|d| d.udid.clone()));
+
+    if let Some(udid) = udid_opt {
+        let cfg = st_ref
+            .configs
+            .get(&udid)
+            .cloned()
+            .unwrap_or_else(|| DeviceConfig::with_dir(PathBuf::new()));
+        drop(st_ref);
+
+        let dest_group = adw::PreferencesGroup::builder()
+            .title("Backup Destination")
+            .build();
+        let choose_btn = gtk4::Button::with_label("Choose...");
+        let folder_row = adw::ActionRow::builder()
+            .title("Locked Folder")
+            .subtitle(cfg.backup_dir.to_string_lossy().as_ref())
+            .build();
+        folder_row.add_suffix(&choose_btn);
+        dest_group.add(&folder_row);
+
+        let st_pick = Rc::clone(&state);
+        let u_pick = udid.clone();
+        let parent_clone = parent.clone();
+        let row_clone = folder_row.clone();
+        choose_btn.connect_clicked(move |_| {
+            let file_dialog = gtk4::FileDialog::builder()
+                .title("Select Dedicated Backup Folder")
+                .build();
+            let st_cb = Rc::clone(&st_pick);
+            let u_cb = u_pick.clone();
+            let row_cb = row_clone.clone();
+            file_dialog.select_folder(Some(&parent_clone), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(dir) = file.path()
+                    && lock_folder(&dir, &u_cb)
+                {
+                    let mut st = st_cb.borrow_mut();
+                    let mut c = st
+                        .configs
+                        .get(&u_cb)
+                        .cloned()
+                        .unwrap_or_else(|| DeviceConfig::with_dir(dir.clone()));
+                    c.backup_dir = dir.clone();
+                    st.configs.insert(u_cb.clone(), c.clone());
+                    save_configs(&st.configs);
+                    if let Some(s) = st.sessions.get_mut(&u_cb) {
+                        s.scan(&c);
+                    }
+                    row_cb.set_subtitle(&dir.to_string_lossy());
+                }
+            });
+        });
+
+        let rules_group = adw::PreferencesGroup::builder()
+            .title("Sync & Media Rules")
+            .build();
+        let sw_auto = adw::SwitchRow::builder()
+            .title("Auto-Backup on USB Connect")
+            .active(cfg.auto_backup)
+            .build();
+        let sw_vid = adw::SwitchRow::builder()
+            .title("Include Videos (.MOV / .MP4)")
+            .active(cfg.include_videos)
+            .build();
+        let sw_aae = adw::SwitchRow::builder()
+            .title("Include .AAE Edit Sidecars")
+            .active(cfg.include_aae)
+            .build();
+        let sw_prune = adw::SwitchRow::builder()
+            .title("Auto-Prune Orphan .AAE Files")
+            .active(cfg.prune_orphan_aae)
+            .build();
+
+        for (sw, field) in [
+            (&sw_auto, "auto"),
+            (&sw_vid, "vid"),
+            (&sw_aae, "aae"),
+            (&sw_prune, "prune"),
+        ] {
+            let st_sw = Rc::clone(&state);
+            let u_sw = udid.clone();
+            let field = field.to_string();
+            sw.connect_active_notify(move |row| {
+                let val = row.is_active();
+                let mut st = st_sw.borrow_mut();
+                if let Some(c) = st.configs.get_mut(&u_sw) {
+                    match field.as_str() {
+                        "auto" => c.auto_backup = val,
+                        "vid" => c.include_videos = val,
+                        "aae" => c.include_aae = val,
+                        "prune" => c.prune_orphan_aae = val,
+                        _ => {}
+                    }
+                    let snap = c.clone();
+                    save_configs(&st.configs);
+                    if (field == "vid" || field == "aae")
+                        && let Some(s) = st.sessions.get_mut(&u_sw)
+                    {
+                        s.scan(&snap);
+                    }
+                }
+            });
+        }
+
+        rules_group.add(&sw_auto);
+        rules_group.add(&sw_vid);
+        rules_group.add(&sw_aae);
+        rules_group.add(&sw_prune);
+
+        devices_page.add(&dest_group);
+        devices_page.add(&rules_group);
+    }
+
+    let general_page = adw::PreferencesPage::builder()
+        .title("General")
+        .icon_name("emblem-system-symbolic")
+        .build();
+    let safety_group = adw::PreferencesGroup::builder()
+        .title("Safety & Deduplication")
+        .build();
+    safety_group.add(
+        &adw::ActionRow::builder()
+            .title("iPhone: Keep Originals")
+            .subtitle("On iPhone: Settings → Photos → Transfer to Mac or PC → Keep Originals (disables conversion)")
+            .build(),
+    );
+    safety_group.add(
+        &adw::ActionRow::builder()
+            .title("Folder Lock")
+            .subtitle("1 iPhone = 1 Folder (.iphone-backup/udid)")
+            .build(),
+    );
+    safety_group.add(
+        &adw::ActionRow::builder()
+            .title("Duplicate Handling")
+            .subtitle("Automatic (BLAKE3)")
+            .build(),
+    );
+    let clear_btn = gtk4::Button::with_label("Clear Cache");
+    clear_btn.connect_clicked(|_| {
+        if let Some(cache) = dirs::cache_dir() {
+            let _ = fs::remove_dir_all(cache.join("iphone-backup/thumbs"));
+        }
+    });
+    let cache_row = adw::ActionRow::builder()
+        .title("Thumbnail Cache")
+        .subtitle("512 MB (LRU)")
+        .build();
+    cache_row.add_suffix(&clear_btn);
+    safety_group.add(&cache_row);
+    general_page.add(&safety_group);
+
+    dialog.add(&devices_page);
+    dialog.add(&general_page);
+    dialog.present(Some(parent));
+}

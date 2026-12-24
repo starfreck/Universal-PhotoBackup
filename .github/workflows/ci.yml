@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GUI & packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libfontconfig1-dev libgtk-4-dev libadwaita-1-dev \
+            cmake qt6-base-dev qt6-declarative-dev \
+            qml6-module-org-kde-kirigami qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            usbmuxd
+
+      - name: Check & test Rust workspace
+        run: |
+          cargo check --workspace
+          cargo test --workspace
+
+      - name: Build Linux GNOME & KDE apps
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --manifest-path apps/linux/Cargo.toml
+          cmake -S apps/linux-kde -B apps/linux-kde/build
+          cmake --build apps/linux-kde/build -j"$(nproc)"
+
+      - name: Build macOS SwiftUI app
+        if: runner.os == 'macOS'
+        run: ./apps/macos/bundle_app.sh
+
+      - name: Setup .NET & build Windows WinUI 3 app
+        if: runner.os == 'Windows'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release -p backup-worker
+          dotnet build apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64

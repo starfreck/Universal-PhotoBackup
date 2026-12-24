@@ -1,0 +1,433 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use image::ImageFormat;
+use rayon::prelude::*;
+use tokio::io::AsyncReadExt;
+
+use crate::BackupError;
+use crate::device::MediaSource;
+
+const THUMB_MAX_DIM: u32 = 256;
+const PREFIX_READ_BYTES: usize = 128 * 1024;
+pub const DEFAULT_THUMB_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+
+/// Batch-generates thumbnails: fetches remote bytes over the persistent USB connection,
+/// then decodes and resizes images in parallel across CPU cores via `rayon`.
+pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
+    source: &S,
+    cache_dir: &Path,
+    backup_dir: Option<&Path>,
+    items: &[(String, u64, i64, Option<String>)],
+) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    fs::create_dir_all(cache_dir)?;
+
+    enum DecodeJob {
+        Local {
+            remote_path: String,
+            local_path: PathBuf,
+            out_path: PathBuf,
+            ext: String,
+        },
+        Bytes {
+            remote_path: String,
+            bytes: Vec<u8>,
+            out_path: PathBuf,
+            ext: String,
+            is_prefix_only: bool,
+        },
+    }
+
+    let mut ready = Vec::new();
+    let mut jobs = Vec::new();
+
+    for (remote_path, size, mtime_secs, dest_name) in items {
+        let out_path = thumb_cache_path(cache_dir, remote_path, *size, *mtime_secs);
+        if out_path.exists() {
+            ready.push((remote_path.clone(), out_path));
+            continue;
+        }
+
+        let ext = Path::new(remote_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if let Some(dir) = backup_dir
+            && let Some(dn) = dest_name
+        {
+            let local_path = dir.join(dn);
+            if local_path.exists() {
+                jobs.push(DecodeJob::Local {
+                    remote_path: remote_path.clone(),
+                    local_path,
+                    out_path,
+                    ext,
+                });
+                continue;
+            }
+        }
+
+        // Fetch 128 KiB EXIF prefix over USB; if standard image without EXIF, fetch full bytes.
+        let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
+        if extract_exif_thumbnail(&prefix).is_some() {
+            jobs.push(DecodeJob::Bytes {
+                remote_path: remote_path.clone(),
+                bytes: prefix,
+                out_path,
+                ext,
+                is_prefix_only: true,
+            });
+        } else if matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp" | "heic" | "heif" | "mov"
+                | "mp4"
+        ) {
+            let mut reader = source.open_reader(remote_path).await?;
+            let mut full = Vec::with_capacity((*size).min(16 * 1024 * 1024) as usize);
+            reader.read_to_end(&mut full).await?;
+            jobs.push(DecodeJob::Bytes {
+                remote_path: remote_path.clone(),
+                bytes: full,
+                out_path,
+                ext,
+                is_prefix_only: false,
+            });
+        }
+    }
+
+    let cache_dir_owned = cache_dir.to_path_buf();
+    let decoded: Vec<(String, PathBuf)> = tokio::task::spawn_blocking(move || {
+        jobs.into_par_iter()
+            .filter_map(|job| match job {
+                DecodeJob::Local {
+                    remote_path,
+                    local_path,
+                    out_path,
+                    ext,
+                } => thumbnail_from_local_file(&local_path, &out_path, &ext)
+                    .then_some((remote_path, out_path)),
+                DecodeJob::Bytes {
+                    remote_path,
+                    bytes,
+                    out_path,
+                    ext,
+                    is_prefix_only,
+                } => {
+                    if is_prefix_only
+                        && let Some(exif_bytes) = extract_exif_thumbnail(&bytes)
+                        && resize_and_save_jpeg(&exif_bytes, &out_path).is_ok()
+                    {
+                        return Some((remote_path, out_path));
+                    }
+                    if matches!(
+                        ext.as_str(),
+                        "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
+                    ) {
+                        if resize_and_save_jpeg(&bytes, &out_path).is_ok() {
+                            return Some((remote_path, out_path));
+                        }
+                        return None;
+                    }
+                    if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
+                        let tmp_in = cache_dir_owned.join(format!(
+                            "tmp_par_{}_{}.{ext}",
+                            std::process::id(),
+                            rayon::current_thread_index().unwrap_or(0)
+                        ));
+                        if fs::write(&tmp_in, &bytes).is_ok() {
+                            let ok = os_thumbnail_for_media(&tmp_in, &out_path, &ext);
+                            let _ = fs::remove_file(&tmp_in);
+                            if ok && out_path.exists() {
+                                return Some((remote_path, out_path));
+                            }
+                        }
+                    }
+                    None
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| BackupError::Device(format!("rayon thumbnail task panicked: {e}")))?;
+
+    ready.extend(decoded);
+    Ok(ready)
+}
+
+/// Evicts oldest cached thumbnails in `cache_dir` when total size exceeds `max_bytes`.
+pub fn prune_thumb_cache(cache_dir: &Path, max_bytes: u64) -> Result<usize, BackupError> {
+    if !cache_dir.exists() {
+        return Ok(0);
+    }
+    let mut entries = Vec::new();
+    let mut total_size = 0u64;
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        total_size += len;
+        let modified = meta.modified().ok();
+        entries.push((entry.path(), len, modified));
+    }
+    if total_size <= max_bytes {
+        return Ok(0);
+    }
+
+    // Oldest first.
+    entries.sort_by_key(|(_, _, m)| *m);
+    let mut removed = 0usize;
+    for (path, len, _) in entries {
+        if total_size <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total_size = total_size.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Returns the local OS cache directory for a device's thumbnails.
+pub fn device_thumb_cache_dir(udid: &str) -> PathBuf {
+    let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let safe_udid: String = udid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    base.join("iphone-backup").join("thumbs").join(safe_udid)
+}
+
+/// Computes a deterministic cache file path for a remote media item.
+pub fn thumb_cache_path(cache_dir: &Path, remote_path: &str, size: u64, mtime_secs: i64) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(remote_path.as_bytes());
+    hasher.update(&size.to_le_bytes());
+    hasher.update(&mtime_secs.to_le_bytes());
+    let key = hasher.finalize().to_hex();
+    cache_dir.join(format!("{}.jpg", &key[..24]))
+}
+
+/// Ensures a 256px JPEG thumbnail exists in `cache_dir` for `remote_path`.
+///
+/// Uses `local_copy` when already backed up (zero USB transfer), otherwise tries
+/// a 128 KiB EXIF prefix read, pure-Rust decode, or OS-native HEIC/video thumbnailers.
+pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
+    source: &S,
+    cache_dir: &Path,
+    remote_path: &str,
+    size: u64,
+    mtime_secs: i64,
+    local_copy: Option<&Path>,
+) -> Result<Option<PathBuf>, BackupError> {
+    let out_path = thumb_cache_path(cache_dir, remote_path, size, mtime_secs);
+    if out_path.exists() {
+        return Ok(Some(out_path));
+    }
+
+    fs::create_dir_all(cache_dir)?;
+
+    let ext = Path::new(remote_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Fast path 1: If already backed up locally, thumbnail directly from disk.
+    if let Some(local_path) = local_copy
+        && local_path.exists()
+    {
+        let local_clone = local_path.to_path_buf();
+        let out_clone = out_path.clone();
+        let ext_clone = ext.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            thumbnail_from_local_file(&local_clone, &out_clone, &ext_clone)
+        })
+        .await
+        .unwrap_or(false);
+        if ok {
+            return Ok(Some(out_path));
+        }
+    }
+
+    // Fast path 2: Fetch first 128 KiB over USB for embedded EXIF JPEG thumbnail.
+    let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
+    if let Some(thumb_bytes) = extract_exif_thumbnail(&prefix)
+        && resize_and_save_jpeg(&thumb_bytes, &out_path).is_ok()
+    {
+        return Ok(Some(out_path));
+    }
+
+    // Path 3: Pure-Rust decode for standard image formats.
+    if matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
+    ) {
+        let mut reader = source.open_reader(remote_path).await?;
+        let mut full_bytes = Vec::with_capacity(size.min(16 * 1024 * 1024) as usize);
+        reader.read_to_end(&mut full_bytes).await?;
+
+        let out_clone = out_path.clone();
+        let res =
+            tokio::task::spawn_blocking(move || resize_and_save_jpeg(&full_bytes, &out_clone))
+                .await
+                .map_err(|e| BackupError::Device(format!("thumbnail task panicked: {e}")))?;
+        return Ok(res.ok().map(|_| out_path));
+    }
+
+    // Path 4: HEIC/HEIF/MOV/MP4 via OS-native tools (sips/qlmanage/heif-convert/ffmpeg).
+    if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
+        let tmp_in = cache_dir.join(format!("tmp_in_{}.{ext}", std::process::id()));
+        let mut reader = source.open_reader(remote_path).await?;
+        let mut file = tokio::fs::File::create(&tmp_in).await?;
+        tokio::io::copy(&mut reader, &mut file).await?;
+        drop(file);
+
+        let tmp_clone = tmp_in.clone();
+        let out_clone = out_path.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            let res = os_thumbnail_for_media(&tmp_clone, &out_clone, &ext);
+            let _ = fs::remove_file(&tmp_clone);
+            res
+        })
+        .await
+        .unwrap_or(false);
+
+        if ok && out_path.exists() {
+            return Ok(Some(out_path));
+        }
+    }
+
+    Ok(None)
+}
+
+fn thumbnail_from_local_file(local_path: &Path, out_path: &Path, ext: &str) -> bool {
+    if matches!(
+        ext,
+        "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
+    ) {
+        if let Ok(bytes) = fs::read(local_path) {
+            if let Some(exif_thumb) = extract_exif_thumbnail(&bytes[..bytes.len().min(PREFIX_READ_BYTES)]) {
+                if resize_and_save_jpeg(&exif_thumb, out_path).is_ok() {
+                    return true;
+                }
+            }
+            if resize_and_save_jpeg(&bytes, out_path).is_ok() {
+                return true;
+            }
+        }
+    }
+    os_thumbnail_for_media(local_path, out_path, ext)
+}
+
+fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
+    // macOS built-in `sips` handles HEIC/HEIF cleanly with zero external deps.
+    if cfg!(target_os = "macos") && matches!(ext, "heic" | "heif") {
+        let status = Command::new("sips")
+            .args(["-Z", "256", "-s", "format", "jpeg"])
+            .arg(input)
+            .arg("--out")
+            .arg(output)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if status && output.exists() {
+            return true;
+        }
+    }
+
+    // Windows built-in WIC via PowerShell BitmapDecoder for HEIC/HEIF (when HEIF extension installed).
+    if cfg!(target_os = "windows") && matches!(ext, "heic" | "heif") {
+        let script = format!(
+            "Add-Type -AssemblyName PresentationCore; \
+             $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create([Uri]'{}', 'None', 'Default'); \
+             $frame = $dec.Frames[0]; \
+             $scale = 256.0 / [Math]::Max($frame.PixelWidth, $frame.PixelHeight); \
+             if ($scale -gt 1.0) {{ $scale = 1.0 }}; \
+             $tb = New-Object System.Windows.Media.Imaging.TransformedBitmap($frame, (New-Object System.Windows.Media.ScaleTransform($scale, $scale))); \
+             $enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder; \
+             $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($tb)); \
+             $fs = [System.IO.File]::OpenWrite('{}'); $enc.Save($fs); $fs.Close()",
+            input.display(),
+            output.display()
+        );
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok && output.exists() {
+            return true;
+        }
+    }
+
+    // `ffmpeg` (cross-platform if installed) handles both MOV/MP4 video frames and HEIC.
+    let ffmpeg_ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(input)
+        .args(["-vframes", "1", "-vf", "scale=256:-1"])
+        .arg(output)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if ffmpeg_ok && output.exists() {
+        return true;
+    }
+
+    // Linux `heif-convert` fallback for HEIC/HEIF.
+    if matches!(ext, "heic" | "heif") {
+        let tmp_jpg = output.with_extension("full.jpg");
+        let converted = Command::new("heif-convert")
+            .arg(input)
+            .arg(&tmp_jpg)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if converted && tmp_jpg.exists() {
+            let ok = fs::read(&tmp_jpg)
+                .ok()
+                .and_then(|b| resize_and_save_jpeg(&b, output).ok())
+                .is_some();
+            let _ = fs::remove_file(&tmp_jpg);
+            return ok;
+        }
+    }
+
+    false
+}
+
+fn extract_exif_thumbnail(prefix: &[u8]) -> Option<Vec<u8>> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(prefix))
+        .ok()?;
+    let offset = exif
+        .get_field(exif::Tag::JPEGInterchangeFormat, exif::In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+    let len = exif
+        .get_field(exif::Tag::JPEGInterchangeFormatLength, exif::In::THUMBNAIL)?
+        .value
+        .get_uint(0)? as usize;
+
+    let buf = exif.buf();
+    let end = offset.checked_add(len)?;
+    if end <= buf.len() && len > 0 {
+        Some(buf[offset..end].to_vec())
+    } else {
+        None
+    }
+}
+
+fn resize_and_save_jpeg(bytes: &[u8], out_path: &Path) -> Result<(), image::ImageError> {
+    let img = image::load_from_memory(bytes)?;
+    let thumb = img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM);
+    let mut out = fs::File::create(out_path)?;
+    thumb.write_to(&mut out, ImageFormat::Jpeg)
+}

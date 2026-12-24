@@ -1,0 +1,377 @@
+import SwiftUI
+import AppKit
+
+struct ContentView: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $store.selectedDeviceId) {
+                Section("Devices") {
+                    if store.devices.isEmpty {
+                        Label("No iPhones Connected", systemImage: "iphone.slash")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.devices) { dev in
+                            Label(dev.name, systemImage: "iphone")
+                                .tag(dev.udid)
+                        }
+                    }
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    Divider()
+                    SettingsLink {
+                        Label("Settings", systemImage: "gearshape")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+        } detail: {
+            if let udid = store.selectedDeviceId,
+               let dev = store.devices.first(where: { $0.udid == udid }) {
+                if let cfg = store.configs[udid],
+                   let session = store.sessions[udid] {
+                    DeviceDetailView(store: store, session: session, cfg: cfg)
+                } else {
+                    ContentUnavailableView {
+                        Label("No Backup Folder Locked", systemImage: "folder.badge.plus")
+                    } description: {
+                        Text("Each iPhone requires one dedicated folder locked by its hardware UDID.")
+                    } actions: {
+                        Button("Choose Backup Folder") {
+                            _ = store.pickFolder(for: dev.udid)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else {
+                ContentUnavailableView(
+                    "No iPhone Selected",
+                    systemImage: "iphone",
+                    description: Text("Plug in one or more iPhones via USB and tap Trust.")
+                )
+            }
+        }
+        .onAppear {
+            if CommandLine.arguments.contains("--open-settings") {
+                openSettings()
+            }
+        }
+    }
+}
+
+struct DeviceDetailView: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var session: DeviceSession
+    let cfg: DeviceConfig
+
+    private let columns = [GridItem(.adaptive(minimum: 130, maximum: 170), spacing: 3)]
+
+    private var filteredItems: [MediaItemInfo] {
+        session.items.filter { item in
+            switch session.filter {
+            case .all: true
+            case .pending: item.status == .pending
+            case .backedUp: item.status == .backedUp
+            case .archived: item.status == .archived
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Floating Liquid Glass filter & status capsule bar
+            HStack(spacing: 10) {
+                Text(session.statusLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Picker("Filter", selection: $session.filter) {
+                    ForEach(FilterMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 340)
+
+                Picker("Layout", selection: $session.viewMode) {
+                    Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
+                    Image(systemName: "list.bullet").tag(ViewMode.table)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 82)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            if session.isRunning {
+                ProgressView(value: session.progressValue)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+
+            if filteredItems.isEmpty {
+                ContentUnavailableView(
+                    "All Caught Up",
+                    systemImage: "checkmark.circle",
+                    description: Text("No items match this filter.")
+                )
+            } else if session.viewMode == .table {
+                Table(filteredItems, selection: Binding(
+                    get: { session.selectedItem?.id },
+                    set: { id in
+                        session.selectedItem = filteredItems.first { $0.id == id }
+                    }
+                )) {
+                    TableColumn("Name") { item in
+                        HStack(spacing: 8) {
+                            if let thumb = session.thumbnails[item.remotePath],
+                               let nsImg = NSImage(contentsOf: thumb) {
+                                Image(nsImage: nsImg)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 24, height: 24)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                            } else {
+                                Image(systemName: "photo")
+                                    .frame(width: 24, height: 24)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(item.fileName)
+                        }
+                        .onAppear {
+                            session.requestThumbnails(for: [item], cfg: cfg)
+                        }
+                    }
+                    TableColumn("Type") { item in
+                        Text(URL(fileURLWithPath: item.fileName).pathExtension.uppercased())
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(64)
+                    TableColumn("Size") { item in
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    .width(88)
+                    TableColumn("Status") { item in
+                        Text(item.status.label)
+                            .foregroundStyle(statusTextColor(item.status))
+                    }
+                    .width(100)
+                }
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 3) {
+                        ForEach(filteredItems) { item in
+                            PhotoTileView(
+                                item: item,
+                                thumbURL: session.thumbnails[item.remotePath],
+                                isSelected: session.selectedItem?.id == item.id
+                            )
+                            .onAppear {
+                                session.requestThumbnails(for: [item], cfg: cfg)
+                            }
+                            .onTapGesture {
+                                session.selectedItem = item
+                            }
+                        }
+                    }
+                    .padding(4)
+                }
+            }
+        }
+        .navigationTitle(session.device.name)
+        .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("Import", systemImage: "folder.badge.plus") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    if panel.runModal() == .OK, let url = panel.url {
+                        session.importFolder(sourceDir: url.path, cfg: cfg)
+                    }
+                }
+                Button("Verify", systemImage: "checkmark.shield") {
+                    session.verify(cfg: cfg)
+                }
+                Button("Scan", systemImage: "arrow.clockwise") {
+                    session.scan(cfg: cfg)
+                }
+                if session.isRunning {
+                    Button("Pause", systemImage: "pause.fill") {
+                        session.cancel()
+                    }
+                } else {
+                    Button("Start Backup", systemImage: "play.fill") {
+                        session.startBackup(cfg: cfg)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .inspector(isPresented: Binding(
+            get: { session.selectedItem != nil },
+            set: { if !$0 { session.selectedItem = nil } }
+        )) {
+            if let item = session.selectedItem {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let thumb = session.thumbnails[item.remotePath],
+                       let nsImg = NSImage(contentsOf: thumb) {
+                        Image(nsImage: nsImg)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 200)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    Text(item.fileName).font(.headline)
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(item.status.label)
+                        .font(.caption.weight(.medium))
+
+                    if let dest = item.destName {
+                        let fullURL = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([fullURL])
+                        }
+                        .frame(maxWidth: .infinity)
+
+                        Button("Delete from Disk", role: .destructive) {
+                            session.showDeleteConfirm = true
+                        }
+                        .frame(maxWidth: .infinity)
+                        .confirmationDialog(
+                            "Delete \(item.fileName) from backup disk?",
+                            isPresented: $session.showDeleteConfirm
+                        ) {
+                            Button("Delete", role: .destructive) {
+                                session.deleteFromDisk(item: item, cfg: cfg)
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(16)
+                .inspectorColumnWidth(min: 240, ideal: 260)
+            }
+        }
+    }
+
+    private func statusTextColor(_ status: FileStatus) -> Color {
+        switch status {
+        case .backedUp: .green
+        case .pending: .orange
+        case .archived: .secondary
+        case .failed: .red
+        }
+    }
+}
+
+struct PhotoTileView: View {
+    let item: MediaItemInfo
+    let thumbURL: URL?
+    let isSelected: Bool
+
+    private var fileExt: String {
+        URL(fileURLWithPath: item.fileName).pathExtension.uppercased()
+    }
+
+    private var isVideo: Bool {
+        fileExt == "MOV" || fileExt == "MP4"
+    }
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    Rectangle()
+                        .fill(.quaternary)
+
+                    if let thumbURL, let nsImg = NSImage(contentsOf: thumbURL) {
+                        Image(nsImage: nsImg)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        VStack(spacing: 4) {
+                            Image(systemName: isVideo ? "video.fill" : "photo")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text(fileExt)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .clipped()
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 4) {
+                    if isVideo {
+                        Image(systemName: "video.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                    }
+                    Text(item.fileName)
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundStyle(.white)
+                    Spacer(minLength: 2)
+                    Image(systemName: statusIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white, statusColor)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.68)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            }
+            .contentShape(Rectangle())
+            .overlay(
+                Rectangle()
+                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
+            )
+            .help("\(item.fileName) • \(item.status.label)")
+    }
+
+    private var statusIcon: String {
+        switch item.status {
+        case .backedUp: "checkmark.circle.fill"
+        case .pending: "arrow.down.circle.fill"
+        case .archived: "internaldrive.fill"
+        case .failed: "exclamationmark.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch item.status {
+        case .backedUp: .green
+        case .pending: .orange
+        case .archived: .gray
+        case .failed: .red
+        }
+    }
+}

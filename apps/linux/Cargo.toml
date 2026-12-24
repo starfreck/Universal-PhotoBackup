@@ -1,0 +1,12 @@
+[package]
+name = "iphone-raw-backup-linux"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+backup-core = { path = "../../crates/backup-core" }
+dirs = "6.0"
+gtk4 = "0.9"
+libadwaita = { version = "0.7", features = ["v1_5"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

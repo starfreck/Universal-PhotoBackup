@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release backup-worker + SwiftUI .app
+        run: |
+          cargo build --release -p backup-worker
+          cd apps/macos && swift build -c release
+          mkdir -p build/iPhoneRawBackup.app/Contents/MacOS
+          cp .build/release/iPhoneRawBackup build/iPhoneRawBackup.app/Contents/MacOS/
+          cp ../../target/release/backup-worker build/iPhoneRawBackup.app/Contents/MacOS/
+          cp ../../assets/icon.svg build/iPhoneRawBackup.app/Contents/Resources/
+          cat > build/iPhoneRawBackup.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>iPhoneRawBackup</string>
+            <key>CFBundleIdentifier</key><string>dev.universalphotobackup.macOS</string>
+            <key>CFBundleName</key><string>Universal PhotoBackup</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>26.0</string>
+          </dict></plist>
+          PLIST
+          hdiutil create -volname "Universal PhotoBackup" -srcfolder build/iPhoneRawBackup.app -ov -format UDZO ../../UniversalPhotoBackup-macOS.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: UniversalPhotoBackup-macOS.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build release backup-worker + WinUI 3 app
+        run: |
+          cargo build --release -p backup-worker
+          dotnet publish apps/windows/iPhoneRawBackup.csproj -c Release -r win-x64 --self-contained false -o dist/windows
+          Copy-Item target/release/backup-worker.exe dist/windows/
+          Compress-Archive -Path dist/windows/* -DestinationPath UniversalPhotoBackup-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: UniversalPhotoBackup-windows-x86_64.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        flavor: [gnome, kde]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux build & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libadwaita-1-dev cmake qt6-base-dev qt6-declarative-dev \
+            qml6-module-org-kde-kirigami qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            rpm ruby ruby-dev build-essential libfuse2 usbmuxd
+          sudo gem install fpm --no-document
+          curl -fsSL -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo chmod +x /usr/local/bin/appimagetool
+      - name: Build release worker and package ${{ matrix.flavor }} (.deb, .rpm, .AppImage)
+        run: |
+          cargo build --release -p backup-worker
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x scripts/package_linux.sh
+          ./scripts/package_linux.sh "${{ matrix.flavor }}" "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.flavor }}
+          path: |
+            dist/linux-${{ matrix.flavor }}/*.deb
+            dist/linux-${{ matrix.flavor }}/*.rpm
+            dist/linux-${{ matrix.flavor }}/*.AppImage
+
+  publish-release:
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

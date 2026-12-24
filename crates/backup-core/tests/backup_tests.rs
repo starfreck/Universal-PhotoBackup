@@ -1,0 +1,316 @@
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use backup_core::BackupError;
+use backup_core::device::LocalMockSource;
+use backup_core::ipc::FileStatus;
+use backup_core::lock::{META_DIR_NAME, UDID_FILE_NAME, ensure_folder_lock};
+use backup_core::sync::{
+    MediaFilter, delete_photo_from_disk, import_existing_backup, run_backup, scan_device,
+    verify_backup,
+};
+use backup_core::thumbnails::ensure_thumbnail;
+use tempfile::tempdir;
+
+#[test]
+fn folder_lock_rejects_different_udid() {
+    let dir = tempdir().unwrap();
+    let udid_a = "00008130-001A2B3C4D5E001A";
+    let udid_b = "00008130-001A2B3C4D5E002B";
+
+    let meta = ensure_folder_lock(dir.path(), udid_a).unwrap();
+    assert_eq!(
+        fs::read_to_string(meta.join(UDID_FILE_NAME)).unwrap(),
+        udid_a
+    );
+
+    // Same UDID succeeds.
+    ensure_folder_lock(dir.path(), udid_a).unwrap();
+
+    // Different UDID is rejected.
+    let err = ensure_folder_lock(dir.path(), udid_b).unwrap_err();
+    assert!(matches!(err, BackupError::FolderOwnedByOtherDevice { .. }));
+}
+
+#[tokio::test]
+async fn incremental_flat_backup_and_collision_handling() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E001A";
+
+    // Create nested DCIM-like structure with raw media + an .AAE sidecar + non-media junk.
+    let dcim_100 = src_dir.path().join("DCIM/100APPLE");
+    let dcim_101 = src_dir.path().join("DCIM/101APPLE");
+    fs::create_dir_all(&dcim_100).unwrap();
+    fs::create_dir_all(&dcim_101).unwrap();
+
+    fs::write(dcim_100.join("IMG_0001.HEIC"), b"heic-photo-one").unwrap();
+    fs::write(dcim_100.join("IMG_0001.AAE"), b"<plist>edit</plist>").unwrap();
+    fs::write(dcim_100.join("ignore.txt"), b"not-media").unwrap();
+    // Same filename in a second subfolder (collision case).
+    fs::write(dcim_101.join("IMG_0001.HEIC"), b"heic-photo-two-different").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Initial scan: 2 pending HEICs (skipping .AAE and .txt).
+    let filter = MediaFilter::default();
+    let (_, items) = scan_device(&source, udid, dst_dir.path(), filter).await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.status == FileStatus::Pending));
+
+    // First backup: copies 2 files flat into dst_dir root, zero photo subfolders.
+    let (copied, skipped, failed) = run_backup(&source, udid, dst_dir.path(), filter, Arc::clone(&cancel), |_| {})
+        .await
+        .unwrap();
+    assert_eq!((copied, skipped, failed), (2, 0, 0));
+
+    // Only .iphone-backup/ exists as hidden metadata dir; both photos are flat at root.
+    let mut root_entries: Vec<String> = fs::read_dir(dst_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    root_entries.sort();
+    assert_eq!(root_entries.len(), 3);
+    assert!(root_entries.contains(&META_DIR_NAME.to_string()));
+    assert!(root_entries.contains(&"IMG_0001.HEIC".to_string()));
+    assert!(root_entries.iter().any(|n| n.starts_with("IMG_0001_") && n.ends_with(".HEIC")));
+
+    // Second scan: both show BackedUp.
+    let (_, items_after) = scan_device(&source, udid, dst_dir.path(), filter).await.unwrap();
+    assert_eq!(items_after.len(), 2);
+    assert!(items_after.iter().all(|i| i.status == FileStatus::BackedUp));
+
+    // Second backup: 0 copied, 2 skipped.
+    let (copied2, skipped2, failed2) =
+        run_backup(&source, udid, dst_dir.path(), filter, cancel, |_| {})
+            .await
+            .unwrap();
+    assert_eq!((copied2, skipped2, failed2), (0, 2, 0));
+}
+
+#[tokio::test]
+async fn thumbnail_pipeline_caches_jpeg() {
+    let src_dir = tempdir().unwrap();
+    let cache_dir = tempdir().unwrap();
+
+    // Write a valid 400x400 PNG into mock source.
+    let img = image::RgbImage::from_fn(400, 400, |x, y| {
+        image::Rgb([(x % 255) as u8, (y % 255) as u8, 128])
+    });
+    let png_path = src_dir.path().join("IMG_0099.PNG");
+    img.save(&png_path).unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let thumb_path = ensure_thumbnail(&source, cache_dir.path(), "/IMG_0099.PNG", 1024, 100, None)
+        .await
+        .unwrap()
+        .expect("PNG should generate a cached thumbnail");
+
+    assert!(thumb_path.exists());
+    let decoded = image::open(&thumb_path).unwrap();
+    assert!(decoded.width() <= 256 && decoded.height() <= 256);
+}
+
+#[tokio::test]
+async fn verify_backup_detects_corruption_and_missing() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0099";
+
+    fs::write(src_dir.path().join("A.JPG"), b"photo-a").unwrap();
+    fs::write(src_dir.path().join("B.JPG"), b"photo-b").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter::default();
+
+    run_backup(&source, udid, dst_dir.path(), filter, Arc::clone(&cancel), |_| {})
+        .await
+        .unwrap();
+
+    // Corrupt A.JPG and delete B.JPG on disk.
+    fs::write(dst_dir.path().join("A.JPG"), b"corrupted").unwrap();
+    fs::remove_file(dst_dir.path().join("B.JPG")).unwrap();
+
+    let (verified, missing, corrupted, _) =
+        verify_backup(udid, dst_dir.path(), false, Arc::clone(&cancel))
+            .await
+            .unwrap();
+    assert_eq!((verified, missing, corrupted), (0, 1, 1));
+
+    // Next scan should mark both back as Pending.
+    let (_, items) = scan_device(&source, udid, dst_dir.path(), filter).await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.status == FileStatus::Pending));
+}
+
+#[tokio::test]
+async fn deduplicates_identical_content_across_dcim_paths() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0077";
+
+    let dir_a = src_dir.path().join("DCIM/100APPLE");
+    let dir_b = src_dir.path().join("DCIM/102APPLE");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    // Identical bytes under two different remote paths.
+    fs::write(dir_a.join("IMG_0010.JPG"), b"exact-same-photo-bytes").unwrap();
+    fs::write(dir_b.join("IMG_0010.JPG"), b"exact-same-photo-bytes").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter::default();
+
+    run_backup(&source, udid, dst_dir.path(), filter, cancel, |_| {})
+        .await
+        .unwrap();
+
+    // Only 1 photo file should exist in dst_dir (plus .iphone-backup/).
+    let entries: Vec<String> = fs::read_dir(dst_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.contains(&"IMG_0010.JPG".to_string()));
+}
+
+#[tokio::test]
+async fn scan_marks_removed_iphone_photos_as_archived() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0055";
+
+    let photo_path = src_dir.path().join("IMG_0500.JPG");
+    fs::write(&photo_path, b"keep-me-forever").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter::default();
+
+    run_backup(&source, udid, dst_dir.path(), filter, cancel, |_| {})
+        .await
+        .unwrap();
+
+    // Remove photo from iPhone source.
+    fs::remove_file(&photo_path).unwrap();
+
+    let (_, items) = scan_device(&source, udid, dst_dir.path(), filter)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, FileStatus::Archived);
+    assert!(dst_dir.path().join("IMG_0500.JPG").exists());
+}
+
+#[tokio::test]
+async fn delete_photo_and_verify_prune_orphan_aae() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0066";
+
+    fs::write(src_dir.path().join("IMG_0011.HEIC"), b"heic-data").unwrap();
+    fs::write(src_dir.path().join("IMG_0011.AAE"), b"<plist>edit</plist>").unwrap();
+    fs::write(src_dir.path().join("IMG_0012.HEIC"), b"heic-data-2").unwrap();
+    fs::write(src_dir.path().join("IMG_0012.AAE"), b"<plist>edit2</plist>").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: true,
+    };
+
+    run_backup(&source, udid, dst_dir.path(), filter, Arc::clone(&cancel), |_| {})
+        .await
+        .unwrap();
+
+    // Delete IMG_0011.HEIC with remove_orphan_aae = true -> IMG_0011.AAE is removed too.
+    let removed = delete_photo_from_disk(
+        udid,
+        dst_dir.path(),
+        "/IMG_0011.HEIC",
+        "IMG_0011.HEIC",
+        true,
+    )
+    .unwrap();
+    assert_eq!(removed, 1);
+    assert!(!dst_dir.path().join("IMG_0011.HEIC").exists());
+    assert!(!dst_dir.path().join("IMG_0011.AAE").exists());
+
+    // Manually delete IMG_0012.HEIC, then run verify_backup with prune_orphan_aae = true.
+    fs::remove_file(dst_dir.path().join("IMG_0012.HEIC")).unwrap();
+    let (_, missing, _, orphan_removed) =
+        verify_backup(udid, dst_dir.path(), true, cancel).await.unwrap();
+    assert_eq!(missing, 1);
+    assert_eq!(orphan_removed, 1);
+    assert!(!dst_dir.path().join("IMG_0012.AAE").exists());
+}
+
+#[tokio::test]
+async fn import_existing_backup_deduplicates_with_current_and_future_iphone_sync() {
+    let manual_old_dir = tempdir().unwrap();
+    let iphone_dir = tempdir().unwrap();
+    let backup_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0044";
+
+    // Old manual backup has 2 photos (nested in a subfolder) + 1 duplicate inside itself.
+    fs::create_dir_all(manual_old_dir.path().join("2024_Trip")).unwrap();
+    fs::write(
+        manual_old_dir.path().join("2024_Trip/IMG_0001.JPG"),
+        b"shared-photo-already-backed-up",
+    )
+    .unwrap();
+    fs::write(
+        manual_old_dir.path().join("2024_Trip/IMG_0002.JPG"),
+        b"old-only-photo",
+    )
+    .unwrap();
+    fs::write(
+        manual_old_dir.path().join("IMG_0001_copy.JPG"),
+        b"shared-photo-already-backed-up",
+    )
+    .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter::default();
+
+    let (imported, deduped, failed) = import_existing_backup(
+        udid,
+        backup_dir.path(),
+        manual_old_dir.path(),
+        filter,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((imported, deduped, failed), (2, 1, 0));
+
+    // Now iPhone still has IMG_0001.JPG (same bytes) + one brand-new IMG_0003.JPG.
+    fs::write(
+        iphone_dir.path().join("IMG_0001.JPG"),
+        b"shared-photo-already-backed-up",
+    )
+    .unwrap();
+    fs::write(iphone_dir.path().join("IMG_0003.JPG"), b"brand-new-photo").unwrap();
+
+    let source = LocalMockSource::new(iphone_dir.path());
+    run_backup(&source, udid, backup_dir.path(), filter, cancel, |_| {})
+        .await
+        .unwrap();
+
+    // Only 3 unique photo files + .iphone-backup/ should exist in backup_dir (no duplicate IMG_0001).
+    let mut entries: Vec<String> = fs::read_dir(backup_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    entries.sort();
+    assert_eq!(entries.len(), 4);
+    assert!(entries.contains(&"IMG_0001.JPG".to_string()));
+    assert!(entries.contains(&"IMG_0002.JPG".to_string()));
+    assert!(entries.contains(&"IMG_0003.JPG".to_string()));
+}

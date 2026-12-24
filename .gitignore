@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+
+# Swift / macOS
+.build/
+**/.build/
+apps/macos/build/
+*.app/
+*.dmg
+
+# CMake / C++ / KDE
+apps/linux-kde/build/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+
+# Windows / .NET
+apps/windows/bin/
+apps/windows/obj/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+.projectmem/
+.codegraph/
