@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-and-native:
     strategy:
@@ -15,6 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux GUI & packaging dependencies
         if: runner.os == 'Linux'
@@ -33,10 +38,13 @@ jobs:
           cargo check --workspace
           cargo test --workspace
 
-      - name: Build Linux GNOME & KDE apps
+      - name: Build Linux GNOME app
+        if: runner.os == 'Linux'
+        run: cargo check --manifest-path apps/linux/Cargo.toml
+
+      - name: Build Linux KDE app
         if: runner.os == 'Linux'
         run: |
-          cargo check --manifest-path apps/linux/Cargo.toml
           cmake -S apps/linux-kde -B apps/linux-kde/build
           cmake --build apps/linux-kde/build -j"$(nproc)"
 
