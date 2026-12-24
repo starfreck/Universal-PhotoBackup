@@ -160,7 +160,9 @@ final class DeviceSession: ObservableObject {
     @Published var thumbnails: [String: URL] = [:]
     @Published var filter: FilterMode = .all
     @Published var viewMode: ViewMode = .grid
+    @Published var searchText: String = ""
     @Published var isRunning = false
+    @Published var isVerifying = false
     @Published var statusLine = "Ready — click Scan to load photos"
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
@@ -170,6 +172,8 @@ final class DeviceSession: ObservableObject {
     private var worker: WorkerClient?
     private var lastConfig: DeviceConfig?
     private var requestedThumbs: Set<String> = []
+    private var pendingThumbBatch: [MediaItemInfo] = []
+    private var thumbFlushTask: Task<Void, Never>?
     private var completedBytes: UInt64 = 0
     private var totalPendingBytes: UInt64 = 0
 
@@ -202,6 +206,7 @@ final class DeviceSession: ObservableObject {
     func startBackup(cfg: DeviceConfig) {
         lastConfig = cfg
         isRunning = true
+        isVerifying = false
         completedBytes = 0
         progressValue = 0
         statusLine = "Backing up pending raw photos..."
@@ -219,12 +224,15 @@ final class DeviceSession: ObservableObject {
     func cancel() {
         worker?.send(["type": "cancel"])
         isRunning = false
+        isVerifying = false
         statusLine = "Paused"
     }
 
     func verify(cfg: DeviceConfig) {
         lastConfig = cfg
         isRunning = true
+        isVerifying = true
+        progressValue = 0
         statusLine = "Verifying BLAKE3 hashes..."
         worker?.send([
             "type": "verify_backup",
@@ -261,14 +269,39 @@ final class DeviceSession: ObservableObject {
     }
 
     func requestThumbnails(for batch: [MediaItemInfo], cfg: DeviceConfig) {
-        let req = batch.compactMap { item -> [Any]? in
-            if thumbnails[item.remotePath] != nil || requestedThumbs.contains(item.remotePath) {
-                return nil
+        lastConfig = cfg
+        var added = false
+        for item in batch {
+            if thumbnails[item.remotePath] == nil && !requestedThumbs.contains(item.remotePath) {
+                requestedThumbs.insert(item.remotePath)
+                pendingThumbBatch.append(item)
+                added = true
             }
-            requestedThumbs.insert(item.remotePath)
-            return [item.remotePath, item.size, item.mtimeSecs, item.destName as Any]
         }
-        guard !req.isEmpty else { return }
+        guard added else { return }
+
+        if pendingThumbBatch.count >= 32 {
+            flushThumbnailQueue()
+            return
+        }
+        if thumbFlushTask == nil {
+            thumbFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(35))
+                self?.flushThumbnailQueue()
+            }
+        }
+    }
+
+    private func flushThumbnailQueue() {
+        thumbFlushTask?.cancel()
+        thumbFlushTask = nil
+        guard !pendingThumbBatch.isEmpty, let cfg = lastConfig else { return }
+        let chunk = Array(pendingThumbBatch.prefix(40))
+        pendingThumbBatch.removeFirst(chunk.count)
+
+        let req = chunk.map { item -> [Any] in
+            [item.remotePath, item.size, item.mtimeSecs, item.destName as Any]
+        }
         var cmd: [String: Any] = [
             "type": "generate_thumbnails",
             "udid": device.udid,
@@ -277,6 +310,13 @@ final class DeviceSession: ObservableObject {
         ]
         if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
         worker?.send(cmd)
+
+        if !pendingThumbBatch.isEmpty {
+            thumbFlushTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(20))
+                self?.flushThumbnailQueue()
+            }
+        }
     }
 
     private func handle(event: [String: Any]) {
@@ -296,10 +336,16 @@ final class DeviceSession: ObservableObject {
         case "file_progress":
             let name = event["dest_name"] as? String ?? ""
             let written = (event["bytes_written"] as? NSNumber)?.uint64Value ?? 0
-            if totalPendingBytes > 0 {
-                progressValue = min(1.0, Double(completedBytes + written) / Double(totalPendingBytes))
+            let total = (event["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+            if isVerifying, total > 0 {
+                progressValue = min(1.0, Double(written) / Double(total))
+                statusLine = "Verifying \(name) (\(written)/\(total))..."
+            } else {
+                if totalPendingBytes > 0 {
+                    progressValue = min(1.0, Double(completedBytes + written) / Double(totalPendingBytes))
+                }
+                statusLine = "Backing up \(name)..."
             }
-            statusLine = "Backing up \(name)..."
         case "file_completed":
             if let rp = event["remote_path"] as? String,
                let dn = event["dest_name"] as? String,
@@ -322,6 +368,8 @@ final class DeviceSession: ObservableObject {
             statusLine = "Done: \(copied) copied, \(skipped) skipped, \(failed) failed"
         case "verify_complete":
             isRunning = false
+            isVerifying = false
+            progressValue = 1.0
             let ok = event["verified_count"] as? Int ?? 0
             let miss = event["missing_count"] as? Int ?? 0
             let corr = event["corrupted_count"] as? Int ?? 0
@@ -437,6 +485,11 @@ final class AppStore: ObservableObject {
                 return (try? JSONDecoder().decode([ConnectedDevice].self, from: data)) ?? []
             }.value
 
+            let connected = Set(list.map(\.udid))
+            let staleUdids = sessions.keys.filter { !connected.contains($0) && !(sessions[$0]?.isRunning ?? false) }
+            for udid in staleUdids {
+                sessions.removeValue(forKey: udid)
+            }
             self.devices = list
             for dev in list where sessions[dev.udid] == nil {
                 let s = DeviceSession(device: dev, workerURL: workerURL)
@@ -446,7 +499,11 @@ final class AppStore: ObservableObject {
                     if cfg.autoBackup { s.startBackup(cfg: cfg) }
                 }
             }
-            if selectedDeviceId == nil { selectedDeviceId = list.first?.udid }
+            if let sel = selectedDeviceId, !connected.contains(sel) {
+                selectedDeviceId = list.first?.udid
+            } else if selectedDeviceId == nil {
+                selectedDeviceId = list.first?.udid
+            }
             try? await Task.sleep(for: .seconds(2))
         }
     }

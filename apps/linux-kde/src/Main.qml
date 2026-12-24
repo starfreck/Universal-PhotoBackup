@@ -7,8 +7,8 @@ import org.kde.kirigami as Kirigami
 Kirigami.ApplicationWindow {
     id: root
     title: "Universal PhotoBackup"
-    width: 1100
-    height: 740
+    width: 1120
+    height: 760
     property bool tableMode: false
 
     globalDrawer: Kirigami.GlobalDrawer {
@@ -54,9 +54,40 @@ Kirigami.ApplicationWindow {
             width: parent.width
             spacing: Kirigami.Units.largeSpacing
 
-            Controls.Label {
-                text: bridge.statusLine
-                opacity: 0.75
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                Controls.Label {
+                    text: bridge.statusLine
+                    opacity: 0.75
+                    Layout.fillWidth: true
+                }
+
+                Controls.TextField {
+                    placeholderText: "Search photos..."
+                    Layout.preferredWidth: 190
+                    onTextChanged: bridge.searchText = text
+                }
+
+                Controls.ComboBox {
+                    model: [
+                        { text: "All", val: "all" },
+                        { text: "Pending", val: "pending" },
+                        { text: "Backed Up", val: "backed_up" },
+                        { text: "On Disk Only", val: "archived" }
+                    ]
+                    textRole: "text"
+                    onActivated: bridge.filterMode = model[currentIndex].val
+                }
+            }
+
+            Controls.ProgressBar {
+                Layout.fillWidth: true
+                visible: bridge.isRunning
+                from: 0
+                to: 1
+                value: bridge.progressValue
             }
 
             Kirigami.PlaceholderMessage {
@@ -69,7 +100,7 @@ Kirigami.ApplicationWindow {
 
             GridView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 520
+                Layout.preferredHeight: 540
                 visible: !root.tableMode && bridge.items.length > 0
                 cellWidth: 164
                 cellHeight: 164
@@ -77,8 +108,30 @@ Kirigami.ApplicationWindow {
                 delegate: Kirigami.AbstractCard {
                     width: 156
                     height: 156
+                    onClicked: {
+                        bridge.selectItem(index)
+                        inspectorSheet.open()
+                    }
                     contentItem: ColumnLayout {
-                        Kirigami.Icon { source: "image-x-generic"; Layout.alignment: Qt.AlignHCenter; Layout.preferredWidth: 64; Layout.preferredHeight: 64 }
+                        spacing: 4
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 100
+                            Image {
+                                anchors.fill: parent
+                                visible: Boolean(modelData.thumb_path)
+                                source: modelData.thumb_path ? ("file://" + modelData.thumb_path) : ""
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                            }
+                            Kirigami.Icon {
+                                anchors.centerIn: parent
+                                visible: !modelData.thumb_path
+                                source: "image-x-generic"
+                                width: 48
+                                height: 48
+                            }
+                        }
                         Controls.Label { text: modelData.file_name; elide: Text.ElideMiddle; Layout.fillWidth: true }
                         Controls.Label { text: modelData.status; font.pointSize: 9; opacity: 0.7 }
                     }
@@ -87,13 +140,51 @@ Kirigami.ApplicationWindow {
 
             ListView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 520
+                Layout.preferredHeight: 540
                 visible: root.tableMode && bridge.items.length > 0
                 model: bridge.items
                 delegate: Controls.ItemDelegate {
                     width: ListView.view.width
                     text: modelData.file_name + "  •  " + modelData.size + " B  •  " + modelData.status
                     icon.name: "image-x-generic"
+                    onClicked: {
+                        bridge.selectItem(index)
+                        inspectorSheet.open()
+                    }
+                }
+            }
+        }
+    }
+
+    Kirigami.OverlaySheet {
+        id: inspectorSheet
+        title: bridge.selectedItem.file_name || "Details"
+        ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+            Image {
+                visible: Boolean(bridge.selectedItem.thumb_path)
+                source: bridge.selectedItem.thumb_path ? ("file://" + bridge.selectedItem.thumb_path) : ""
+                Layout.preferredWidth: 280
+                Layout.preferredHeight: 220
+                fillMode: Image.PreserveAspectFit
+            }
+            Controls.Label {
+                text: (bridge.selectedItem.size || 0) + " bytes  •  " + (bridge.selectedItem.status || "")
+                opacity: 0.75
+            }
+            RowLayout {
+                Controls.Button {
+                    text: "Reveal on Disk"
+                    enabled: Boolean(bridge.selectedItem.dest_name)
+                    onClicked: bridge.revealSelected()
+                }
+                Controls.Button {
+                    text: "Delete from Disk"
+                    enabled: Boolean(bridge.selectedItem.dest_name)
+                    onClicked: {
+                        bridge.deleteSelected()
+                        inspectorSheet.close()
+                    }
                 }
             }
         }
@@ -131,7 +222,7 @@ Kirigami.ApplicationWindow {
                 ColumnLayout {
                     spacing: 2
                     Controls.Label { text: "Universal PhotoBackup"; font.bold: true }
-                    Controls.Label { text: "Version 0.1.0 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
+                    Controls.Label { text: "Version 0.1.2 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
                 }
             }
         }

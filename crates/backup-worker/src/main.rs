@@ -8,7 +8,7 @@ use backup_core::ipc::{FileStatus, WorkerCommand, WorkerEvent};
 use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
     MediaFilter, delete_photo_from_disk, import_existing_backup, run_backup, scan_device,
-    verify_backup,
+    verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_batch,
@@ -285,7 +285,14 @@ async fn main() {
                 prune_orphan_aae,
             } => {
                 cancel.store(false, Ordering::Relaxed);
-                match verify_backup(&udid, &backup_dir, prune_orphan_aae, Arc::clone(&cancel)).await
+                match verify_backup_with_progress(
+                    &udid,
+                    &backup_dir,
+                    prune_orphan_aae,
+                    Arc::clone(&cancel),
+                    |ev| emit_event(&ev),
+                )
+                .await
                 {
                     Ok((
                         verified_count,

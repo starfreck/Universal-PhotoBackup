@@ -1,5 +1,35 @@
 import SwiftUI
 import AppKit
+@preconcurrency import QuickLookUI
+
+private final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, @unchecked Sendable {
+    static let shared = QuickLookCoordinator()
+    private let lock = NSLock()
+    private var previewURL: URL?
+
+    @MainActor
+    func preview(url: URL) {
+        lock.lock()
+        previewURL = url
+        lock.unlock()
+        guard let panel = QLPreviewPanel.shared() else { return }
+        panel.dataSource = self
+        panel.reloadData()
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return previewURL == nil ? 0 : 1
+    }
+
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
+        lock.lock()
+        defer { lock.unlock() }
+        return previewURL as NSURL?
+    }
+}
 
 struct ContentView: View {
     @ObservedObject var store: AppStore
@@ -83,13 +113,17 @@ struct DeviceDetailView: View {
     private let columns = [GridItem(.adaptive(minimum: 130, maximum: 170), spacing: 3)]
 
     private var filteredItems: [MediaItemInfo] {
-        session.items.filter { item in
-            switch session.filter {
+        let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return session.items.filter { item in
+            let matchesFilter: Bool = switch session.filter {
             case .all: true
             case .pending: item.status == .pending
             case .backedUp: item.status == .backedUp
             case .archived: item.status == .archived
             }
+            guard matchesFilter else { return false }
+            if query.isEmpty { return true }
+            return item.fileName.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -193,6 +227,16 @@ struct DeviceDetailView: View {
                             .onAppear {
                                 session.requestThumbnails(for: [item], cfg: cfg)
                             }
+                            .onTapGesture(count: 2) {
+                                session.selectedItem = item
+                                if let dest = item.destName {
+                                    QuickLookCoordinator.shared.preview(
+                                        url: URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
+                                    )
+                                } else if let thumb = session.thumbnails[item.remotePath] {
+                                    QuickLookCoordinator.shared.preview(url: thumb)
+                                }
+                            }
                             .onTapGesture {
                                 session.selectedItem = item
                             }
@@ -204,6 +248,7 @@ struct DeviceDetailView: View {
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
+        .searchable(text: $session.searchText, prompt: "Search photos & videos")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Import", systemImage: "folder.badge.plus") {
@@ -255,6 +300,11 @@ struct DeviceDetailView: View {
 
                     if let dest = item.destName {
                         let fullURL = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
+                        Button("Quick Look") {
+                            QuickLookCoordinator.shared.preview(url: fullURL)
+                        }
+                        .frame(maxWidth: .infinity)
+
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([fullURL])
                         }

@@ -1,46 +1,183 @@
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
 namespace iPhoneRawBackup;
 
+public sealed class MediaItemView : INotifyPropertyChanged
+{
+    private ImageSource? _thumbImage;
+    private string _status;
+    private string? _destName;
+
+    public MediaItemView(string remotePath, string name, string type, ulong size, long mtimeSecs, string status, string? destName)
+    {
+        RemotePath = remotePath;
+        Name = name;
+        Type = type;
+        Size = size;
+        MtimeSecs = mtimeSecs;
+        _status = status;
+        _destName = destName;
+    }
+
+    public string RemotePath { get; }
+    public string Name { get; }
+    public string Type { get; }
+    public ulong Size { get; }
+    public long MtimeSecs { get; }
+    public string SizeLabel => $"{Size:N0} B";
+
+    public string Status
+    {
+        get => _status;
+        set { _status = value; OnPropertyChanged(); OnPropertyChanged(nameof(StatusLabel)); }
+    }
+
+    public string? DestName
+    {
+        get => _destName;
+        set { _destName = value; OnPropertyChanged(); }
+    }
+
+    public string StatusLabel => _status switch
+    {
+        "backed_up" => "Backed Up",
+        "pending" => "Pending",
+        "archived" => "On Disk Only",
+        "failed" => "Failed",
+        _ => _status
+    };
+
+    public ImageSource? ThumbImage
+    {
+        get => _thumbImage;
+        set { _thumbImage = value; OnPropertyChanged(); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? prop = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
+}
+
+public sealed class DeviceConfigModel
+{
+    public string backup_dir { get; set; } = "";
+    public bool auto_backup { get; set; }
+    public bool include_videos { get; set; } = true;
+    public bool include_aae { get; set; }
+    public bool prune_orphan_aae { get; set; } = true;
+}
+
 public sealed partial class MainWindow : Window
 {
-    private record MediaItem(string RemotePath, string Name, string Type, ulong Size, string Status, string? DestName);
-
     private readonly string _workerPath;
+    private readonly string _configPath;
+    private Dictionary<string, DeviceConfigModel> _configs = new();
+    private List<ConnectedDevice> _devices = new();
     private WorkerClient? _worker;
+    private readonly DispatcherQueueTimer _pollTimer;
     private string? _activeUdid;
     private string? _backupDir;
     private bool _isRunning;
+    private bool _isVerifying;
+    private double _completedBytes;
+    private double _totalPendingBytes;
     private bool _autoBackup;
     private bool _includeVideos = true;
     private bool _includeAae;
     private bool _pruneOrphanAae = true;
-    private readonly List<MediaItem> _items = new();
-    private List<MediaItem> _filtered = new();
-    private MediaItem? _selectedItem;
+    private readonly List<MediaItemView> _items = new();
+    private List<MediaItemView> _filtered = new();
+    private readonly HashSet<string> _requestedThumbs = new();
+    private MediaItemView? _selectedItem;
 
     public MainWindow()
     {
         InitializeComponent();
         Title = "Universal PhotoBackup";
         _workerPath = Path.Combine(AppContext.BaseDirectory, "backup-worker.exe");
-        LoadDevices();
+        var cfgDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "iphone-backup");
+        Directory.CreateDirectory(cfgDir);
+        _configPath = Path.Combine(cfgDir, "devices.json");
+        LoadConfigs();
+
+        _pollTimer = DispatcherQueue.CreateTimer();
+        _pollTimer.Interval = TimeSpan.FromMilliseconds(2500);
+        _pollTimer.Tick += async (_, _) => await RefreshDevicesAsync();
+        _pollTimer.Start();
+        _ = RefreshDevicesAsync();
     }
 
-    private void LoadDevices()
+    private void LoadConfigs()
     {
+        try
+        {
+            if (File.Exists(_configPath))
+            {
+                _configs = JsonSerializer.Deserialize<Dictionary<string, DeviceConfigModel>>(File.ReadAllText(_configPath)) ?? new();
+            }
+        }
+        catch { _configs = new(); }
+    }
+
+    private void SaveConfigs()
+    {
+        if (_activeUdid is not null)
+        {
+            _configs[_activeUdid] = new DeviceConfigModel
+            {
+                backup_dir = _backupDir ?? "",
+                auto_backup = _autoBackup,
+                include_videos = _includeVideos,
+                include_aae = _includeAae,
+                prune_orphan_aae = _pruneOrphanAae,
+            };
+        }
+        try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
+    }
+
+    private void ApplyConfig(string udid)
+    {
+        if (_configs.TryGetValue(udid, out var cfg))
+        {
+            _backupDir = string.IsNullOrEmpty(cfg.backup_dir) ? null : cfg.backup_dir;
+            _autoBackup = cfg.auto_backup;
+            _includeVideos = cfg.include_videos;
+            _includeAae = cfg.include_aae;
+            _pruneOrphanAae = cfg.prune_orphan_aae;
+        }
+        else
+        {
+            _backupDir = null;
+            _autoBackup = false;
+            _includeVideos = true;
+            _includeAae = false;
+            _pruneOrphanAae = true;
+        }
+    }
+
+    private async Task RefreshDevicesAsync()
+    {
+        var list = await Task.Run(() => WorkerClient.ListDevices(_workerPath));
+        if (list.Select(d => d.udid).SequenceEqual(_devices.Select(d => d.udid))) return;
+
+        _devices = list;
         NavView.MenuItems.Clear();
-        foreach (var dev in WorkerClient.ListDevices(_workerPath))
+        foreach (var dev in _devices)
         {
             NavView.MenuItems.Add(new NavigationViewItem
             {
@@ -48,24 +185,35 @@ public sealed partial class MainWindow : Window
                 Icon = new SymbolIcon(Symbol.CellPhone),
                 Tag = dev.udid,
             });
-            _activeUdid ??= dev.udid;
         }
-        if (_activeUdid is not null)
+        if (_activeUdid is null && _devices.Count > 0)
+        {
+            _activeUdid = _devices[0].udid;
+            ApplyConfig(_activeUdid);
+        }
+        if (_activeUdid is not null && _worker is null)
         {
             _worker = new WorkerClient(_workerPath);
             _worker.OnEvent += doc =>
             {
-                var root = doc.RootElement;
+                var root = doc.RootElement.Clone();
                 var type = root.GetProperty("type").GetString();
                 DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
             };
+            if (_backupDir is not null)
+            {
+                OnScanClick(this, new RoutedEventArgs());
+                if (_autoBackup) OnBackupClick(this, new RoutedEventArgs());
+            }
         }
     }
 
-    private void SetRunning(bool running)
+    private void SetRunning(bool running, bool verifying = false)
     {
         _isRunning = running;
+        _isVerifying = verifying;
         BackupProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        BackupProgress.Value = 0;
         BackupBtn.Label = running ? "Pause" : "Start Backup";
         BackupBtn.Icon = new SymbolIcon(running ? Symbol.Pause : Symbol.Play);
     }
@@ -81,29 +229,60 @@ public sealed partial class MainWindow : Window
                 var name = it.GetProperty("file_name").GetString() ?? "";
                 var ext = Path.GetExtension(name).TrimStart('.').ToUpperInvariant();
                 var size = it.GetProperty("size").GetUInt64();
+                var mtime = it.GetProperty("mtime_secs").GetInt64();
                 var status = it.GetProperty("status").GetString() ?? "";
                 string? destName = it.TryGetProperty("dest_name", out var dn) && dn.ValueKind == JsonValueKind.String
                     ? dn.GetString()
                     : null;
-                _items.Add(new MediaItem(remotePath, name, ext, size, status, destName));
+                _items.Add(new MediaItemView(remotePath, name, ext, size, mtime, status, destName));
             }
+            _totalPendingBytes = root.TryGetProperty("total_pending_bytes", out var tpb) ? tpb.GetDouble() : 0;
             StatusText.Text = $"{root.GetProperty("total_files").GetInt32()} items • {root.GetProperty("pending_files").GetInt32()} pending";
             RefreshViews();
+            RequestMissingThumbnails();
+        }
+        else if (type == "thumbnail_ready")
+        {
+            var rp = root.GetProperty("remote_path").GetString() ?? "";
+            var tp = root.GetProperty("thumb_path").GetString();
+            if (!string.IsNullOrEmpty(tp) && File.Exists(tp))
+            {
+                var item = _items.FirstOrDefault(i => i.RemotePath == rp);
+                if (item is not null)
+                {
+                    item.ThumbImage = new BitmapImage(new Uri(tp));
+                }
+            }
         }
         else if (type == "file_progress")
         {
             var destName = root.GetProperty("dest_name").GetString() ?? "";
-            StatusText.Text = $"Backing up {destName}...";
+            var written = root.GetProperty("bytes_written").GetDouble();
+            var total = root.GetProperty("total_bytes").GetDouble();
+            if (_isVerifying && total > 0)
+            {
+                BackupProgress.Value = Math.Min(1.0, written / total);
+                StatusText.Text = $"Verifying {destName}...";
+            }
+            else
+            {
+                if (_totalPendingBytes > 0)
+                {
+                    BackupProgress.Value = Math.Min(1.0, (_completedBytes + written) / _totalPendingBytes);
+                }
+                StatusText.Text = $"Backing up {destName}...";
+            }
         }
         else if (type == "file_completed")
         {
             var rp = root.GetProperty("remote_path").GetString() ?? "";
             var dn = root.GetProperty("dest_name").GetString();
-            var idx = _items.FindIndex(i => i.RemotePath == rp);
-            if (idx >= 0)
+            var item = _items.FirstOrDefault(i => i.RemotePath == rp);
+            if (item is not null)
             {
-                _items[idx] = _items[idx] with { Status = "backed_up", DestName = dn };
-                RefreshViews();
+                _completedBytes += item.Size;
+                item.Status = "backed_up";
+                item.DestName = dn;
             }
         }
         else if (type == "deleted_from_disk")
@@ -134,22 +313,49 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RequestMissingThumbnails()
+    {
+        if (_activeUdid is null) return;
+        var batch = new List<object?[]>();
+        foreach (var item in _filtered)
+        {
+            if (item.ThumbImage is not null || !_requestedThumbs.Add(item.RemotePath)) continue;
+            batch.Add(new object?[] { item.RemotePath, item.Size, item.MtimeSecs, item.DestName });
+            if (batch.Count >= 40)
+            {
+                _worker?.Send(new { type = "generate_thumbnails", udid = _activeUdid, backup_dir = _backupDir, items = batch });
+                batch = new List<object[]>();
+            }
+        }
+        if (batch.Count > 0)
+        {
+            _worker?.Send(new { type = "generate_thumbnails", udid = _activeUdid, backup_dir = _backupDir, items = batch });
+        }
+    }
+
     private void RefreshViews()
     {
         var filterIdx = FilterBox.SelectedIndex;
-        _filtered = _items.Where(i => filterIdx switch
+        var query = (SearchBox?.Text ?? "").Trim();
+        _filtered = _items.Where(i =>
         {
-            1 => i.Status == "pending",
-            2 => i.Status == "backed_up",
-            3 => i.Status == "archived",
-            _ => true
+            var statusOk = filterIdx switch
+            {
+                1 => i.Status == "pending",
+                2 => i.Status == "backed_up",
+                3 => i.Status == "archived",
+                _ => true
+            };
+            if (!statusOk) return false;
+            return string.IsNullOrEmpty(query) || i.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
         }).ToList();
 
-        PhotoGrid.ItemsSource = _filtered.Select(i => $"{i.Name}\n{i.Status}").ToList();
-        PhotoTable.ItemsSource = _filtered.Select(i => $"{i.Name,-24} | {i.Type,-5} | {i.Size,10} B | {i.Status}").ToList();
+        PhotoGrid.ItemsSource = _filtered;
+        PhotoTable.ItemsSource = _filtered;
     }
 
     private void OnFilterChanged(object sender, SelectionChangedEventArgs e) => RefreshViews();
+    private void OnSearchChanged(object sender, TextChangedEventArgs e) => RefreshViews();
 
     private void OnPhotoSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -158,7 +364,9 @@ public sealed partial class MainWindow : Window
         {
             _selectedItem = _filtered[idx];
             InspName.Text = _selectedItem.Name;
-            InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.Size} bytes • {_selectedItem.Status}";
+            InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}";
+            InspImage.Source = _selectedItem.ThumbImage;
+            InspImage.Visibility = _selectedItem.ThumbImage is null ? Visibility.Collapsed : Visibility.Visible;
             InspectorSplit.IsPaneOpen = true;
         }
         else
@@ -181,10 +389,7 @@ public sealed partial class MainWindow : Window
         if (_backupDir is not null && _selectedItem?.DestName is { Length: > 0 } dest)
         {
             var path = Path.Combine(_backupDir, dest);
-            if (File.Exists(path))
-            {
-                Process.Start("explorer.exe", $"/select,\"{path}\"");
-            }
+            if (File.Exists(path)) Process.Start("explorer.exe", $"/select,\"{path}\"");
         }
     }
 
@@ -234,11 +439,7 @@ public sealed partial class MainWindow : Window
             error = string.IsNullOrEmpty(err) ? "Folder is locked to another iPhone." : err;
             return false;
         }
-        catch (Exception ex)
-        {
-            error = ex.Message;
-            return false;
-        }
+        catch (Exception ex) { error = ex.Message; return false; }
     }
 
     private async void OnNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
@@ -263,6 +464,7 @@ public sealed partial class MainWindow : Window
                     {
                         _backupDir = folder.Path;
                         folderBtn.Content = _backupDir;
+                        SaveConfigs();
                     }
                     else
                     {
@@ -285,16 +487,11 @@ public sealed partial class MainWindow : Window
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.svg");
             if (File.Exists(iconPath))
             {
-                aboutRow.Children.Add(new Image
-                {
-                    Source = new SvgImageSource(new Uri(iconPath)),
-                    Width = 48,
-                    Height = 48
-                });
+                aboutRow.Children.Add(new Image { Source = new SvgImageSource(new Uri(iconPath)), Width = 48, Height = 48 });
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.1 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.2 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
@@ -306,23 +503,19 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(tipBanner);
             panel.Children.Add(aboutRow);
 
-            var dlg = new ContentDialog
-            {
-                Title = "Settings",
-                Content = panel,
-                CloseButtonText = "Done",
-                XamlRoot = Content.XamlRoot
-            };
+            var dlg = new ContentDialog { Title = "Settings", Content = panel, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
             await dlg.ShowAsync();
             _autoBackup = autoSw.IsOn;
             _includeVideos = vidSw.IsOn;
             _includeAae = aaeSw.IsOn;
             _pruneOrphanAae = pruneSw.IsOn;
+            SaveConfigs();
             OnScanClick(this, new RoutedEventArgs());
         }
         else if (args.InvokedItemContainer?.Tag is string udid)
         {
             _activeUdid = udid;
+            ApplyConfig(udid);
             OnScanClick(this, new RoutedEventArgs());
         }
     }
@@ -343,14 +536,15 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_activeUdid is null || _backupDir is null) return;
-        SetRunning(true);
+        _completedBytes = 0;
+        SetRunning(true, verifying: false);
         _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
     }
 
     private void OnVerifyClick(object sender, RoutedEventArgs e)
     {
         if (_activeUdid is null || _backupDir is null) return;
-        SetRunning(true);
+        SetRunning(true, verifying: true);
         _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae });
     }
 
@@ -362,7 +556,7 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
-        SetRunning(true);
+        SetRunning(true, verifying: false);
         _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae });
     }
 }

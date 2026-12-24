@@ -16,9 +16,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release backup-worker + SwiftUI .app
+        env:
+          APPLE_DEVELOPER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
         run: |
           chmod +x apps/macos/bundle_app.sh
           APP_VERSION="${GITHUB_REF_NAME#v}" ./apps/macos/bundle_app.sh --release
+          if [[ -n "${APPLE_DEVELOPER_IDENTITY:-}" ]]; then
+            codesign --force --deep --options runtime --sign "$APPLE_DEVELOPER_IDENTITY" "apps/macos/build/Universal PhotoBackup.app"
+          fi
           mkdir -p dist/dmg
           cp -R "apps/macos/build/Universal PhotoBackup.app" dist/dmg/
           ln -s /Applications dist/dmg/Applications

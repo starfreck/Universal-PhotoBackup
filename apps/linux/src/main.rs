@@ -113,12 +113,35 @@ struct DeviceSession {
     thumbnails: HashMap<String, PathBuf>,
     requested_thumbs: HashSet<String>,
     filter: FilterMode,
+    search_query: String,
     view_mode: ViewMode,
     is_running: bool,
+    is_verifying: bool,
     status_line: String,
     progress_fraction: f64,
+    completed_bytes: u64,
+    total_pending_bytes: u64,
     selected_item: Option<MediaItemInfo>,
     mock_source_dir: Option<PathBuf>,
+}
+
+fn item_matches_filter(item: &MediaItemInfo, filter: FilterMode, query: &str) -> bool {
+    let status_ok = match filter {
+        FilterMode::All => true,
+        FilterMode::Pending => item.status == FileStatus::Pending,
+        FilterMode::BackedUp => item.status == FileStatus::BackedUp,
+        FilterMode::Archived => item.status == FileStatus::Archived,
+    };
+    if !status_ok {
+        return false;
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    item.file_name
+        .to_ascii_lowercase()
+        .contains(&q.to_ascii_lowercase())
 }
 
 impl DeviceSession {
@@ -130,10 +153,14 @@ impl DeviceSession {
             thumbnails: HashMap::new(),
             requested_thumbs: HashSet::new(),
             filter: FilterMode::All,
+            search_query: String::new(),
             view_mode: ViewMode::Grid,
             is_running: false,
+            is_verifying: false,
             status_line: "Ready — click Scan to load photos".into(),
             progress_fraction: 0.0,
+            completed_bytes: 0,
+            total_pending_bytes: 0,
             selected_item: None,
             mock_source_dir,
         }
@@ -154,6 +181,8 @@ impl DeviceSession {
 
     fn start_backup(&mut self, cfg: &DeviceConfig) {
         self.is_running = true;
+        self.is_verifying = false;
+        self.completed_bytes = 0;
         self.progress_fraction = 0.0;
         self.status_line = "Backing up pending raw photos...".into();
         if let Some(w) = &mut self.worker {
@@ -172,11 +201,14 @@ impl DeviceSession {
             w.send(&WorkerCommand::Cancel);
         }
         self.is_running = false;
+        self.is_verifying = false;
         self.status_line = "Paused".into();
     }
 
     fn verify(&mut self, cfg: &DeviceConfig) {
         self.is_running = true;
+        self.is_verifying = true;
+        self.progress_fraction = 0.0;
         self.status_line = "Verifying BLAKE3 hashes...".into();
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::VerifyBackup {
@@ -416,6 +448,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     layout_box.append(&v_grid);
     layout_box.append(&v_table);
 
+    let search_entry = gtk4::SearchEntry::builder()
+        .placeholder_text("Search photos...")
+        .width_request(180)
+        .build();
     let subbar = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
         .spacing(8)
@@ -425,6 +461,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_bottom(8)
         .build();
     subbar.append(&status_label);
+    subbar.append(&search_entry);
     subbar.append(&filter_box);
     subbar.append(&layout_box);
 
@@ -587,13 +624,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
             let mut thumbs_to_fetch = Vec::new();
             for item in &sess.items {
-                let matches = match sess.filter {
-                    FilterMode::All => true,
-                    FilterMode::Pending => item.status == FileStatus::Pending,
-                    FilterMode::BackedUp => item.status == FileStatus::BackedUp,
-                    FilterMode::Archived => item.status == FileStatus::Archived,
-                };
-                if matches
+                if item_matches_filter(item, sess.filter, &sess.search_query)
                     && !sess.thumbnails.contains_key(&item.remote_path)
                     && !sess.requested_thumbs.contains(&item.remote_path)
                 {
@@ -631,12 +662,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let filtered: Vec<&MediaItemInfo> = sess
                 .items
                 .iter()
-                .filter(|item| match sess.filter {
-                    FilterMode::All => true,
-                    FilterMode::Pending => item.status == FileStatus::Pending,
-                    FilterMode::BackedUp => item.status == FileStatus::BackedUp,
-                    FilterMode::Archived => item.status == FileStatus::Archived,
-                })
+                .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
                 .collect();
 
             while let Some(c) = flow_grid.first_child() {
@@ -825,6 +851,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
         });
     }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        search_entry.connect_search_changed(move |entry| {
+            {
+                let mut st = st.borrow_mut();
+                if let Some(udid) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&udid)
+                {
+                    s.search_query = entry.text().to_string();
+                }
+            }
+            ref_ui();
+        });
+    }
     for (btn, mode) in [(&v_grid, ViewMode::Grid), (&v_table, ViewMode::Table)] {
         let st = Rc::clone(&state);
         let ref_ui = Rc::clone(&refresh_ui);
@@ -875,12 +916,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     let filtered: Vec<MediaItemInfo> = sess
                         .items
                         .iter()
-                        .filter(|item| match sess.filter {
-                            FilterMode::All => true,
-                            FilterMode::Pending => item.status == FileStatus::Pending,
-                            FilterMode::BackedUp => item.status == FileStatus::BackedUp,
-                            FilterMode::Archived => item.status == FileStatus::Archived,
-                        })
+                        .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
                         .cloned()
                         .collect();
                     sess.selected_item = filtered.get(idx).cloned();
@@ -902,12 +938,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     let filtered: Vec<MediaItemInfo> = sess
                         .items
                         .iter()
-                        .filter(|item| match sess.filter {
-                            FilterMode::All => true,
-                            FilterMode::Pending => item.status == FileStatus::Pending,
-                            FilterMode::BackedUp => item.status == FileStatus::BackedUp,
-                            FilterMode::Archived => item.status == FileStatus::Archived,
-                        })
+                        .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
                         .cloned()
                         .collect();
                     sess.selected_item = filtered.get(idx).cloned();
@@ -1017,13 +1048,42 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             pending_files,
                             backed_up_files,
                             archived_files,
+                            total_pending_bytes,
                             items,
                             ..
                         } => {
                             sess.items = items;
+                            sess.total_pending_bytes = total_pending_bytes;
                             sess.status_line = format!(
                                 "{total_files} items • {backed_up_files} on phone • {archived_files} on disk only • {pending_files} pending"
                             );
+                        }
+                        WorkerEvent::FileProgress {
+                            dest_name,
+                            bytes_written,
+                            total_bytes,
+                            ..
+                        } => {
+                            if sess.is_verifying && total_bytes > 0 {
+                                sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
+                                sess.status_line = format!("Verifying {dest_name} ({bytes_written}/{total_bytes})...");
+                            } else {
+                                if sess.total_pending_bytes > 0 {
+                                    sess.progress_fraction = ((sess.completed_bytes + bytes_written) as f64 / sess.total_pending_bytes as f64).min(1.0);
+                                }
+                                sess.status_line = format!("Backing up {dest_name}...");
+                            }
+                        }
+                        WorkerEvent::FileCompleted {
+                            remote_path,
+                            dest_name,
+                            ..
+                        } => {
+                            if let Some(it) = sess.items.iter_mut().find(|i| i.remote_path == remote_path) {
+                                sess.completed_bytes += it.size;
+                                it.status = FileStatus::BackedUp;
+                                it.dest_name = Some(dest_name);
+                            }
                         }
                         WorkerEvent::ThumbnailReady {
                             remote_path,
@@ -1039,6 +1099,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             ..
                         } => {
                             sess.is_running = false;
+                            sess.is_verifying = false;
+                            sess.progress_fraction = 1.0;
                             sess.status_line = format!(
                                 "Done: {copied_count} copied, {skipped_count} skipped, {failed_count} failed"
                             );
@@ -1051,9 +1113,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             ..
                         } => {
                             sess.is_running = false;
+                            sess.is_verifying = false;
+                            sess.progress_fraction = 1.0;
                             sess.status_line = format!(
                                 "Verified: {verified_count} OK, {missing_count} missing, {corrupted_count} corrupted, {orphan_aae_removed} orphan .AAE removed"
                             );
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
                         }
                         WorkerEvent::DeletedFromDisk { .. } => {
                             sess.selected_item = None;
@@ -1294,7 +1361,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
     );
     about_box.append(
         &gtk4::Label::builder()
-            .label("Version 0.1.1")
+            .label("Version 0.1.2")
             .css_classes(["caption", "dim-label"])
             .build(),
     );

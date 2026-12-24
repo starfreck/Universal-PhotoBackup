@@ -73,10 +73,10 @@ cargo build --release -p backup-worker
 
 ### macOS (SwiftUI Native App)
 ```sh
-./apps/macos/bundle_app.sh
-open apps/macos/build/iPhoneRawBackup.app
+./apps/macos/bundle_app.sh --release
+open "apps/macos/build/Universal PhotoBackup.app"
 # Or preview with dummy photos:
-open apps/macos/build/iPhoneRawBackup.app --args --demo
+open "apps/macos/build/Universal PhotoBackup.app" --args --demo
 ```
 
 ### Linux (GNOME & KDE)

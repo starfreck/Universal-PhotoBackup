@@ -1,7 +1,9 @@
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QGuiApplication>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -9,6 +11,9 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
+#include <QSet>
+#include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
@@ -16,9 +21,13 @@
 class WorkerBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
-    Q_PROPERTY(QVariantList items READ items NOTIFY itemsChanged)
+    Q_PROPERTY(QVariantList items READ filteredItems NOTIFY itemsChanged)
+    Q_PROPERTY(QVariantMap selectedItem READ selectedItem NOTIFY selectedItemChanged)
     Q_PROPERTY(QString statusLine READ statusLine NOTIFY statusChanged)
     Q_PROPERTY(bool isRunning READ isRunning NOTIFY runningChanged)
+    Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
+    Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
+    Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
     Q_PROPERTY(QString backupDir READ backupDir WRITE setBackupDir NOTIFY settingsChanged)
     Q_PROPERTY(bool autoBackup READ autoBackup WRITE setAutoBackup NOTIFY settingsChanged)
     Q_PROPERTY(bool includeVideos READ includeVideos WRITE setIncludeVideos NOTIFY settingsChanged)
@@ -27,6 +36,7 @@ class WorkerBridge : public QObject {
 
 public:
     explicit WorkerBridge(QObject* parent = nullptr) : QObject(parent) {
+        loadConfigs();
         connect(&worker_, &QProcess::readyReadStandardOutput, this, [this]() {
             while (worker_.canReadLine()) {
                 auto doc = QJsonDocument::fromJson(worker_.readLine().trimmed());
@@ -35,6 +45,10 @@ public:
         });
         worker_.start(workerBinary());
         refreshDevices();
+
+        pollTimer_.setInterval(2500);
+        connect(&pollTimer_, &QTimer::timeout, this, &WorkerBridge::refreshDevices);
+        pollTimer_.start();
     }
 
     ~WorkerBridge() override {
@@ -46,14 +60,21 @@ public:
     }
 
     QVariantList devices() const { return devices_; }
-    QVariantList items() const { return items_; }
+    QVariantList filteredItems() const { return filteredItems_; }
+    QVariantMap selectedItem() const { return selectedItem_; }
     QString statusLine() const { return statusLine_; }
     bool isRunning() const { return isRunning_; }
+    double progressValue() const { return progressValue_; }
+    QString filterMode() const { return filterMode_; }
+    QString searchText() const { return searchText_; }
     QString backupDir() const { return backupDir_; }
     bool autoBackup() const { return autoBackup_; }
     bool includeVideos() const { return includeVideos_; }
     bool includeAae() const { return includeAae_; }
     bool pruneAae() const { return pruneAae_; }
+
+    void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
+    void setSearchText(const QString& q) { searchText_ = q; emit filterChanged(); rebuildFiltered(); }
 
     void setBackupDir(const QString& v) {
         if (v.isEmpty() || activeUdid_.isEmpty()) return;
@@ -67,31 +88,50 @@ public:
             return;
         }
         backupDir_ = v;
+        saveActiveConfig();
         emit settingsChanged();
         scan();
     }
-    void setAutoBackup(bool v) { autoBackup_ = v; emit settingsChanged(); }
-    void setIncludeVideos(bool v) { includeVideos_ = v; emit settingsChanged(); scan(); }
-    void setIncludeAae(bool v) { includeAae_ = v; emit settingsChanged(); scan(); }
-    void setPruneAae(bool v) { pruneAae_ = v; emit settingsChanged(); }
+    void setAutoBackup(bool v) { autoBackup_ = v; saveActiveConfig(); emit settingsChanged(); }
+    void setIncludeVideos(bool v) { includeVideos_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
+    void setIncludeAae(bool v) { includeAae_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
+    void setPruneAae(bool v) { pruneAae_ = v; saveActiveConfig(); emit settingsChanged(); }
 
     Q_INVOKABLE void refreshDevices() {
-        QProcess p;
-        p.start(workerBinary(), {"--list-devices"});
-        p.waitForFinished(3000);
-        auto arr = QJsonDocument::fromJson(p.readAllStandardOutput()).array();
-        devices_.clear();
-        for (const auto& v : arr) {
-            auto obj = v.toObject();
-            devices_.append(obj.toVariantMap());
-            if (activeUdid_.isEmpty()) activeUdid_ = obj["udid"].toString();
-        }
-        emit devicesChanged();
+        if (devicePollProc_ && devicePollProc_->state() != QProcess::NotRunning) return;
+        devicePollProc_ = new QProcess(this);
+        connect(devicePollProc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int, QProcess::ExitStatus) {
+            const QByteArray out = devicePollProc_->readAllStandardOutput();
+            devicePollProc_->deleteLater();
+            devicePollProc_ = nullptr;
+            auto arr = QJsonDocument::fromJson(out).array();
+            QVariantList next;
+            for (const auto& v : arr) next.append(v.toObject().toVariantMap());
+            if (next != devices_) {
+                devices_ = next;
+                emit devicesChanged();
+                if (activeUdid_.isEmpty() && !devices_.isEmpty()) {
+                    selectDevice(devices_.first().toMap()["udid"].toString());
+                }
+            }
+        });
+        devicePollProc_->start(workerBinary(), {"--list-devices"});
     }
 
     Q_INVOKABLE void selectDevice(const QString& udid) {
         activeUdid_ = udid;
+        applyConfigFor(udid);
+        emit settingsChanged();
         scan();
+    }
+
+    Q_INVOKABLE void selectItem(int filteredIndex) {
+        if (filteredIndex >= 0 && filteredIndex < filteredItems_.size()) {
+            selectedItem_ = filteredItems_[filteredIndex].toMap();
+        } else {
+            selectedItem_.clear();
+        }
+        emit selectedItemChanged();
     }
 
     Q_INVOKABLE void scan() {
@@ -102,28 +142,55 @@ public:
     Q_INVOKABLE void startBackup() {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
+        isVerifying_ = false;
+        completedBytes_ = 0;
+        progressValue_ = 0.0;
         emit runningChanged();
+        emit progressChanged();
         send({{"type", "start_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
     }
 
     Q_INVOKABLE void cancel() {
         send({{"type", "cancel"}});
         isRunning_ = false;
+        isVerifying_ = false;
+        statusLine_ = "Paused";
         emit runningChanged();
+        emit statusChanged();
     }
 
     Q_INVOKABLE void verify() {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
+        isVerifying_ = true;
+        progressValue_ = 0.0;
         emit runningChanged();
+        emit progressChanged();
         send({{"type", "verify_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"prune_orphan_aae", pruneAae_}});
     }
 
     Q_INVOKABLE void importFolder(const QUrl& folderUrl) {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
+        isVerifying_ = false;
         emit runningChanged();
         send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
+    }
+
+    Q_INVOKABLE void deleteSelected() {
+        const QString rp = selectedItem_["remote_path"].toString();
+        const QString dn = selectedItem_["dest_name"].toString();
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty() || rp.isEmpty() || dn.isEmpty()) return;
+        send({{"type", "delete_from_disk"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"remote_path", rp}, {"dest_name", dn}, {"remove_orphan_aae", pruneAae_}});
+    }
+
+    Q_INVOKABLE void revealSelected() {
+        const QString dn = selectedItem_["dest_name"].toString();
+        if (!backupDir_.isEmpty() && !dn.isEmpty()) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(backupDir_ + "/" + dn));
+        } else {
+            revealBackupDir();
+        }
     }
 
     Q_INVOKABLE void revealBackupDir() {
@@ -133,8 +200,11 @@ public:
 signals:
     void devicesChanged();
     void itemsChanged();
+    void selectedItemChanged();
     void statusChanged();
     void runningChanged();
+    void progressChanged();
+    void filterChanged();
     void settingsChanged();
 
 private:
@@ -143,10 +213,97 @@ private:
         return QFile::exists(beside) ? beside : QStringLiteral("backup-worker");
     }
 
+    static QString configPath() {
+        QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDir().mkpath(dir);
+        return dir + "/devices.json";
+    }
+
+    void loadConfigs() {
+        QFile f(configPath());
+        if (f.open(QIODevice::ReadOnly)) {
+            configs_ = QJsonDocument::fromJson(f.readAll()).object();
+        }
+    }
+
+    void saveActiveConfig() {
+        if (activeUdid_.isEmpty()) return;
+        QJsonObject obj;
+        obj["backup_dir"] = backupDir_;
+        obj["auto_backup"] = autoBackup_;
+        obj["include_videos"] = includeVideos_;
+        obj["include_aae"] = includeAae_;
+        obj["prune_orphan_aae"] = pruneAae_;
+        configs_[activeUdid_] = obj;
+        QFile f(configPath());
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QJsonDocument(configs_).toJson());
+        }
+    }
+
+    void applyConfigFor(const QString& udid) {
+        if (configs_.contains(udid)) {
+            QJsonObject obj = configs_[udid].toObject();
+            backupDir_ = obj["backup_dir"].toString();
+            autoBackup_ = obj["auto_backup"].toBool(false);
+            includeVideos_ = obj["include_videos"].toBool(true);
+            includeAae_ = obj["include_aae"].toBool(false);
+            pruneAae_ = obj["prune_orphan_aae"].toBool(true);
+        } else {
+            backupDir_.clear();
+            autoBackup_ = false;
+            includeVideos_ = true;
+            includeAae_ = false;
+            pruneAae_ = true;
+        }
+    }
+
     void send(const QJsonObject& obj) {
         if (worker_.state() == QProcess::Running) {
             worker_.write(QJsonDocument(obj).toJson(QJsonDocument::Compact) + "\n");
         }
+    }
+
+    void requestMissingThumbnails() {
+        if (activeUdid_.isEmpty()) return;
+        QJsonArray req;
+        for (const auto& v : items_) {
+            const QVariantMap m = v.toMap();
+            const QString rp = m["remote_path"].toString();
+            if (thumbs_.contains(rp) || requestedThumbs_.contains(rp)) continue;
+            requestedThumbs_.insert(rp);
+            QJsonArray entry;
+            entry.append(rp);
+            entry.append(m["size"].toDouble());
+            entry.append(m["mtime_secs"].toDouble());
+            if (m["dest_name"].isNull() || m["dest_name"].toString().isEmpty()) {
+                entry.append(QJsonValue::Null);
+            } else {
+                entry.append(m["dest_name"].toString());
+            }
+            req.append(entry);
+            if (req.size() >= 40) {
+                send({{"type", "generate_thumbnails"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"items", req}});
+                req = QJsonArray();
+            }
+        }
+        if (!req.isEmpty()) {
+            send({{"type", "generate_thumbnails"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"items", req}});
+        }
+    }
+
+    void rebuildFiltered() {
+        filteredItems_.clear();
+        const QString q = searchText_.trimmed().toLower();
+        for (const auto& v : items_) {
+            QVariantMap m = v.toMap();
+            const QString status = m["status"].toString();
+            if (filterMode_ != "all" && status != filterMode_) continue;
+            if (!q.isEmpty() && !m["file_name"].toString().toLower().contains(q)) continue;
+            m["thumb_path"] = thumbs_.value(m["remote_path"].toString());
+            filteredItems_.append(m);
+        }
+        emit itemsChanged();
     }
 
     void handleEvent(const QJsonObject& ev) {
@@ -154,25 +311,68 @@ private:
         if (type == "scan_complete") {
             items_.clear();
             for (const auto& v : ev["items"].toArray()) items_.append(v.toObject().toVariantMap());
-            statusLine_ = QString("%1 items • %2 pending").arg(ev["total_files"].toInt()).arg(ev["pending_files"].toInt());
-            emit itemsChanged();
+            totalPendingBytes_ = ev["total_pending_bytes"].toDouble();
+            statusLine_ = QString("%1 items • %2 on phone • %3 on disk only • %4 pending")
+                .arg(ev["total_files"].toInt())
+                .arg(ev["backed_up_files"].toInt())
+                .arg(ev["archived_files"].toInt())
+                .arg(ev["pending_files"].toInt());
+            rebuildFiltered();
+            requestMissingThumbnails();
             emit statusChanged();
+        } else if (type == "thumbnail_ready") {
+            thumbs_.insert(ev["remote_path"].toString(), ev["thumb_path"].toString());
+            rebuildFiltered();
+        } else if (type == "file_progress") {
+            const double written = ev["bytes_written"].toDouble();
+            const double total = ev["total_bytes"].toDouble();
+            const QString dn = ev["dest_name"].toString();
+            if (isVerifying_ && total > 0) {
+                progressValue_ = qMin(1.0, written / total);
+                statusLine_ = QString("Verifying %1...").arg(dn);
+            } else {
+                if (totalPendingBytes_ > 0) {
+                    progressValue_ = qMin(1.0, (completedBytes_ + written) / totalPendingBytes_);
+                }
+                statusLine_ = QString("Backing up %1...").arg(dn);
+            }
+            emit progressChanged();
+            emit statusChanged();
+        } else if (type == "file_completed") {
+            const QString rp = ev["remote_path"].toString();
+            const QString dn = ev["dest_name"].toString();
+            for (auto& v : items_) {
+                QVariantMap m = v.toMap();
+                if (m["remote_path"].toString() == rp) {
+                    completedBytes_ += m["size"].toDouble();
+                    m["status"] = "backed_up";
+                    m["dest_name"] = dn;
+                    v = m;
+                    break;
+                }
+            }
+            rebuildFiltered();
         } else if (type == "backup_complete" || type == "verify_complete" || type == "import_complete") {
             isRunning_ = false;
+            isVerifying_ = false;
+            progressValue_ = 1.0;
             statusLine_ = QString("Finished: %1").arg(type);
             emit runningChanged();
+            emit progressChanged();
             emit statusChanged();
+            scan();
         } else if (type == "deleted_from_disk") {
             const QString rp = ev["remote_path"].toString();
             for (qsizetype i = items_.size() - 1; i >= 0; --i) {
-                if (items_[i].toMap()["remote_path"].toString() == rp) {
-                    items_.removeAt(i);
-                }
+                if (items_[i].toMap()["remote_path"].toString() == rp) items_.removeAt(i);
             }
-            emit itemsChanged();
+            selectedItem_.clear();
+            emit selectedItemChanged();
+            rebuildFiltered();
             scan();
         } else if (type == "error") {
             isRunning_ = false;
+            isVerifying_ = false;
             statusLine_ = ev["message"].toString();
             emit runningChanged();
             emit statusChanged();
@@ -180,12 +380,25 @@ private:
     }
 
     QProcess worker_;
+    QProcess* devicePollProc_{nullptr};
+    QTimer pollTimer_;
+    QJsonObject configs_;
     QVariantList devices_;
     QVariantList items_;
+    QVariantList filteredItems_;
+    QVariantMap selectedItem_;
+    QHash<QString, QString> thumbs_;
+    QSet<QString> requestedThumbs_;
     QString activeUdid_;
     QString backupDir_;
     QString statusLine_{"Ready"};
+    QString filterMode_{"all"};
+    QString searchText_;
     bool isRunning_{false};
+    bool isVerifying_{false};
+    double progressValue_{0.0};
+    double completedBytes_{0.0};
+    double totalPendingBytes_{0.0};
     bool autoBackup_{false};
     bool includeVideos_{true};
     bool includeAae_{false};
@@ -194,6 +407,8 @@ private:
 
 int main(int argc, char** argv) {
     QGuiApplication app(argc, argv);
+    app.setOrganizationName("UniversalPhotoBackup");
+    app.setApplicationName("UniversalPhotoBackup");
     QQuickStyle::setStyle("org.kde.desktop");
 
     WorkerBridge bridge;

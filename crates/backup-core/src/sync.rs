@@ -373,7 +373,7 @@ where
     Ok((copied_count, skipped_count, failed_count))
 }
 
-/// Re-hashes all backed-up files in `backup_dir` against `index.db` using BLAKE3.
+/// Re-hashes all backed-up files in `backup_dir` against `index.db` in parallel using BLAKE3.
 /// Missing or corrupted entries are removed from the index so the next scan marks them Pending.
 /// When `prune_orphan_aae_files` is true, `.AAE` sidecars with no matching media stem are deleted.
 pub async fn verify_backup(
@@ -382,52 +382,98 @@ pub async fn verify_backup(
     prune_orphan_aae_files: bool,
     cancel: Arc<AtomicBool>,
 ) -> Result<(usize, usize, usize, usize), BackupError> {
+    verify_backup_with_progress(udid, backup_dir, prune_orphan_aae_files, cancel, |_| {}).await
+}
+
+/// Same as `verify_backup`, emitting `WorkerEvent::FileProgress` as files finish hashing.
+pub async fn verify_backup_with_progress<E>(
+    udid: &str,
+    backup_dir: &Path,
+    prune_orphan_aae_files: bool,
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<(usize, usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    use rayon::prelude::*;
+
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let mut index = BackupIndex::open(&meta_dir)?;
-    let known = index.load_known_map()?;
+    let entries: Vec<(String, crate::index::KnownFile)> = index.load_known_map()?.into_iter().collect();
+    let total_files = entries.len() as u64;
 
-    let mut verified_count = 0usize;
-    let mut missing_count = 0usize;
-    let mut corrupted_count = 0usize;
-    let mut invalid_paths = Vec::new();
-    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+    let backup_owned = backup_dir.to_path_buf();
+    let cancel_worker = Arc::clone(&cancel);
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
 
-    for (remote_path, entry) in known {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let disk_path = backup_dir.join(&entry.dest_name);
-        if !disk_path.exists() {
-            missing_count += 1;
-            invalid_paths.push(remote_path);
-            continue;
+    let hash_task = tokio::task::spawn_blocking(move || {
+        enum VerifyOutcome {
+            Verified,
+            Missing(String),
+            Corrupted(String),
         }
 
-        let mut file = match File::open(&disk_path).await {
-            Ok(f) => f,
-            Err(_) => {
-                missing_count += 1;
-                invalid_paths.push(remote_path);
-                continue;
+        let outcomes: Vec<VerifyOutcome> = entries
+            .into_par_iter()
+            .filter_map(|(remote_path, entry)| {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let disk_path = backup_owned.join(&entry.dest_name);
+                let _ = prog_tx.send((remote_path.clone(), entry.dest_name.clone()));
+
+                let Ok(mut file) = std::fs::File::open(&disk_path) else {
+                    return Some(VerifyOutcome::Missing(remote_path));
+                };
+                let mut hasher = blake3::Hasher::new();
+                if hasher.update_reader(&mut file).is_err() {
+                    return Some(VerifyOutcome::Missing(remote_path));
+                }
+                if hasher.finalize().to_hex().to_string() == entry.blake3_hex {
+                    Some(VerifyOutcome::Verified)
+                } else {
+                    Some(VerifyOutcome::Corrupted(remote_path))
+                }
+            })
+            .collect();
+
+        let mut verified_count = 0usize;
+        let mut missing_count = 0usize;
+        let mut corrupted_count = 0usize;
+        let mut invalid_paths = Vec::new();
+        for o in outcomes {
+            match o {
+                VerifyOutcome::Verified => verified_count += 1,
+                VerifyOutcome::Missing(p) => {
+                    missing_count += 1;
+                    invalid_paths.push(p);
+                }
+                VerifyOutcome::Corrupted(p) => {
+                    corrupted_count += 1;
+                    invalid_paths.push(p);
+                }
             }
-        };
-
-        let mut hasher = blake3::Hasher::new();
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
         }
-        let actual_hex = hasher.finalize().to_hex().to_string();
-        if actual_hex == entry.blake3_hex {
-            verified_count += 1;
-        } else {
-            corrupted_count += 1;
-            invalid_paths.push(remote_path);
+        (verified_count, missing_count, corrupted_count, invalid_paths)
+    });
+
+    let mut done = 0u64;
+    while let Some((remote_path, dest_name)) = prog_rx.recv().await {
+        done += 1;
+        if done % 8 == 0 || done == total_files {
+            emit(WorkerEvent::FileProgress {
+                udid: udid.to_string(),
+                remote_path,
+                dest_name,
+                bytes_written: done,
+                total_bytes: total_files.max(1),
+            });
         }
     }
+
+    let (verified_count, missing_count, corrupted_count, invalid_paths) =
+        hash_task.await.map_err(|e| BackupError::Device(e.to_string()))?;
 
     index.remove_paths(&invalid_paths)?;
     let orphan_aae_removed = if prune_orphan_aae_files && !cancel.load(Ordering::Relaxed) {
@@ -554,19 +600,64 @@ where
         .collect();
 
     let source = crate::device::LocalMockSource::new(source_dir);
-    let files = source.list_media(filter).await?;
+    let files: Vec<RemoteMediaFile> = source
+        .list_media(filter)
+        .await?
+        .into_iter()
+        .filter(|rf| !rf.remote_path.split('/').any(|seg| seg == ".iphone-backup"))
+        .collect();
+
+    // Parallel BLAKE3 pre-hash in-place so duplicates skip temp copies altogether.
+    let src_root = source_dir.to_path_buf();
+    let hashed_files: Vec<(RemoteMediaFile, Result<String, std::io::Error>)> =
+        tokio::task::spawn_blocking(move || {
+            use rayon::prelude::*;
+            files
+                .into_par_iter()
+                .map(|rf| {
+                    let full = src_root.join(rf.remote_path.trim_start_matches('/'));
+                    let hash_res = std::fs::File::open(&full).and_then(|mut f| {
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update_reader(&mut f)?;
+                        Ok(hasher.finalize().to_hex().to_string())
+                    });
+                    (rf, hash_res)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| BackupError::Device(e.to_string()))?;
 
     let mut imported_count = 0usize;
     let mut deduped_count = 0usize;
     let mut failed_count = 0usize;
     let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
 
-    for rf in files {
+    for (rf, hash_res) in hashed_files {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Skip anything inside an existing .iphone-backup metadata directory.
-        if rf.remote_path.split('/').any(|seg| seg == ".iphone-backup") {
+        let remote_key = format!("imported://{}", rf.remote_path.trim_start_matches('/'));
+        let blake3_hex = match hash_res {
+            Ok(h) => h,
+            Err(err) => {
+                failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to read {}: {err}", rf.remote_path),
+                });
+                continue;
+            }
+        };
+
+        let existing = known_hashes
+            .get(&blake3_hex)
+            .cloned()
+            .or_else(|| index.find_by_hash(&blake3_hex).ok().flatten());
+        if let Some(existing_dest) = existing
+            && backup_dir.join(&existing_dest).exists()
+        {
+            deduped_count += 1;
             continue;
         }
 
@@ -582,9 +673,7 @@ where
             }
         };
 
-        let mut was_deduped = false;
         let file_name_clone = rf.file_name.clone();
-        let remote_key = format!("imported://{}", rf.remote_path.trim_start_matches('/'));
         let udid_str = udid.to_string();
         let total_bytes = rf.size;
 
@@ -596,14 +685,10 @@ where
             &rf.file_name,
             rf.mtime_secs,
             |hash| {
-                let found = known_hashes
+                known_hashes
                     .get(hash)
                     .cloned()
-                    .or_else(|| index.find_by_hash(hash).ok().flatten());
-                if found.is_some() {
-                    was_deduped = true;
-                }
-                found
+                    .or_else(|| index.find_by_hash(hash).ok().flatten())
             },
             |bytes_written| {
                 emit(WorkerEvent::FileProgress {
@@ -619,10 +704,6 @@ where
 
         match copy_res {
             Ok((dest_name, blake3_hex, actual_size)) => {
-                if was_deduped {
-                    deduped_count += 1;
-                    continue;
-                }
                 imported_count += 1;
                 known_hashes.insert(blake3_hex.clone(), dest_name.clone());
                 let now_secs = SystemTime::now()
