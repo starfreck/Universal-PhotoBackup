@@ -3,6 +3,8 @@ name = "iphone-raw-backup-linux"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+
 [dependencies]
 backup-core = { path = "../../crates/backup-core" }
 dirs = "6.0"
