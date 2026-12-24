@@ -3,16 +3,25 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 MACOS_DIR="$ROOT_DIR/apps/macos"
-APP_DIR="$MACOS_DIR/build/iPhoneRawBackup.app"
+APP_DIR="$MACOS_DIR/build/Universal PhotoBackup.app"
 
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p backup-worker
-swift build --package-path "$MACOS_DIR"
+BUILD_PROFILE="debug"
+CARGO_FLAGS=()
+SWIFT_FLAGS=()
+if [[ "${1:-}" == "--release" ]]; then
+  BUILD_PROFILE="release"
+  CARGO_FLAGS=(--release)
+  SWIFT_FLAGS=(-c release)
+fi
 
-rm -rf "$APP_DIR"
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p backup-worker ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
+swift build --package-path "$MACOS_DIR" ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
+
+rm -rf "$APP_DIR" "$MACOS_DIR/build/iPhoneRawBackup.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$MACOS_DIR/.build/debug/iPhoneRawBackup" "$APP_DIR/Contents/MacOS/iPhoneRawBackup"
-cp "$ROOT_DIR/target/debug/backup-worker" "$APP_DIR/Contents/MacOS/backup-worker"
+cp "$MACOS_DIR/.build/$BUILD_PROFILE/iPhoneRawBackup" "$APP_DIR/Contents/MacOS/iPhoneRawBackup"
+cp "$ROOT_DIR/target/$BUILD_PROFILE/backup-worker" "$APP_DIR/Contents/MacOS/backup-worker"
 cp "$ROOT_DIR/assets/icon.svg" "$APP_DIR/Contents/Resources/icon.svg"
 
 # Generate AppIcon.icns from assets/icon.svg using macOS built-in qlmanage + sips + iconutil
@@ -42,6 +51,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>dev.universalphotobackup.macOS</string>
     <key>CFBundleName</key>
     <string>Universal PhotoBackup</string>
+    <key>CFBundleDisplayName</key>
+    <string>Universal PhotoBackup</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -54,4 +65,5 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+codesign --force --deep --sign - "$APP_DIR"
 echo "Bundled: $APP_DIR"

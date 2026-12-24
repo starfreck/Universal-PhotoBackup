@@ -17,24 +17,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release backup-worker + SwiftUI .app
         run: |
-          cargo build --release -p backup-worker
-          cd apps/macos && swift build -c release
-          mkdir -p build/iPhoneRawBackup.app/Contents/MacOS build/iPhoneRawBackup.app/Contents/Resources
-          cp .build/release/iPhoneRawBackup build/iPhoneRawBackup.app/Contents/MacOS/
-          cp ../../target/release/backup-worker build/iPhoneRawBackup.app/Contents/MacOS/
-          cp ../../assets/icon.svg build/iPhoneRawBackup.app/Contents/Resources/
-          cat > build/iPhoneRawBackup.app/Contents/Info.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-            <key>CFBundleExecutable</key><string>iPhoneRawBackup</string>
-            <key>CFBundleIdentifier</key><string>dev.universalphotobackup.macOS</string>
-            <key>CFBundleName</key><string>Universal PhotoBackup</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>LSMinimumSystemVersion</key><string>26.0</string>
-          </dict></plist>
-          PLIST
-          hdiutil create -volname "Universal PhotoBackup" -srcfolder build/iPhoneRawBackup.app -ov -format UDZO ../../UniversalPhotoBackup-macOS.dmg
+          chmod +x apps/macos/bundle_app.sh
+          ./apps/macos/bundle_app.sh --release
+          mkdir -p dist/dmg
+          cp -R "apps/macos/build/Universal PhotoBackup.app" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Universal PhotoBackup" -srcfolder dist/dmg -ov -format UDZO UniversalPhotoBackup-macOS.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
