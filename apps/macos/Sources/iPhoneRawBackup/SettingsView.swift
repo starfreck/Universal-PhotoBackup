@@ -29,19 +29,19 @@ struct SettingsView: View {
             if store.devices.isEmpty {
                 Section {
                     ContentUnavailableView(
-                        "No iPhones Connected",
+                        "No Devices Connected",
                         systemImage: "iphone.slash",
-                        description: Text("Plug in an iPhone over USB and tap Trust to configure its backup folder.")
+                        description: Text("Plug in an iPhone or iPad over USB and tap Trust to configure its backup folder.")
                     )
                 }
             } else {
                 Section {
-                    Picker("iPhone", selection: Binding(
+                    Picker("Device", selection: Binding(
                         get: { activeSettingsUdid ?? "" },
                         set: { store.settingsDeviceId = $0 }
                     )) {
                         ForEach(store.devices) { dev in
-                            Label(dev.name, systemImage: "iphone").tag(dev.udid)
+                            Label(dev.name, systemImage: dev.symbolName).tag(dev.udid)
                         }
                     }
                     .pickerStyle(.menu)
@@ -97,17 +97,17 @@ struct SettingsView: View {
 
     private var generalTab: some View {
         Form {
-            Section("iPhone Transfer Setting (Recommended)") {
+            Section("iPhone & iPad Transfer Setting (Recommended)") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Settings → Photos → Transfer to Mac or PC → Keep Originals")
+                    Text("Settings → Apps → Photos → Transfer to Mac or PC → Keep Originals")
                         .font(.callout.weight(.medium))
-                    Text("Disables on-the-fly HEIC/MOV conversion on your iPhone so raw originals and BLAKE3 hashes stay intact.")
+                    Text("Disables on-the-fly HEIC/MOV conversion on your device so raw originals and BLAKE3 hashes stay intact.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             Section("Safety & Deduplication") {
-                LabeledContent("Folder Lock", value: "1 iPhone = 1 Folder")
+                LabeledContent("Folder Lock", value: "1 Device = 1 Folder")
                 LabeledContent("Duplicate Handling", value: "Automatic (BLAKE3)")
                 LabeledContent("Database", value: "Portable per-folder SQLite")
             }

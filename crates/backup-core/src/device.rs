@@ -27,15 +27,21 @@ pub async fn check_usbmuxd_health() -> Result<(), String> {
         .map_err(|e| format!("usbmuxd not reachable: {e}"))
 }
 
-/// Summary of a USB-connected iOS device discovered via `usbmuxd`.
+fn default_device_class() -> String {
+    "iPhone".to_string()
+}
+
+/// Summary of a USB-connected iOS/iPadOS device discovered via `usbmuxd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectedDevice {
     pub udid: String,
     pub device_id: u32,
     pub name: String,
+    #[serde(default = "default_device_class")]
+    pub device_class: String,
 }
 
-/// Lists all iPhones currently connected over USB via `usbmuxd`.
+/// Lists all iPhones and iPads currently connected over USB via `usbmuxd`.
 pub async fn list_connected_devices() -> Result<Vec<ConnectedDevice>, BackupError> {
     let mut mux = UsbmuxdConnection::default()
         .await
@@ -57,23 +63,45 @@ pub async fn list_connected_devices() -> Result<Vec<ConnectedDevice>, BackupErro
             device_id: dev.device_id,
             label: "iphone-backup".into(),
         };
-        let name = read_device_name(&provider)
-            .await
-            .unwrap_or_else(|| dev.udid.clone());
+        let (name_opt, class_opt) = read_device_info(&provider).await;
+        let name = name_opt.unwrap_or_else(|| dev.udid.clone());
+        let device_class = class_opt.unwrap_or_else(default_device_class);
 
         out.push(ConnectedDevice {
             udid: dev.udid,
             device_id: dev.device_id,
             name,
+            device_class,
         });
     }
     Ok(out)
 }
 
-async fn read_device_name(provider: &UsbmuxdProvider) -> Option<String> {
-    let mut lockdown = LockdownClient::connect(provider).await.ok()?;
-    let val = lockdown.get_value(Some("DeviceName"), None).await.ok()?;
-    val.as_string().map(|s| s.to_string())
+async fn read_device_info(provider: &UsbmuxdProvider) -> (Option<String>, Option<String>) {
+    let Ok(mut lockdown) = LockdownClient::connect(provider).await else {
+        return (None, None);
+    };
+    let name = lockdown
+        .get_value(Some("DeviceName"), None)
+        .await
+        .ok()
+        .and_then(|v| v.as_string().map(|s| s.to_string()))
+        .filter(|s| !s.trim().is_empty());
+    let fallback_product = if name.is_none() {
+        lockdown
+            .get_value(Some("ProductType"), None)
+            .await
+            .ok()
+            .and_then(|v| v.as_string().map(|s| s.to_string()))
+    } else {
+        None
+    };
+    let device_class = lockdown
+        .get_value(Some("DeviceClass"), None)
+        .await
+        .ok()
+        .and_then(|v| v.as_string().map(|s| s.to_string()));
+    (name.or(fallback_product), device_class)
 }
 
 /// A media file discovered on an iPhone (or mock source).

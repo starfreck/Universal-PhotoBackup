@@ -186,16 +186,20 @@ public sealed partial class MainWindow : Window
         NavView.MenuItems.Clear();
         foreach (var dev in _devices)
         {
+            var glyph = string.Equals(dev.device_class, "iPad", StringComparison.OrdinalIgnoreCase)
+                ? "\uE70A"
+                : "\uE8EA";
             NavView.MenuItems.Add(new NavigationViewItem
             {
                 Content = dev.name,
-                Icon = new SymbolIcon(Symbol.CellPhone),
+                Icon = new FontIcon { Glyph = glyph },
                 Tag = dev.udid,
             });
         }
         if (_activeUdid is null && _devices.Count > 0)
         {
             _activeUdid = _devices[0].udid;
+            Title = $"{_devices[0].name} — Universal PhotoBackup";
             ApplyConfig(_activeUdid);
         }
         if (_activeUdid is not null && _worker is null)
@@ -550,6 +554,8 @@ public sealed partial class MainWindow : Window
         else if (args.InvokedItemContainer?.Tag is string udid)
         {
             _activeUdid = udid;
+            var dev = _devices.FirstOrDefault(d => d.udid == udid);
+            if (dev is not null) Title = $"{dev.name} — Universal PhotoBackup";
             ApplyConfig(udid);
             OnScanClick(this, new RoutedEventArgs());
         }

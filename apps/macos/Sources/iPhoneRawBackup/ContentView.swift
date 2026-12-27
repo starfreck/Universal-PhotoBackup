@@ -40,11 +40,11 @@ struct ContentView: View {
             List(selection: $store.selectedDeviceId) {
                 Section("Devices") {
                     if store.devices.isEmpty {
-                        Label("No iPhones Connected", systemImage: "iphone.slash")
+                        Label("No Devices Connected", systemImage: "iphone.slash")
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.devices) { dev in
-                            Label(dev.name, systemImage: "iphone")
+                            Label(dev.name, systemImage: dev.symbolName)
                                 .tag(dev.udid)
                         }
                     }
@@ -73,7 +73,7 @@ struct ContentView: View {
                     ContentUnavailableView {
                         Label("No Backup Folder Locked", systemImage: "folder.badge.plus")
                     } description: {
-                        Text("Each iPhone requires one dedicated folder locked by its hardware UDID.")
+                        Text("\(dev.name) requires one dedicated folder locked by its hardware UDID.")
                     } actions: {
                         Button("Choose Backup Folder") {
                             _ = store.pickFolder(for: dev.udid)
@@ -83,9 +83,9 @@ struct ContentView: View {
                 }
             } else {
                 ContentUnavailableView(
-                    "No iPhone Selected",
-                    systemImage: "iphone",
-                    description: Text("Plug in one or more iPhones via USB and tap Trust.")
+                    "No Device Selected",
+                    systemImage: "iphone.and.ipad",
+                    description: Text("Plug in an iPhone or iPad via USB and tap Trust.")
                 )
             }
         }

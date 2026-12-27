@@ -22,6 +22,7 @@
 class WorkerBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+    Q_PROPERTY(QString activeDeviceName READ activeDeviceName NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList items READ filteredItems NOTIFY itemsChanged)
     Q_PROPERTY(QVariantMap selectedItem READ selectedItem NOTIFY selectedItemChanged)
     Q_PROPERTY(QString statusLine READ statusLine NOTIFY statusChanged)
@@ -62,6 +63,13 @@ public:
     }
 
     QVariantList devices() const { return devices_; }
+    QString activeDeviceName() const {
+        for (const auto& v : devices_) {
+            const QVariantMap m = v.toMap();
+            if (m["udid"].toString() == activeUdid_) return m["name"].toString();
+        }
+        return QStringLiteral("Photos");
+    }
     QVariantList filteredItems() const { return filteredItems_; }
     QVariantMap selectedItem() const { return selectedItem_; }
     QString statusLine() const { return statusLine_; }

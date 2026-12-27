@@ -21,13 +21,38 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
     let udid: String
     let deviceId: UInt32
     let name: String
+    let deviceClass: String
 
     var id: String { udid }
+
+    var symbolName: String {
+        switch deviceClass.lowercased() {
+        case "ipad": "ipad"
+        case "ipod": "ipodtouch"
+        default: "iphone"
+        }
+    }
+
+    init(udid: String, deviceId: UInt32, name: String, deviceClass: String = "iPhone") {
+        self.udid = udid
+        self.deviceId = deviceId
+        self.name = name
+        self.deviceClass = deviceClass
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.udid = try c.decode(String.self, forKey: .udid)
+        self.deviceId = try c.decode(UInt32.self, forKey: .deviceId)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass) ?? "iPhone"
+    }
 
     enum CodingKeys: String, CodingKey {
         case udid
         case deviceId = "device_id"
         case name
+        case deviceClass = "device_class"
     }
 }
 
@@ -484,8 +509,8 @@ final class AppStore: ObservableObject {
 
         if demoMode {
             let demoSrc = Self.prepareDemoData(workerURL: workerURL, configs: &configs)
-            let d1 = ConnectedDevice(udid: "00008140-001A2B3C4D5E0001", deviceId: 1, name: "Vasu's iPhone 16 Pro")
-            let d2 = ConnectedDevice(udid: "00008130-009F8E7D6C5B0002", deviceId: 2, name: "Work iPhone 15")
+            let d1 = ConnectedDevice(udid: "00008140-001A2B3C4D5E0001", deviceId: 1, name: "Vasu's iPhone 16 Pro", deviceClass: "iPhone")
+            let d2 = ConnectedDevice(udid: "00008130-009F8E7D6C5B0002", deviceId: 2, name: "Vasu's iPad 8", deviceClass: "iPad")
             self.devices = [d1, d2]
             self.selectedDeviceId = d1.udid
             let s1 = DeviceSession(device: d1, workerURL: workerURL, mockSourceDir: demoSrc)

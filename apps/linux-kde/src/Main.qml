@@ -39,14 +39,14 @@ Kirigami.ApplicationWindow {
             delegate: Controls.ItemDelegate {
                 width: parent.width
                 text: modelData.name
-                icon.name: "smartphone"
+                icon.name: modelData.device_class === "iPad" ? "tablet" : "smartphone"
                 onClicked: bridge.selectDevice(modelData.udid)
             }
         }
     }
 
     pageStack.initialPage: Kirigami.Page {
-        title: "Photos"
+        title: bridge.activeDeviceName
         actions: [
             Kirigami.Action { text: "Import"; icon.name: "folder-open"; onTriggered: importDialog.open() },
             Kirigami.Action { text: "Verify"; icon.name: "security-high"; onTriggered: bridge.verify() },
@@ -114,8 +114,8 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
                 visible: bridge.items.length === 0
                 icon.name: "smartphone"
-                text: "No iPhone Photos Loaded"
-                explanation: "Connect an iPhone via USB, choose a locked folder in Settings, and click Scan."
+                text: "No Device Photos Loaded"
+                explanation: "Connect an iPhone or iPad via USB, choose a locked folder in Settings, and click Scan."
             }
 
             GridView {

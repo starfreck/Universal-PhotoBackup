@@ -12,6 +12,7 @@ public sealed class ConnectedDevice
     public string udid { get; set; } = "";
     public uint device_id { get; set; }
     public string name { get; set; } = "";
+    public string device_class { get; set; } = "iPhone";
 }
 
 public sealed class WorkerClient : IDisposable

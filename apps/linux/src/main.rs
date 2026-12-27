@@ -350,11 +350,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             udid: "00008140-001A2B3C4D5E0001".into(),
             device_id: 1,
             name: "Vasu's iPhone 16 Pro".into(),
+            device_class: "iPhone".into(),
         };
         let d2 = ConnectedDevice {
             udid: "00008130-009F8E7D6C5B0002".into(),
             device_id: 2,
-            name: "Work iPhone 15".into(),
+            name: "Vasu's iPad 8".into(),
+            device_class: "iPad".into(),
         };
         let cfg = DeviceConfig::with_dir(dst);
         let mut s1 = DeviceSession::new(d1.clone(), Some(base.join("iphone_dcim")));
@@ -522,8 +524,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
     let empty_page = adw::StatusPage::builder()
         .icon_name("phone-symbolic")
-        .title("No iPhone Selected")
-        .description("Plug in one or more iPhones via USB and tap Trust.")
+        .title("No Device Selected")
+        .description("Plug in an iPhone or iPad via USB and tap Trust.")
         .build();
 
     let stack = gtk4::Stack::builder().vexpand(true).build();
@@ -612,11 +614,16 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 sidebar_list.remove(&child);
             }
             for dev in &st.devices {
+                let icon_name = if dev.device_class.eq_ignore_ascii_case("iPad") {
+                    "tablet-symbolic"
+                } else {
+                    "phone-symbolic"
+                };
                 let row = adw::ActionRow::builder()
                     .title(&dev.name)
                     .subtitle(&dev.udid)
                     .build();
-                row.add_prefix(&gtk4::Image::from_icon_name("phone-symbolic"));
+                row.add_prefix(&gtk4::Image::from_icon_name(icon_name));
                 sidebar_list.append(&row);
             }
 
@@ -1421,7 +1428,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
     safety_group.add(
         &adw::ActionRow::builder()
             .title("Folder Lock")
-            .subtitle("1 iPhone = 1 Folder (.iphone-backup/udid)")
+            .subtitle("1 Device = 1 Folder (.iphone-backup/udid)")
             .build(),
     );
     safety_group.add(
