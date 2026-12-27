@@ -698,20 +698,24 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     for item in &filtered {
                         let tile = gtk4::Box::builder()
                             .orientation(gtk4::Orientation::Vertical)
-                            .width_request(144)
-                            .height_request(144)
+                            .width_request(148)
+                            .height_request(148)
                             .spacing(4)
+                            .css_classes(["card"])
+                            .overflow(gtk4::Overflow::Hidden)
                             .build();
                         let thumb_widget: gtk4::Widget =
                             if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
                                 let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
-                                pic.set_size_request(144, 116);
+                                pic.set_size_request(148, 118);
+                                pic.set_content_fit(gtk4::ContentFit::Cover);
+                                pic.set_can_shrink(true);
                                 pic.upcast()
                             } else {
                                 gtk4::Image::builder()
                                     .icon_name("image-x-generic-symbolic")
                                     .pixel_size(48)
-                                    .height_request(116)
+                                    .height_request(118)
                                     .build()
                                     .upcast()
                             };

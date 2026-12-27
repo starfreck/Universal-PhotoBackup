@@ -11,7 +11,7 @@ use backup_core::sync::{
     run_backup_with_options, scan_device, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
-    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_batch,
+    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_streaming,
     prune_thumb_cache,
 };
 
@@ -263,27 +263,39 @@ async fn main() {
             } => {
                 let cache_dir = device_thumb_cache_dir(&udid);
                 let _ = prune_thumb_cache(&cache_dir, DEFAULT_THUMB_CACHE_MAX_BYTES);
-                let res = if let Some(dir) = mock_source_dir {
+                let udid_ev = udid.clone();
+                let emit_ready = move |remote_path: String, thumb_path: PathBuf| {
+                    emit_event(&WorkerEvent::ThumbnailReady {
+                        udid: udid_ev.clone(),
+                        remote_path,
+                        thumb_path,
+                    });
+                };
+                if let Some(dir) = mock_source_dir {
                     let src = LocalMockSource::new(dir);
-                    generate_thumbnails_batch(&src, &cache_dir, backup_dir.as_deref(), &items).await
+                    let _ = generate_thumbnails_streaming(
+                        &src,
+                        &cache_dir,
+                        backup_dir.as_deref(),
+                        &items,
+                        emit_ready,
+                    )
+                    .await;
                 } else {
                     if !afc_cache.contains_key(&udid)
                         && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
                     {
                         afc_cache.insert(udid.clone(), afc);
                     }
-                    let Some(src) = afc_cache.get(&udid) else {
-                        continue;
-                    };
-                    generate_thumbnails_batch(src, &cache_dir, backup_dir.as_deref(), &items).await
-                };
-                if let Ok(results) = res {
-                    for (remote_path, thumb_path) in results {
-                        emit_event(&WorkerEvent::ThumbnailReady {
-                            udid: udid.clone(),
-                            remote_path,
-                            thumb_path,
-                        });
+                    if let Some(src) = afc_cache.get(&udid) {
+                        let _ = generate_thumbnails_streaming(
+                            src,
+                            &cache_dir,
+                            backup_dir.as_deref(),
+                            &items,
+                            emit_ready,
+                        )
+                        .await;
                     }
                 }
             }

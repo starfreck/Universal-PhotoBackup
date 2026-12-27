@@ -19,7 +19,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 540, height: 420)
+        .frame(width: 560, height: 480)
         .containerBackground(.ultraThinMaterial, for: .window)
     }
 

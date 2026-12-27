@@ -45,7 +45,7 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    pageStack.initialPage: Kirigami.ScrollablePage {
+    pageStack.initialPage: Kirigami.Page {
         title: "Photos"
         actions: [
             Kirigami.Action { text: "Import"; icon.name: "folder-open"; onTriggered: importDialog.open() },
@@ -70,7 +70,7 @@ Kirigami.ApplicationWindow {
         ]
 
         ColumnLayout {
-            width: parent.width
+            anchors.fill: parent
             spacing: Kirigami.Units.largeSpacing
 
             RowLayout {
@@ -120,14 +120,15 @@ Kirigami.ApplicationWindow {
 
             GridView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 540
+                Layout.fillHeight: true
+                clip: true
                 visible: !root.tableMode && bridge.items.length > 0
-                cellWidth: 164
-                cellHeight: 164
+                cellWidth: 168
+                cellHeight: 188
                 model: bridge.items
                 delegate: Kirigami.AbstractCard {
-                    width: 156
-                    height: 156
+                    width: 158
+                    height: 178
                     onClicked: {
                         bridge.selectItem(index)
                         inspectorSheet.open()
@@ -167,7 +168,8 @@ Kirigami.ApplicationWindow {
 
             ListView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 540
+                Layout.fillHeight: true
+                clip: true
                 visible: root.tableMode && bridge.items.length > 0
                 model: bridge.items
                 delegate: Controls.ItemDelegate {

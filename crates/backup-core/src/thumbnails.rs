@@ -23,6 +23,27 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
     backup_dir: Option<&Path>,
     items: &[(String, u64, i64, Option<String>)],
 ) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    let results = std::sync::Mutex::new(Vec::new());
+    generate_thumbnails_streaming(source, cache_dir, backup_dir, items, |rp, tp| {
+        if let Ok(mut guard) = results.lock() {
+            guard.push((rp, tp));
+        }
+    })
+    .await?;
+    Ok(results.into_inner().unwrap_or_default())
+}
+
+/// Streams cached and decoded thumbnails immediately via `on_ready` as each item finishes.
+pub async fn generate_thumbnails_streaming<S: MediaSource + ?Sized, F>(
+    source: &S,
+    cache_dir: &Path,
+    backup_dir: Option<&Path>,
+    items: &[(String, u64, i64, Option<String>)],
+    on_ready: F,
+) -> Result<(), BackupError>
+where
+    F: Fn(String, PathBuf) + Send + Sync,
+{
     fs::create_dir_all(cache_dir)?;
 
     enum DecodeJob {
@@ -41,13 +62,12 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
         },
     }
 
-    let mut ready = Vec::new();
     let mut jobs = Vec::new();
 
     for (remote_path, size, mtime_secs, dest_name) in items {
         let out_path = thumb_cache_path(cache_dir, remote_path, *size, *mtime_secs);
         if out_path.exists() {
-            ready.push((remote_path.clone(), out_path));
+            on_ready(remote_path.clone(), out_path);
             continue;
         }
 
@@ -102,10 +122,15 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
         }
     }
 
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
     let cache_dir_owned = cache_dir.to_path_buf();
-    let decoded: Vec<(String, PathBuf)> = tokio::task::spawn_blocking(move || {
-        jobs.into_par_iter()
-            .filter_map(|job| match job {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, PathBuf)>();
+    let worker_handle = tokio::task::spawn_blocking(move || {
+        jobs.into_par_iter().for_each(|job| {
+            let ready_opt = match job {
                 DecodeJob::Local {
                     remote_path,
                     local_path,
@@ -124,41 +149,48 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
                         && let Some(exif_bytes) = extract_exif_thumbnail(&bytes)
                         && resize_and_save_jpeg(&exif_bytes, &out_path).is_ok()
                     {
-                        return Some((remote_path, out_path));
-                    }
-                    if matches!(
+                        Some((remote_path, out_path))
+                    } else if matches!(
                         ext.as_str(),
                         "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
                     ) {
-                        if resize_and_save_jpeg(&bytes, &out_path).is_ok() {
-                            return Some((remote_path, out_path));
-                        }
-                        return None;
-                    }
-                    if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
+                        resize_and_save_jpeg(&bytes, &out_path)
+                            .is_ok()
+                            .then_some((remote_path, out_path))
+                    } else if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
                         let tmp_in = cache_dir_owned.join(format!(
                             "tmp_par_{}_{}.{ext}",
                             std::process::id(),
                             rayon::current_thread_index().unwrap_or(0)
                         ));
+                        let mut out_pair = None;
                         if fs::write(&tmp_in, &bytes).is_ok() {
                             let ok = os_thumbnail_for_media(&tmp_in, &out_path, &ext);
                             let _ = fs::remove_file(&tmp_in);
                             if ok && out_path.exists() {
-                                return Some((remote_path, out_path));
+                                out_pair = Some((remote_path, out_path));
                             }
                         }
+                        out_pair
+                    } else {
+                        None
                     }
-                    None
                 }
-            })
-            .collect()
-    })
-    .await
-    .map_err(|e| BackupError::Device(format!("rayon thumbnail task panicked: {e}")))?;
+            };
+            if let Some(pair) = ready_opt {
+                let _ = tx.send(pair);
+            }
+        });
+    });
 
-    ready.extend(decoded);
-    Ok(ready)
+    while let Some((remote_path, thumb_path)) = rx.recv().await {
+        on_ready(remote_path, thumb_path);
+    }
+    worker_handle
+        .await
+        .map_err(|e| BackupError::Device(format!("rayon thumbnail task panicked: {e}")))?;
+
+    Ok(())
 }
 
 /// Evicts oldest cached thumbnails in `cache_dir` when total size exceeds `max_bytes`.
@@ -389,8 +421,9 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
         return true;
     }
 
-    // macOS `qlmanage` handles local videos and QuickLook-supported media without ffmpeg.
+    // macOS `qlmanage` handles local videos without ffmpeg (sips already handles valid HEIC).
     if cfg!(target_os = "macos")
+        && matches!(ext, "mov" | "mp4")
         && let Some(parent) = output.parent()
     {
         let ql_ok = Command::new("qlmanage")

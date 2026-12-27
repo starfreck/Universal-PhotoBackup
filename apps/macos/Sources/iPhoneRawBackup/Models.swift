@@ -345,8 +345,9 @@ final class DeviceSession: ObservableObject {
         let chunk = Array(pendingThumbBatch.prefix(40))
         pendingThumbBatch.removeFirst(chunk.count)
 
-        let req = chunk.map { item -> [Any] in
-            [item.remotePath, item.size, item.mtimeSecs, item.destName as Any]
+        let req: [[Any]] = chunk.map { item in
+            let destVal: Any = item.destName ?? NSNull()
+            return [item.remotePath, item.size, item.mtimeSecs, destVal]
         }
         var cmd: [String: Any] = [
             "type": "generate_thumbnails",

@@ -84,9 +84,12 @@
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
-                                    <Image Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                    <Grid>
+                                        <FontIcon Glyph="&#xEB9F;" FontSize="28" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <Image Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                    </Grid>
                                     <TextBlock Grid.Row="1" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" />
-                                    <TextBlock Grid.Row="2" Text="{x:Bind StatusLabel}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock Grid.Row="2" Text="{x:Bind StatusLabel, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </Grid>
                             </Border>
                         </DataTemplate>
@@ -104,11 +107,14 @@
                                     <ColumnDefinition Width="100" />
                                     <ColumnDefinition Width="100" />
                                 </Grid.ColumnDefinitions>
-                                <Image Width="32" Height="32" Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                <Grid Width="32" Height="32">
+                                    <FontIcon Glyph="&#xEB9F;" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Image Width="32" Height="32" Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                </Grid>
                                 <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind Name}" />
                                 <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{x:Bind Type}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind SizeLabel}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind StatusLabel}" />
+                                <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind StatusLabel, Mode=OneWay}" />
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>

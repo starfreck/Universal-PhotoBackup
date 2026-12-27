@@ -110,7 +110,7 @@ struct DeviceDetailView: View {
     @ObservedObject var session: DeviceSession
     let cfg: DeviceConfig
 
-    private let columns = [GridItem(.adaptive(minimum: 130, maximum: 170), spacing: 3)]
+    private let columns = [GridItem(.adaptive(minimum: 136, maximum: 176), spacing: 8)]
 
     private var filteredItems: [MediaItemInfo] {
         let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,13 +129,8 @@ struct DeviceDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Floating Liquid Glass filter & status capsule bar
-            HStack(spacing: 10) {
-                Text(session.statusLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
+            // Floating Liquid Glass filter & layout capsule bar
+            HStack(spacing: 12) {
                 Picker("Filter", selection: $session.filter) {
                     ForEach(FilterMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -143,7 +138,9 @@ struct DeviceDetailView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 340)
+                .frame(maxWidth: 360)
+
+                Spacer()
 
                 Picker("Layout", selection: $session.viewMode) {
                     Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
@@ -153,16 +150,17 @@ struct DeviceDetailView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 82)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
             .glassEffect(.regular, in: .capsule)
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
 
             if session.isRunning {
                 ProgressView(value: session.progressValue)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 6)
             }
 
             if filteredItems.isEmpty {
@@ -215,7 +213,7 @@ struct DeviceDetailView: View {
                 }
             } else {
                 ScrollView {
-                    LazyVGrid(columns: columns, spacing: 3) {
+                    LazyVGrid(columns: columns, spacing: 8) {
                         ForEach(filteredItems) { item in
                             PhotoTileView(
                                 item: item,
@@ -247,9 +245,23 @@ struct DeviceDetailView: View {
                             }
                         }
                     }
-                    .padding(4)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
                 }
             }
+
+            Divider()
+            HStack {
+                Text(session.statusLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial)
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
@@ -282,15 +294,17 @@ struct DeviceDetailView: View {
                     Button("Pause", systemImage: "pause.fill") {
                         session.cancel()
                     }
+                    .labelStyle(.titleAndIcon)
                 } else {
                     if !session.selectedIds.isEmpty {
                         Button("Back Up Selected (\(session.selectedIds.count))") {
                             session.startBackup(cfg: cfg, onlyRemotePaths: Array(session.selectedIds))
                         }
                     }
-                    Button("Start Backup", systemImage: "play.fill") {
+                    Button("Backup", systemImage: "play.fill") {
                         session.startBackup(cfg: cfg)
                     }
+                    .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderedProminent)
                 }
             }
@@ -407,7 +421,7 @@ struct PhotoTileView: View {
                     }
                 }
             }
-            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(alignment: .bottom) {
                 HStack(spacing: 4) {
                     if isVideo {
@@ -425,7 +439,7 @@ struct PhotoTileView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white, statusColor)
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 5)
                 .background(
                     LinearGradient(
@@ -435,10 +449,11 @@ struct PhotoTileView: View {
                     )
                 )
             }
-            .contentShape(Rectangle())
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
-                Rectangle()
-                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 3)
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.08), lineWidth: isSelected ? 3 : 1)
             )
             .help("\(item.fileName) • \(item.status.label)")
     }
