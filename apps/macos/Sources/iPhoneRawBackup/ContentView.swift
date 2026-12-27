@@ -128,41 +128,7 @@ struct DeviceDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Floating Liquid Glass filter & layout capsule bar
-            HStack(spacing: 12) {
-                Picker("Filter", selection: $session.filter) {
-                    ForEach(FilterMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 360)
-
-                Spacer()
-
-                Picker("Layout", selection: $session.viewMode) {
-                    Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
-                    Image(systemName: "list.bullet").tag(ViewMode.table)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 82)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .glassEffect(.regular, in: .capsule)
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-
-            if session.isRunning {
-                ProgressView(value: session.progressValue)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 6)
-            }
-
+        Group {
             if filteredItems.isEmpty {
                 ContentUnavailableView(
                     "All Caught Up",
@@ -249,8 +215,43 @@ struct DeviceDetailView: View {
                     .padding(.vertical, 8)
                 }
             }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 6) {
+                HStack(spacing: 12) {
+                    Picker("Filter", selection: $session.filter) {
+                        ForEach(FilterMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 360)
 
-            Divider()
+                    Spacer()
+
+                    Picker("Layout", selection: $session.viewMode) {
+                        Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
+                        Image(systemName: "list.bullet").tag(ViewMode.table)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 82)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
+
+                if session.isRunning {
+                    ProgressView(value: session.progressValue)
+                        .padding(.horizontal, 4)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack {
                 Text(session.statusLine)
                     .font(.caption)
@@ -259,9 +260,11 @@ struct DeviceDetailView: View {
                     .truncationMode(.tail)
                 Spacer()
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.ultraThinMaterial)
+            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
