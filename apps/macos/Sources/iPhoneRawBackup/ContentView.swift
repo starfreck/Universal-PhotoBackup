@@ -52,16 +52,16 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 220)
             .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 0) {
-                    Divider()
-                    SettingsLink {
-                        Label("Settings", systemImage: "gearshape")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .buttonStyle(.borderless)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                SettingsLink {
+                    Label("Settings", systemImage: "gearshape")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
                 }
+                .buttonStyle(.borderless)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
             }
         } detail: {
             if let udid = store.selectedDeviceId,
@@ -174,6 +174,8 @@ struct DeviceDetailView: View {
                     }
                     .width(100)
                 }
+                .alternatingRowBackgrounds(.disabled)
+                .scrollContentBackground(.hidden)
                 .onChange(of: session.selectedIds) { _, newSet in
                     session.selectedItem = filteredItems.first { newSet.contains($0.id) }
                 }
@@ -218,29 +220,32 @@ struct DeviceDetailView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 6) {
-                HStack(spacing: 12) {
-                    Picker("Filter", selection: $session.filter) {
-                        ForEach(FilterMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                GlassEffectContainer(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Picker("Filter", selection: $session.filter) {
+                            ForEach(FilterMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 360)
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 360)
+                        .padding(3)
+                        .glassEffect(.regular, in: .capsule)
 
-                    Spacer()
+                        Spacer()
 
-                    Picker("Layout", selection: $session.viewMode) {
-                        Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
-                        Image(systemName: "list.bullet").tag(ViewMode.table)
+                        Picker("Layout", selection: $session.viewMode) {
+                            Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
+                            Image(systemName: "list.bullet").tag(ViewMode.table)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 82)
+                        .padding(3)
+                        .glassEffect(.regular, in: .capsule)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 82)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .glassEffect(.regular, in: .capsule)
 
                 if session.isRunning {
                     ProgressView(value: session.progressValue)
@@ -456,7 +461,7 @@ struct PhotoTileView: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.08), lineWidth: isSelected ? 3 : 1)
+                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: isSelected ? 3 : 0)
             )
             .help("\(item.fileName) • \(item.status.label)")
     }
