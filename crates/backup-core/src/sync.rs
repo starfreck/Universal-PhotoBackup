@@ -358,13 +358,44 @@ where
     let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
     index.upsert_dir_cache(&updated_dirs)?;
 
-    let pending_bytes: u64 = remote_files
-        .iter()
-        .filter(|rf| only_remote_paths.is_none_or(|set| set.contains(&rf.remote_path)))
-        .filter(|rf| is_already_backed_up(rf, &known, backup_dir).is_none())
-        .map(|rf| rf.size)
-        .sum();
-    if let Some(free) = available_disk_bytes(backup_dir)
+    let free_space_bytes = available_disk_bytes(backup_dir);
+    let mut scan_items = Vec::with_capacity(remote_files.len());
+    let mut pending_files = 0usize;
+    let mut backed_up_files = 0usize;
+    let mut pending_bytes = 0u64;
+    for rf in &remote_files {
+        let dest = is_already_backed_up(rf, &known, backup_dir);
+        let included = only_remote_paths.is_none_or(|set| set.contains(&rf.remote_path));
+        let status = if dest.is_some() {
+            backed_up_files += 1;
+            FileStatus::BackedUp
+        } else {
+            pending_files += 1;
+            if included {
+                pending_bytes += rf.size;
+            }
+            FileStatus::Pending
+        };
+        scan_items.push(MediaItemInfo {
+            remote_path: rf.remote_path.clone(),
+            file_name: rf.file_name.clone(),
+            size: rf.size,
+            mtime_secs: rf.mtime_secs,
+            status,
+            dest_name: dest,
+        });
+    }
+    emit(WorkerEvent::ScanComplete {
+        udid: udid.to_string(),
+        total_files: scan_items.len(),
+        pending_files,
+        backed_up_files,
+        archived_files: 0,
+        total_pending_bytes: pending_bytes,
+        free_space_bytes,
+        items: scan_items,
+    });
+    if let Some(free) = free_space_bytes
         && pending_bytes > free
     {
         return Err(BackupError::Device(format!(

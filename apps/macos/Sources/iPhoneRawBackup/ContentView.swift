@@ -76,7 +76,10 @@ struct ContentView: View {
                         Text("\(dev.name) requires one dedicated folder locked by its hardware UDID.")
                     } actions: {
                         Button("Choose Backup Folder") {
-                            _ = store.pickFolder(for: dev.udid)
+                            if store.pickFolder(for: dev.udid) != nil,
+                               let updated = store.configs[dev.udid] {
+                                store.sessions[dev.udid]?.scan(cfg: updated)
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                     }
