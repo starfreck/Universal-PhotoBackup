@@ -3,12 +3,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use backup_core::device::{AfcMediaSource, LocalMockSource, MediaSource, list_connected_devices};
+use backup_core::device::{
+    AfcMediaSource, LocalMockSource, MediaSource, list_connected_devices_with_options,
+};
+use backup_core::index::BackupIndex;
 use backup_core::ipc::{FileStatus, WorkerCommand, WorkerEvent};
 use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
-    MediaFilter, available_disk_bytes, delete_photo_from_disk, import_existing_backup_with_options,
-    run_backup_with_options, scan_device, verify_backup_with_progress,
+    MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
+    import_existing_backup_with_layout, migrate_backup_layout, run_backup_with_layout,
+    scan_device, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_streaming,
@@ -42,7 +46,8 @@ async fn connect_source(
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--list-devices") {
-        match list_connected_devices().await {
+        let allow_wifi = args.iter().any(|a| a == "--allow-wifi");
+        match list_connected_devices_with_options(allow_wifi).await {
             Ok(devices) => {
                 if let Ok(json) = serde_json::to_string(&devices) {
                     println!("{json}");
@@ -181,7 +186,7 @@ async fn main() {
                 };
 
                 match res {
-                    Ok((_, items)) => {
+                    Ok((meta_dir, items)) => {
                         let total_files = items.len();
                         let pending_files = items
                             .iter()
@@ -202,6 +207,9 @@ async fn main() {
                             .sum();
 
                         let free_space_bytes = available_disk_bytes(&backup_dir);
+                        let stats = BackupIndex::open(&meta_dir)
+                            .and_then(|idx| idx.load_summary_stats())
+                            .unwrap_or_default();
                         emit_event(&WorkerEvent::ScanComplete {
                             udid,
                             total_files,
@@ -210,6 +218,9 @@ async fn main() {
                             archived_files,
                             total_pending_bytes,
                             free_space_bytes,
+                            dedup_saved_bytes: stats.dedup_saved_bytes,
+                            dedup_saved_count: stats.dedup_saved_count,
+                            last_backup_at: stats.last_backup_at,
                             items,
                         });
                     }
@@ -227,6 +238,7 @@ async fn main() {
                 mock_source_dir,
                 only_remote_paths,
                 date_prefix,
+                organize_by_month,
             } => {
                 if let Some(h) = active_thumb_task.take() {
                     h.abort();
@@ -247,13 +259,14 @@ async fn main() {
                 };
                 let only_set: Option<std::collections::HashSet<String>> =
                     only_remote_paths.map(|v| v.into_iter().collect());
-                match run_backup_with_options(
+                match run_backup_with_layout(
                     source.as_ref(),
                     &udid,
                     &backup_dir,
                     filter,
                     only_set.as_ref(),
                     date_prefix,
+                    organize_by_month,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )
@@ -395,6 +408,48 @@ async fn main() {
                     }),
                 }
             }
+            WorkerCommand::DeleteFromDevice {
+                udid,
+                backup_dir,
+                remote_paths,
+                mock_source_dir,
+            } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
+                cancel.store(false, Ordering::Relaxed);
+                let source = match connect_source(&udid, mock_source_dir).await {
+                    Ok(s) => s,
+                    Err(message) => {
+                        emit_event(&WorkerEvent::Error { udid, message });
+                        continue;
+                    }
+                };
+                let udid_clone = udid.clone();
+                match delete_from_device_verified(
+                    source.as_ref(),
+                    &udid,
+                    &backup_dir,
+                    &remote_paths,
+                    Arc::clone(&cancel),
+                    |ev| emit_event(&ev),
+                )
+                .await
+                {
+                    Ok((deleted_count, failed_count, freed_bytes)) => {
+                        emit_event(&WorkerEvent::DeletedFromDevice {
+                            udid: udid_clone,
+                            deleted_count,
+                            failed_count,
+                            freed_bytes,
+                        });
+                    }
+                    Err(err) => emit_event(&WorkerEvent::Error {
+                        udid: udid_clone,
+                        message: err.to_string(),
+                    }),
+                }
+            }
             WorkerCommand::ImportFolder {
                 udid,
                 backup_dir,
@@ -402,6 +457,7 @@ async fn main() {
                 include_videos,
                 include_aae,
                 date_prefix,
+                organize_by_month,
             } => {
                 if let Some(h) = active_thumb_task.take() {
                     h.abort();
@@ -412,12 +468,13 @@ async fn main() {
                     include_aae,
                 };
                 let udid_clone = udid.clone();
-                match import_existing_backup_with_options(
+                match import_existing_backup_with_layout(
                     &udid,
                     &backup_dir,
                     &source_dir,
                     filter,
                     date_prefix,
+                    organize_by_month,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )
@@ -431,6 +488,33 @@ async fn main() {
                             failed_count,
                         });
                     }
+                    Err(err) => emit_event(&WorkerEvent::Error {
+                        udid: udid_clone,
+                        message: err.to_string(),
+                    }),
+                }
+            }
+            WorkerCommand::MigrateLayout {
+                udid,
+                backup_dir,
+                organize_by_month,
+                date_prefix,
+            } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
+                let udid_clone = udid.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    migrate_backup_layout(&udid, &backup_dir, organize_by_month, date_prefix)
+                })
+                .await
+                .map_err(|e| backup_core::BackupError::Device(e.to_string()))
+                .and_then(|r| r);
+                match res {
+                    Ok(moved_count) => emit_event(&WorkerEvent::LayoutMigrated {
+                        udid: udid_clone,
+                        moved_count,
+                    }),
                     Err(err) => emit_event(&WorkerEvent::Error {
                         udid: udid_clone,
                         message: err.to_string(),

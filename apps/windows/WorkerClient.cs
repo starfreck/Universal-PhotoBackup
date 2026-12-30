@@ -14,6 +14,7 @@ public sealed class ConnectedDevice
     public uint device_id { get; set; }
     public string name { get; set; } = "";
     public string device_class { get; set; } = "iPhone";
+    public string connection { get; set; } = "usb";
 }
 
 public sealed class WorkerClient : IDisposable
@@ -68,14 +69,14 @@ public sealed class WorkerClient : IDisposable
         }
     }
 
-    public static List<ConnectedDevice> ListDevices(string workerExePath)
+    public static List<ConnectedDevice> ListDevices(string workerExePath, bool allowWifi = false)
     {
         try
         {
             using var proc = Process.Start(new ProcessStartInfo
             {
                 FileName = workerExePath,
-                Arguments = "--list-devices",
+                Arguments = allowWifi ? "--list-devices --allow-wifi" : "--list-devices",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 StandardOutputEncoding = Encoding.UTF8,

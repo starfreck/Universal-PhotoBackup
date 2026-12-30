@@ -26,6 +26,9 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(QVariantList items READ filteredItems NOTIFY itemsChanged)
     Q_PROPERTY(QVariantMap selectedItem READ selectedItem NOTIFY selectedItemChanged)
     Q_PROPERTY(QString statusLine READ statusLine NOTIFY statusChanged)
+    Q_PROPERTY(QString summaryLine READ summaryLine NOTIFY statusChanged)
+    Q_PROPERTY(int failedCount READ failedCount NOTIFY itemsChanged)
+    Q_PROPERTY(int backedUpCount READ backedUpCount NOTIFY itemsChanged)
     Q_PROPERTY(bool isRunning READ isRunning NOTIFY runningChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
@@ -36,6 +39,8 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool includeAae READ includeAae WRITE setIncludeAae NOTIFY settingsChanged)
     Q_PROPERTY(bool pruneAae READ pruneAae WRITE setPruneAae NOTIFY settingsChanged)
     Q_PROPERTY(bool datePrefix READ datePrefix WRITE setDatePrefix NOTIFY settingsChanged)
+    Q_PROPERTY(bool organizeByMonth READ organizeByMonth WRITE setOrganizeByMonth NOTIFY settingsChanged)
+    Q_PROPERTY(bool allowWifi READ allowWifi WRITE setAllowWifi NOTIFY settingsChanged)
 
 public:
     explicit WorkerBridge(QObject* parent = nullptr) : QObject(parent) {
@@ -73,6 +78,22 @@ public:
     QVariantList filteredItems() const { return filteredItems_; }
     QVariantMap selectedItem() const { return selectedItem_; }
     QString statusLine() const { return statusLine_; }
+    QString summaryLine() const { return summaryLine_; }
+    int failedCount() const {
+        int c = 0;
+        for (const auto& v : items_) {
+            if (v.toMap()["status"].toString() == "failed") c++;
+        }
+        return c;
+    }
+    int backedUpCount() const {
+        int c = 0;
+        for (const auto& v : items_) {
+            const QVariantMap m = v.toMap();
+            if (m["status"].toString() == "backed_up" && !m["file_name"].toString().endsWith(".aae", Qt::CaseInsensitive)) c++;
+        }
+        return c;
+    }
     bool isRunning() const { return isRunning_; }
     double progressValue() const { return progressValue_; }
     QString filterMode() const { return filterMode_; }
@@ -83,6 +104,8 @@ public:
     bool includeAae() const { return includeAae_; }
     bool pruneAae() const { return pruneAae_; }
     bool datePrefix() const { return datePrefix_; }
+    bool organizeByMonth() const { return organizeByMonth_; }
+    bool allowWifi() const { return allowWifi_; }
 
     void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
     void setSearchText(const QString& q) { searchText_ = q; emit filterChanged(); rebuildFiltered(); }
@@ -113,6 +136,8 @@ public:
     void setIncludeAae(bool v) { includeAae_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
     void setPruneAae(bool v) { pruneAae_ = v; saveActiveConfig(); emit settingsChanged(); }
     void setDatePrefix(bool v) { datePrefix_ = v; saveActiveConfig(); emit settingsChanged(); }
+    void setOrganizeByMonth(bool v) { organizeByMonth_ = v; saveActiveConfig(); emit settingsChanged(); }
+    void setAllowWifi(bool v) { allowWifi_ = v; emit settingsChanged(); refreshDevices(); }
 
     Q_INVOKABLE void refreshDevices() {
         if (devicePollProc_ && devicePollProc_->state() != QProcess::NotRunning) return;
@@ -132,7 +157,9 @@ public:
                 }
             }
         });
-        devicePollProc_->start(workerBinary(), {"--list-devices"});
+        QStringList args{"--list-devices"};
+        if (allowWifi_) args.append("--allow-wifi");
+        devicePollProc_->start(workerBinary(), args);
     }
 
     Q_INVOKABLE void selectDevice(const QString& udid) {
@@ -157,7 +184,47 @@ public:
     }
 
     Q_INVOKABLE void startBackup() {
+        lastRunFailedPaths_.clear();
         startBackupSelected(QStringList{});
+    }
+
+    Q_INVOKABLE void retryFailed() {
+        QStringList failed;
+        for (const auto& v : items_) {
+            const QVariantMap m = v.toMap();
+            if (m["status"].toString() == "failed") failed.append(m["remote_path"].toString());
+        }
+        if (!failed.isEmpty()) {
+            lastRunFailedPaths_.clear();
+            startBackupSelected(failed);
+        }
+    }
+
+    Q_INVOKABLE void freePhoneSpace() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        QJsonArray paths;
+        for (const auto& v : items_) {
+            const QVariantMap m = v.toMap();
+            if (m["status"].toString() == "backed_up" && !m["file_name"].toString().endsWith(".aae", Qt::CaseInsensitive)) {
+                paths.append(m["remote_path"].toString());
+            }
+        }
+        if (paths.isEmpty()) return;
+        isRunning_ = true;
+        isVerifying_ = false;
+        progressValue_ = 0.0;
+        statusLine_ = "Verifying backups and freeing space on device...";
+        emit runningChanged();
+        emit progressChanged();
+        emit statusChanged();
+        send({{"type", "delete_from_device"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"remote_paths", paths}});
+    }
+
+    Q_INVOKABLE void migrateLayout() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        isRunning_ = true;
+        emit runningChanged();
+        send({{"type", "migrate_layout"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"organize_by_month", organizeByMonth_}, {"date_prefix", datePrefix_}});
     }
 
     Q_INVOKABLE void startBackupSelected(const QStringList& remotePaths) {
@@ -175,7 +242,8 @@ public:
             {"backup_dir", backupDir_},
             {"include_videos", includeVideos_},
             {"include_aae", includeAae_},
-            {"date_prefix", datePrefix_}
+            {"date_prefix", datePrefix_},
+            {"organize_by_month", organizeByMonth_}
         };
         if (!remotePaths.isEmpty()) {
             cmd["only_remote_paths"] = QJsonArray::fromStringList(remotePaths);
@@ -208,7 +276,7 @@ public:
         isVerifying_ = false;
         transferTimer_.restart();
         emit runningChanged();
-        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}});
+        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}});
     }
 
     Q_INVOKABLE void deleteSelected() {
@@ -269,6 +337,7 @@ private:
         obj["include_aae"] = includeAae_;
         obj["prune_orphan_aae"] = pruneAae_;
         obj["date_prefix"] = datePrefix_;
+        obj["organize_by_month"] = organizeByMonth_;
         configs_[activeUdid_] = obj;
         QFile f(configPath());
         if (f.open(QIODevice::WriteOnly)) {
@@ -285,6 +354,7 @@ private:
             includeAae_ = obj["include_aae"].toBool(false);
             pruneAae_ = obj["prune_orphan_aae"].toBool(true);
             datePrefix_ = obj["date_prefix"].toBool(false);
+            organizeByMonth_ = obj["organize_by_month"].toBool(false);
         } else {
             backupDir_.clear();
             autoBackup_ = false;
@@ -292,6 +362,7 @@ private:
             includeAae_ = false;
             pruneAae_ = true;
             datePrefix_ = false;
+            organizeByMonth_ = false;
         }
     }
 
@@ -338,6 +409,8 @@ private:
             const bool isAae = m["file_name"].toString().endsWith(QStringLiteral(".aae"), Qt::CaseInsensitive);
             if (filterMode_ == "aae") {
                 if (!isAae) continue;
+            } else if (filterMode_ == "failed") {
+                if (status != "failed") continue;
             } else {
                 if (isAae) continue;
                 if (filterMode_ != "all" && status != filterMode_) continue;
@@ -353,8 +426,19 @@ private:
         const QString type = ev["type"].toString();
         if (type == "scan_complete") {
             items_.clear();
-            for (const auto& v : ev["items"].toArray()) items_.append(v.toObject().toVariantMap());
+            for (const auto& v : ev["items"].toArray()) {
+                QVariantMap m = v.toObject().toVariantMap();
+                if (m["status"].toString() == "pending" && lastRunFailedPaths_.contains(m["remote_path"].toString())) {
+                    m["status"] = "failed";
+                }
+                items_.append(m);
+            }
             totalPendingBytes_ = ev["total_pending_bytes"].toDouble();
+            const double savedBytes = ev["dedup_saved_bytes"].toDouble();
+            const int savedCount = ev["dedup_saved_count"].toInt();
+            summaryLine_ = savedBytes > 0
+                ? QString("Saved %1 MB via BLAKE3 (%2 skipped)").arg(savedBytes / (1024.0 * 1024.0), 0, 'f', 1).arg(savedCount)
+                : QString();
             QString freeStr;
             if (!ev["free_space_bytes"].isNull()) {
                 double freeGb = ev["free_space_bytes"].toDouble() / (1024.0 * 1024.0 * 1024.0);
@@ -403,6 +487,7 @@ private:
         } else if (type == "file_completed") {
             const QString rp = ev["remote_path"].toString();
             const QString dn = ev["dest_name"].toString();
+            lastRunFailedPaths_.remove(rp);
             for (auto& v : items_) {
                 QVariantMap m = v.toMap();
                 if (m["remote_path"].toString() == rp) {
@@ -414,6 +499,33 @@ private:
                 }
             }
             rebuildFiltered();
+        } else if (type == "file_failed") {
+            const QString rp = ev["remote_path"].toString();
+            lastRunFailedPaths_.insert(rp);
+            for (auto& v : items_) {
+                QVariantMap m = v.toMap();
+                if (m["remote_path"].toString() == rp) {
+                    m["status"] = "failed";
+                    v = m;
+                    break;
+                }
+            }
+            rebuildFiltered();
+        } else if (type == "deleted_from_device") {
+            isRunning_ = false;
+            statusLine_ = QString("Freed %1 MB (%2 removed, %3 skipped)")
+                .arg(ev["freed_bytes"].toDouble() / (1024.0 * 1024.0), 0, 'f', 1)
+                .arg(ev["deleted_count"].toInt())
+                .arg(ev["failed_count"].toInt());
+            emit runningChanged();
+            emit statusChanged();
+            scan();
+        } else if (type == "layout_migrated") {
+            isRunning_ = false;
+            statusLine_ = QString("Migrated %1 files safely").arg(ev["moved_count"].toInt());
+            emit runningChanged();
+            emit statusChanged();
+            scan();
         } else if (type == "backup_complete" || type == "verify_complete" || type == "import_complete") {
             isRunning_ = false;
             isVerifying_ = false;
@@ -454,8 +566,10 @@ private:
     QString activeUdid_;
     QString backupDir_;
     QString statusLine_{"Ready"};
+    QString summaryLine_;
     QString filterMode_{"all"};
     QString searchText_;
+    QSet<QString> lastRunFailedPaths_;
     bool isRunning_{false};
     bool isVerifying_{false};
     double progressValue_{0.0};
@@ -467,6 +581,8 @@ private:
     bool includeAae_{false};
     bool pruneAae_{true};
     bool datePrefix_{false};
+    bool organizeByMonth_{false};
+    bool allowWifi_{false};
 };
 
 int main(int argc, char** argv) {

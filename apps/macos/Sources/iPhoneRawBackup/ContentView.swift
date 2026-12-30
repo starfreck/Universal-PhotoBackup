@@ -45,8 +45,16 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.devices) { dev in
-                            Label(dev.name, systemImage: dev.symbolName)
-                                .tag(dev.udid)
+                            HStack(spacing: 6) {
+                                Label(dev.name, systemImage: dev.symbolName)
+                                Spacer(minLength: 4)
+                                if dev.connection == "wifi" {
+                                    Image(systemName: "wifi")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .tag(dev.udid)
                         }
                     }
                 }
@@ -116,6 +124,14 @@ struct DeviceDetailView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 136, maximum: 176), spacing: 8)]
 
+    private var failedCount: Int {
+        session.items.filter { $0.status == .failed }.count
+    }
+
+    private var backedUpItemsOnDevice: [MediaItemInfo] {
+        session.items.filter { $0.status == .backedUp && !$0.isAae }
+    }
+
     private var filteredItems: [MediaItemInfo] {
         let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return session.items.filter { item in
@@ -124,6 +140,7 @@ struct DeviceDetailView: View {
             case .pending: !item.isAae && item.status == .pending
             case .backedUp: !item.isAae && item.status == .backedUp
             case .archived: !item.isAae && item.status == .archived
+            case .failed: item.status == .failed
             case .aae: item.isAae
             }
             guard matchesFilter else { return false }
@@ -334,6 +351,11 @@ struct DeviceDetailView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
+                if session.dedupSavedBytes > 0 {
+                    Text("Saved \(ByteCountFormatter.string(fromByteCount: Int64(session.dedupSavedBytes), countStyle: .file)) via BLAKE3")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -378,6 +400,29 @@ struct DeviceDetailView: View {
                     }
                     .labelStyle(.titleAndIcon)
                 } else {
+                    if failedCount > 0 {
+                        Button("Retry Failed (\(failedCount))", systemImage: "exclamationmark.arrow.circlepath") {
+                            session.retryFailed(cfg: cfg)
+                        }
+                    }
+                    if !backedUpItemsOnDevice.isEmpty {
+                        Button("Free Phone Space", systemImage: "iphone.gen3.slash") {
+                            session.showFreePhoneConfirm = true
+                        }
+                        .confirmationDialog(
+                            "Free space on \(session.device.name)?",
+                            isPresented: $session.showFreePhoneConfirm
+                        ) {
+                            let bytes = backedUpItemsOnDevice.reduce(UInt64(0)) { $0 + $1.size }
+                            let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+                            Button("Remove \(backedUpItemsOnDevice.count) Verified Originals (\(sizeStr))", role: .destructive) {
+                                session.freeUpPhoneSpace(cfg: cfg, remotePaths: backedUpItemsOnDevice.map(\.remotePath))
+                            }
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Verifies local BLAKE3 hashes first, then deletes backed-up copies from your device. Your local backup stays untouched.")
+                        }
+                    }
                     if !session.selectedIds.isEmpty {
                         Button("Back Up Selected (\(session.selectedIds.count))") {
                             session.startBackup(cfg: cfg, onlyRemotePaths: Array(session.selectedIds))

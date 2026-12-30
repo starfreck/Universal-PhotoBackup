@@ -357,6 +357,146 @@ async fn import_zip_archive_direct_and_nested_deduplicates() {
 }
 
 #[tokio::test]
+async fn legacy_db_migrates_safely_and_coexists_with_year_month_layout() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0099";
+
+    // Simulate a legacy v0 backup folder + v0 SQLite database (no user_version, flat file).
+    let meta_dir = backup_core::lock::ensure_folder_lock(dst_dir.path(), udid).unwrap();
+    let legacy_bytes = b"legacy-flat-photo-bytes";
+    let legacy_hash = blake3::hash(legacy_bytes).to_hex().to_string();
+    fs::write(dst_dir.path().join("IMG_LEGACY.JPG"), legacy_bytes).unwrap();
+    fs::write(src_dir.path().join("IMG_LEGACY.JPG"), legacy_bytes).unwrap();
+    fs::write(src_dir.path().join("IMG_NEW.HEIC"), b"new-2025-heic-bytes").unwrap();
+
+    // Ensure mtime matches DB exactly for IMG_LEGACY.JPG.
+    let legacy_mtime = fs::metadata(src_dir.path().join("IMG_LEGACY.JPG"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    {
+        let conn = rusqlite::Connection::open(meta_dir.join("index.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE backed_up_files (
+                 remote_path  TEXT PRIMARY KEY,
+                 file_size    INTEGER NOT NULL,
+                 mtime_secs   INTEGER NOT NULL,
+                 blake3_hex   TEXT NOT NULL,
+                 dest_name    TEXT NOT NULL,
+                 backed_up_at INTEGER NOT NULL
+             );
+             CREATE TABLE dcim_dir_cache (
+                 dir_path    TEXT PRIMARY KEY,
+                 mtime_secs  INTEGER NOT NULL,
+                 entry_count INTEGER NOT NULL
+             );
+             PRAGMA user_version = 0;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO backed_up_files VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                "/IMG_LEGACY.JPG",
+                legacy_bytes.len() as i64,
+                legacy_mtime,
+                legacy_hash,
+                "IMG_LEGACY.JPG",
+                1700000000i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Run incremental backup with organize_by_month = true:
+    // 1. Pre-migration backup index.db.bak-v0 is created.
+    // 2. Old flat IMG_LEGACY.JPG is skipped (not broken/re-copied).
+    // 3. New IMG_NEW.HEIC goes cleanly into YYYY/MM/IMG_NEW.HEIC.
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: false,
+    };
+    let (copied, skipped, failed) = backup_core::sync::run_backup_with_layout(
+        &source,
+        udid,
+        dst_dir.path(),
+        filter,
+        None,
+        false,
+        true,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((copied, skipped, failed), (1, 1, 0));
+    assert!(meta_dir.join("index.db.bak-v0").exists());
+    assert!(dst_dir.path().join("IMG_LEGACY.JPG").exists());
+
+    let (verified, missing, corrupted, _) =
+        verify_backup(udid, dst_dir.path(), false, Arc::clone(&cancel))
+            .await
+            .unwrap();
+    assert_eq!((verified, missing, corrupted), (2, 0, 0));
+
+    // Safe explicit migration of all remaining flat files to YYYY/MM/, then verify again.
+    let moved = backup_core::sync::migrate_backup_layout(udid, dst_dir.path(), true, false).unwrap();
+    assert_eq!(moved, 1);
+    assert!(!dst_dir.path().join("IMG_LEGACY.JPG").exists());
+    let (verified2, missing2, corrupted2, _) =
+        verify_backup(udid, dst_dir.path(), false, cancel)
+            .await
+            .unwrap();
+    assert_eq!((verified2, missing2, corrupted2), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn free_up_device_space_verifies_local_blake3_before_deleting() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E00AA";
+
+    fs::write(src_dir.path().join("IMG_SAFE.JPG"), b"verified-photo").unwrap();
+    fs::write(src_dir.path().join("IMG_CORRUPT.JPG"), b"good-photo").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: false,
+    };
+    run_backup(&source, udid, dst_dir.path(), filter, Arc::clone(&cancel), |_| {})
+        .await
+        .unwrap();
+
+    // Corrupt local copy of IMG_CORRUPT.JPG on disk so live BLAKE3 check refuses to delete from phone.
+    fs::write(dst_dir.path().join("IMG_CORRUPT.JPG"), b"corrupted").unwrap();
+
+    let (deleted, failed, freed) = backup_core::sync::delete_from_device_verified(
+        &source,
+        udid,
+        dst_dir.path(),
+        &["/IMG_SAFE.JPG".into(), "/IMG_CORRUPT.JPG".into()],
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 1);
+    assert_eq!(failed, 1);
+    assert_eq!(freed, b"verified-photo".len() as u64);
+    assert!(!src_dir.path().join("IMG_SAFE.JPG").exists());
+    assert!(src_dir.path().join("IMG_CORRUPT.JPG").exists());
+    assert!(dst_dir.path().join("IMG_SAFE.JPG").exists());
+}
+
+#[tokio::test]
 async fn import_existing_backup_deduplicates_with_current_and_future_iphone_sync() {
     let manual_old_dir = tempdir().unwrap();
     let iphone_dir = tempdir().unwrap();

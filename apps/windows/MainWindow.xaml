@@ -110,7 +110,20 @@
                                     <TextBlock Text="Scan" />
                                 </StackPanel>
                             </Button>
+                            <Button x:Name="RetryFailedBtn" Visibility="Collapsed" Click="OnRetryFailedClick" Content="Retry Failed" />
                             <Button x:Name="BackupSelectedBtn" Visibility="Collapsed" Click="OnBackupSelectedClick" Content="Back Up Selected" />
+                            <Button x:Name="MoreBtn" ToolTipService.ToolTip="More Actions">
+                                <FontIcon Glyph="&#xE712;" FontSize="14" />
+                                <Button.Flyout>
+                                    <MenuFlyout>
+                                        <MenuFlyoutItem x:Name="FreePhoneMenuItem" Text="Free Up Phone Space..." Click="OnFreePhoneSpaceClick">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xE74D;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                    </MenuFlyout>
+                                </Button.Flyout>
+                            </Button>
                             <Button x:Name="BackupBtn" Style="{StaticResource AccentButtonStyle}" Click="OnBackupClick">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <FontIcon x:Name="BackupBtnIcon" Glyph="&#xE768;" FontSize="13" />
@@ -134,6 +147,7 @@
                             <ComboBoxItem Content="Pending" />
                             <ComboBoxItem Content="Backed Up" />
                             <ComboBoxItem Content="On Disk Only" />
+                            <ComboBoxItem Content="Failed" />
                             <ComboBoxItem Content=".AAE" />
                         </ComboBox>
 
@@ -218,7 +232,14 @@
                                 <ProgressBar x:Name="BackupProgress" Minimum="0" Maximum="1" Value="0" VerticalAlignment="Center" />
                                 <TextBlock x:Name="ProgressText" Grid.Column="1" Text="0%" FontWeight="SemiBold" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" />
                             </Grid>
-                            <TextBlock x:Name="StatusText" Text="Ready" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="StatusText" Text="Ready" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="DedupSummaryText" Grid.Column="1" Text="" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" Margin="12,0,0,0" />
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </Grid>

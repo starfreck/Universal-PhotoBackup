@@ -31,7 +31,11 @@ fn default_device_class() -> String {
     "iPhone".to_string()
 }
 
-/// Summary of a USB-connected iOS/iPadOS device discovered via `usbmuxd`.
+fn default_connection() -> String {
+    "usb".to_string()
+}
+
+/// Summary of a USB or Wi-Fi connected iOS/iPadOS device discovered via `usbmuxd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectedDevice {
     pub udid: String,
@@ -39,21 +43,43 @@ pub struct ConnectedDevice {
     pub name: String,
     #[serde(default = "default_device_class")]
     pub device_class: String,
+    #[serde(default = "default_connection")]
+    pub connection: String,
 }
 
-/// Lists all iPhones and iPads currently connected over USB via `usbmuxd`.
+/// Lists all USB-connected iPhones and iPads via `usbmuxd`.
 pub async fn list_connected_devices() -> Result<Vec<ConnectedDevice>, BackupError> {
+    list_connected_devices_with_options(false).await
+}
+
+/// Lists iPhones and iPads via `usbmuxd` (USB always; Wi-Fi network devices when `allow_wifi` is true).
+/// Deduplicates by UDID, preferring USB over Wi-Fi if both are present.
+pub async fn list_connected_devices_with_options(
+    allow_wifi: bool,
+) -> Result<Vec<ConnectedDevice>, BackupError> {
     let mut mux = UsbmuxdConnection::default()
         .await
         .map_err(|e| BackupError::Device(format!("usbmuxd connect failed: {e}")))?;
-    let devices = mux
+    let mut devices = mux
         .get_devices()
         .await
         .map_err(|e| BackupError::Device(format!("usbmuxd list failed: {e}")))?;
 
+    // Sort USB entries before Network entries so USB wins deduplication.
+    devices.sort_by_key(|d| match d.connection_type {
+        UsbmuxdConnectionType::Usb => 0,
+        _ => 1,
+    });
+
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dev in devices {
-        if !matches!(dev.connection_type, UsbmuxdConnectionType::Usb) {
+        let conn_label = match dev.connection_type {
+            UsbmuxdConnectionType::Usb => "usb",
+            UsbmuxdConnectionType::Network(_) if allow_wifi => "wifi",
+            _ => continue,
+        };
+        if !seen.insert(dev.udid.clone()) {
             continue;
         }
         let provider = UsbmuxdProvider {
@@ -72,6 +98,7 @@ pub async fn list_connected_devices() -> Result<Vec<ConnectedDevice>, BackupErro
             device_id: dev.device_id,
             name,
             device_class,
+            connection: conn_label.to_string(),
         });
     }
     Ok(out)
@@ -145,6 +172,18 @@ pub trait MediaSource: Send + Sync {
         remote_path: &str,
     ) -> Pin<Box<dyn Future<Output = Result<BoxedAsyncRead, BackupError>> + Send + '_>>;
 
+    /// Deletes `remote_path` from the device/source (only called after verified local backup).
+    fn delete_remote_file(
+        &self,
+        _remote_path: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackupError>> + Send + '_>> {
+        Box::pin(async {
+            Err(BackupError::Device(
+                "device deletion not supported for this source".into(),
+            ))
+        })
+    }
+
     /// Reads up to `max_bytes` from the start of `remote_path` (for fast EXIF/thumbnail extraction).
     fn read_prefix(
         &self,
@@ -162,23 +201,32 @@ pub trait MediaSource: Send + Sync {
     }
 }
 
-/// Live USB iPhone source using persistent Apple File Conduit (AFC) sessions over `usbmuxd`.
+/// Live iPhone/iPad source using persistent Apple File Conduit (AFC) sessions over `usbmuxd` (USB or Wi-Fi).
 pub struct AfcMediaSource {
     provider: UsbmuxdProvider,
     meta_client: Mutex<AfcClient>,
-    stream_pool: Arc<Mutex<Option<AfcClient>>>,
+    stream_pool: Arc<Mutex<Vec<AfcClient>>>,
 }
 
 impl AfcMediaSource {
-    /// Connects to the iPhone with `udid` over USB and opens persistent AFC sessions.
+    /// Connects to the device with `udid` (preferring USB over Wi-Fi) and opens pooled AFC sessions.
     pub async fn connect_by_udid(udid: &str) -> Result<Self, BackupError> {
         let mut mux = UsbmuxdConnection::default()
             .await
             .map_err(|e| BackupError::Device(format!("usbmuxd connect failed: {e}")))?;
-        let dev = mux
-            .get_device(udid)
+        let all = mux
+            .get_devices()
             .await
-            .map_err(|e| BackupError::Device(format!("device {udid} not found: {e}")))?;
+            .map_err(|e| BackupError::Device(format!("device {udid} list failed: {e}")))?;
+        let dev = all
+            .iter()
+            .filter(|d| d.udid == udid)
+            .min_by_key(|d| match d.connection_type {
+                UsbmuxdConnectionType::Usb => 0,
+                _ => 1,
+            })
+            .cloned()
+            .ok_or_else(|| BackupError::Device(format!("device {udid} not found")))?;
 
         let provider = UsbmuxdProvider {
             addr: UsbmuxdAddr::default(),
@@ -190,12 +238,15 @@ impl AfcMediaSource {
         let meta_client = AfcClient::connect(&provider)
             .await
             .map_err(|e| BackupError::Device(format!("AFC connect failed: {e}")))?;
-        let stream_client = AfcClient::connect(&provider).await.ok();
+        let mut pooled = Vec::with_capacity(2);
+        if let Ok(c1) = AfcClient::connect(&provider).await {
+            pooled.push(c1);
+        }
 
         Ok(Self {
             provider,
             meta_client: Mutex::new(meta_client),
-            stream_pool: Arc::new(Mutex::new(stream_client)),
+            stream_pool: Arc::new(Mutex::new(pooled)),
         })
     }
 }
@@ -204,7 +255,7 @@ impl AfcMediaSource {
 /// avoiding a new `usbmuxd` + `lockdownd` handshake for every single photo.
 struct PooledAfcReader {
     fd: Option<OwnedFileDescriptor>,
-    pool: Arc<Mutex<Option<AfcClient>>>,
+    pool: Arc<Mutex<Vec<AfcClient>>>,
 }
 
 impl AsyncRead for PooledAfcReader {
@@ -228,8 +279,8 @@ impl Drop for PooledAfcReader {
                 handle.spawn(async move {
                     if let Ok(client) = fd.close().await {
                         let mut guard = pool.lock().await;
-                        if guard.is_none() {
-                            *guard = Some(client);
+                        if guard.len() < 2 {
+                            guard.push(client);
                         }
                     }
                 });
@@ -276,7 +327,7 @@ impl MediaSource for AfcMediaSource {
         let provider = self.provider.clone();
         let pool = Arc::clone(&self.stream_pool);
         Box::pin(async move {
-            let pooled = pool.lock().await.take();
+            let pooled = pool.lock().await.pop();
             let client = match pooled {
                 Some(c) => c,
                 None => AfcClient::connect(&provider)
@@ -300,6 +351,20 @@ impl MediaSource for AfcMediaSource {
                 fd: Some(fd),
                 pool,
             }) as BoxedAsyncRead)
+        })
+    }
+
+    fn delete_remote_file(
+        &self,
+        remote_path: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackupError>> + Send + '_>> {
+        let remote_path = remote_path.to_string();
+        Box::pin(async move {
+            let mut client = self.meta_client.lock().await;
+            client
+                .remove(remote_path)
+                .await
+                .map_err(|e| BackupError::Device(format!("AFC remove failed: {e}")))
         })
     }
 }
@@ -427,6 +492,20 @@ impl MediaSource for LocalMockSource {
         Box::pin(async move {
             let file = tokio::fs::File::open(full).await?;
             Ok(Box::new(file) as BoxedAsyncRead)
+        })
+    }
+
+    fn delete_remote_file(
+        &self,
+        remote_path: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackupError>> + Send + '_>> {
+        let rel = remote_path.trim_start_matches('/');
+        let full = self.root.join(rel);
+        Box::pin(async move {
+            if full.exists() {
+                tokio::fs::remove_file(full).await?;
+            }
+            Ok(())
         })
     }
 }

@@ -82,12 +82,14 @@ public sealed class DeviceConfigModel
     public bool include_aae { get; set; }
     public bool prune_orphan_aae { get; set; } = true;
     public bool date_prefix { get; set; }
+    public bool organize_by_month { get; set; }
 }
 
 public sealed partial class MainWindow : Window
 {
     private readonly string _workerPath;
     private readonly string _configPath;
+    private readonly string _prefsPath;
     private Dictionary<string, DeviceConfigModel> _configs = new();
     private List<ConnectedDevice> _devices = new();
     private WorkerClient? _worker;
@@ -104,9 +106,15 @@ public sealed partial class MainWindow : Window
     private bool _includeAae;
     private bool _pruneOrphanAae = true;
     private bool _datePrefix;
+    private bool _organizeByMonth;
+    private bool _allowWifi;
+    private ulong _dedupSavedBytes;
+    private ulong _dedupSavedCount;
+    private long? _lastBackupAt;
     private readonly List<MediaItemView> _items = new();
     private List<MediaItemView> _filtered = new();
     private readonly HashSet<string> _requestedThumbs = new();
+    private readonly HashSet<string> _lastRunFailedPaths = new();
     private MediaItemView? _selectedItem;
 
     public MainWindow()
@@ -140,6 +148,7 @@ public sealed partial class MainWindow : Window
         var cfgDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "iphone-backup");
         Directory.CreateDirectory(cfgDir);
         _configPath = Path.Combine(cfgDir, "devices.json");
+        _prefsPath = Path.Combine(cfgDir, "prefs.json");
         LoadConfigs();
         UpdateFolderGateUI();
 
@@ -160,6 +169,15 @@ public sealed partial class MainWindow : Window
             }
         }
         catch { _configs = new(); }
+        try
+        {
+            if (File.Exists(_prefsPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(_prefsPath));
+                if (doc.RootElement.TryGetProperty("allow_wifi", out var w)) _allowWifi = w.GetBoolean();
+            }
+        }
+        catch { }
     }
 
     private void SaveConfigs()
@@ -174,9 +192,11 @@ public sealed partial class MainWindow : Window
                 include_aae = _includeAae,
                 prune_orphan_aae = _pruneOrphanAae,
                 date_prefix = _datePrefix,
+                organize_by_month = _organizeByMonth,
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
+        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi })); } catch { }
     }
 
     private void ApplyConfig(string udid)
@@ -189,6 +209,7 @@ public sealed partial class MainWindow : Window
             _includeAae = cfg.include_aae;
             _pruneOrphanAae = cfg.prune_orphan_aae;
             _datePrefix = cfg.date_prefix;
+            _organizeByMonth = cfg.organize_by_month;
         }
         else
         {
@@ -198,6 +219,7 @@ public sealed partial class MainWindow : Window
             _includeAae = false;
             _pruneOrphanAae = true;
             _datePrefix = false;
+            _organizeByMonth = false;
         }
         UpdateFolderGateUI();
     }
@@ -221,7 +243,12 @@ public sealed partial class MainWindow : Window
         VerifyBtn.IsEnabled = hasFolder;
         ScanBtn.IsEnabled = hasFolder;
         BackupBtn.IsEnabled = hasFolder;
-        if (!hasFolder) BackupSelectedBtn.Visibility = Visibility.Collapsed;
+        MoreBtn.IsEnabled = hasFolder;
+        if (!hasFolder)
+        {
+            BackupSelectedBtn.Visibility = Visibility.Collapsed;
+            RetryFailedBtn.Visibility = Visibility.Collapsed;
+        }
         FilterBar.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
         PhotoGrid.Visibility = hasFolder && LayoutToggle.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
         PhotoTable.Visibility = hasFolder && LayoutToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -255,8 +282,9 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshDevicesAsync()
     {
-        var list = await Task.Run(() => WorkerClient.ListDevices(_workerPath));
-        if (list.Select(d => d.udid).SequenceEqual(_devices.Select(d => d.udid))) return;
+        var allowWifi = _allowWifi;
+        var list = await Task.Run(() => WorkerClient.ListDevices(_workerPath, allowWifi));
+        if (list.Select(d => d.udid + ":" + d.connection).SequenceEqual(_devices.Select(d => d.udid + ":" + d.connection))) return;
 
         _devices = list;
         NavView.MenuItems.Clear();
@@ -265,9 +293,12 @@ public sealed partial class MainWindow : Window
             var glyph = string.Equals(dev.device_class, "iPad", StringComparison.OrdinalIgnoreCase)
                 ? "\uE70A"
                 : "\uE8EA";
+            var label = string.Equals(dev.connection, "wifi", StringComparison.OrdinalIgnoreCase)
+                ? $"{dev.name} (Wi-Fi)"
+                : dev.name;
             NavView.MenuItems.Add(new NavigationViewItem
             {
-                Content = dev.name,
+                Content = label,
                 Icon = new FontIcon { Glyph = glyph },
                 Tag = dev.udid,
             });
@@ -320,16 +351,26 @@ public sealed partial class MainWindow : Window
                 var size = it.GetProperty("size").GetUInt64();
                 var mtime = it.GetProperty("mtime_secs").GetInt64();
                 var status = it.GetProperty("status").GetString() ?? "";
+                if (status == "pending" && _lastRunFailedPaths.Contains(remotePath)) status = "failed";
                 string? destName = it.TryGetProperty("dest_name", out var dn) && dn.ValueKind == JsonValueKind.String
                     ? dn.GetString()
                     : null;
                 _items.Add(new MediaItemView(remotePath, name, ext, size, mtime, status, destName));
             }
             _totalPendingBytes = root.TryGetProperty("total_pending_bytes", out var tpb) ? tpb.GetDouble() : 0;
+            _dedupSavedBytes = root.TryGetProperty("dedup_saved_bytes", out var dsb) ? dsb.GetUInt64() : 0;
+            _dedupSavedCount = root.TryGetProperty("dedup_saved_count", out var dsc) ? dsc.GetUInt64() : 0;
+            _lastBackupAt = root.TryGetProperty("last_backup_at", out var lba) && lba.ValueKind == JsonValueKind.Number
+                ? lba.GetInt64()
+                : null;
+            DedupSummaryText.Text = _dedupSavedBytes > 0
+                ? $"Saved {_dedupSavedBytes / (1024.0 * 1024.0):F1} MB via BLAKE3 ({_dedupSavedCount} skipped)"
+                : "";
             var freeStr = root.TryGetProperty("free_space_bytes", out var fsb) && fsb.ValueKind == JsonValueKind.Number
                 ? $" • {fsb.GetDouble() / (1024 * 1024 * 1024):F1} GB free"
                 : "";
             StatusText.Text = $"{root.GetProperty("total_files").GetInt32()} items • {root.GetProperty("pending_files").GetInt32()} pending{freeStr}";
+            UpdateRetryFailedButton();
             RefreshViews();
             RequestMissingThumbnails();
         }
@@ -387,11 +428,42 @@ public sealed partial class MainWindow : Window
             var item = _items.FirstOrDefault(i => i.RemotePath == rp);
             if (item is not null)
             {
+                _lastRunFailedPaths.Remove(rp);
                 _completedBytes += item.Size;
                 item.Status = "backed_up";
                 item.DestName = dn;
                 TryLoadLocalThumbnail(item);
             }
+        }
+        else if (type == "file_failed")
+        {
+            var rp = root.GetProperty("remote_path").GetString() ?? "";
+            _lastRunFailedPaths.Add(rp);
+            var item = _items.FirstOrDefault(i => i.RemotePath == rp);
+            if (item is not null) item.Status = "failed";
+            UpdateRetryFailedButton();
+        }
+        else if (type == "deleted_from_device")
+        {
+            SetRunning(false);
+            var del = root.GetProperty("deleted_count").GetInt32();
+            var fail = root.GetProperty("failed_count").GetInt32();
+            var freedMb = root.GetProperty("freed_bytes").GetDouble() / (1024 * 1024);
+            StatusBanner.Severity = InfoBarSeverity.Success;
+            StatusBanner.Title = "Freed Phone Space";
+            StatusBanner.Message = $"Removed {del} verified originals ({freedMb:F1} MB freed, {fail} skipped). Local backups untouched.";
+            StatusBanner.IsOpen = true;
+            OnScanClick(this, new RoutedEventArgs());
+        }
+        else if (type == "layout_migrated")
+        {
+            SetRunning(false);
+            var moved = root.GetProperty("moved_count").GetInt32();
+            StatusBanner.Severity = InfoBarSeverity.Success;
+            StatusBanner.Title = "Layout Updated";
+            StatusBanner.Message = $"Safely organized {moved} existing files.";
+            StatusBanner.IsOpen = true;
+            OnScanClick(this, new RoutedEventArgs());
         }
         else if (type == "deleted_from_disk")
         {
@@ -476,7 +548,8 @@ public sealed partial class MainWindow : Window
                 1 => !isAae && i.Status == "pending",
                 2 => !isAae && i.Status == "backed_up",
                 3 => !isAae && i.Status == "archived",
-                4 => isAae,
+                4 => i.Status == "failed",
+                5 => isAae,
                 _ => !isAae
             };
             if (!statusOk) return false;
@@ -700,6 +773,33 @@ public sealed partial class MainWindow : Window
             var aaeSw = new ToggleSwitch { Header = "Include .AAE Edit Sidecars", IsOn = _includeAae };
             var pruneSw = new ToggleSwitch { Header = "Auto-Prune Orphan .AAE Files", IsOn = _pruneOrphanAae };
             var dateSw = new ToggleSwitch { Header = "Prefix Filenames with Date (YYYY-MM-DD_)", IsOn = _datePrefix };
+            var monthSw = new ToggleSwitch { Header = "Organize New Backups by Month (YYYY/MM/)", IsOn = _organizeByMonth };
+            var wifiSw = new ToggleSwitch { Header = "Allow Wi-Fi Sync (Experimental)", IsOn = _allowWifi };
+            var migrateBtn = new Button
+            {
+                Content = "Reorganize Existing Files to Match Layout",
+                IsEnabled = !string.IsNullOrEmpty(_backupDir)
+            };
+            migrateBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                _organizeByMonth = monthSw.IsOn;
+                _datePrefix = dateSw.IsOn;
+                SaveConfigs();
+                SetRunning(true, verifying: false);
+                _worker?.Send(new
+                {
+                    type = "migrate_layout",
+                    udid = _activeUdid,
+                    backup_dir = _backupDir,
+                    organize_by_month = _organizeByMonth,
+                    date_prefix = _datePrefix
+                });
+            };
+            var summaryLine = _lastBackupAt is long ts && ts > 0
+                ? $"Dedup Saved: {_dedupSavedBytes / (1024.0 * 1024.0):F1} MB ({_dedupSavedCount} skipped) • Last Backup: {DateTimeOffset.FromUnixTimeSeconds(ts).LocalDateTime:g}"
+                : $"Dedup Saved: {_dedupSavedBytes / (1024.0 * 1024.0):F1} MB ({_dedupSavedCount} skipped)";
+            var summaryText = new TextBlock { Text = summaryLine, Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style };
             var folderBtn = new Button { Content = string.IsNullOrEmpty(_backupDir) ? "Choose Locked Folder..." : _backupDir };
             folderBtn.Click += async (_, _) =>
             {
@@ -752,16 +852,22 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(aaeSw);
             panel.Children.Add(pruneSw);
             panel.Children.Add(dateSw);
+            panel.Children.Add(monthSw);
+            panel.Children.Add(migrateBtn);
+            panel.Children.Add(wifiSw);
+            panel.Children.Add(summaryText);
             panel.Children.Add(tipBanner);
             panel.Children.Add(aboutRow);
 
-            var dlg = new ContentDialog { Title = "Settings", Content = panel, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
+            var dlg = new ContentDialog { Title = "Settings", Content = new ScrollViewer { Content = panel, MaxHeight = 460 }, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
             await dlg.ShowAsync();
             _autoBackup = autoSw.IsOn;
             _includeVideos = vidSw.IsOn;
             _includeAae = aaeSw.IsOn;
             _pruneOrphanAae = pruneSw.IsOn;
             _datePrefix = dateSw.IsOn;
+            _organizeByMonth = monthSw.IsOn;
+            _allowWifi = wifiSw.IsOn;
             SaveConfigs();
             OnScanClick(this, new RoutedEventArgs());
         }
@@ -781,6 +887,62 @@ public sealed partial class MainWindow : Window
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
     }
 
+    private void UpdateRetryFailedButton()
+    {
+        var failedCount = _items.Count(i => i.Status == "failed");
+        RetryFailedBtn.Visibility = failedCount > 0 && !_isRunning ? Visibility.Visible : Visibility.Collapsed;
+        if (failedCount > 0) RetryFailedBtn.Content = $"Retry Failed ({failedCount})";
+    }
+
+    private void OnRetryFailedClick(object sender, RoutedEventArgs e)
+    {
+        var failed = _items.Where(i => i.Status == "failed").Select(i => i.RemotePath).ToArray();
+        if (_activeUdid is null || _backupDir is null || failed.Length == 0) return;
+        _lastRunFailedPaths.Clear();
+        _completedBytes = 0;
+        _transferWatch.Restart();
+        SetRunning(true, verifying: false);
+        _worker?.Send(new
+        {
+            type = "start_backup",
+            udid = _activeUdid,
+            backup_dir = _backupDir,
+            include_videos = _includeVideos,
+            include_aae = _includeAae,
+            only_remote_paths = failed,
+            date_prefix = _datePrefix,
+            organize_by_month = _organizeByMonth
+        });
+    }
+
+    private async void OnFreePhoneSpaceClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || _backupDir is null) return;
+        var targets = _items.Where(i => i.Status == "backed_up" && !i.Name.EndsWith(".aae", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (targets.Count == 0) return;
+        var totalMb = targets.Sum(i => (double)i.Size) / (1024 * 1024);
+        var confirm = new ContentDialog
+        {
+            Title = $"Free space on {ActiveDeviceName()}?",
+            Content = $"Verify local BLAKE3 hashes for {targets.Count} backed-up items ({totalMb:F1} MB), then delete originals from your device? Local backups stay untouched.",
+            PrimaryButtonText = "Free Space",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Content.XamlRoot
+        };
+        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+        {
+            SetRunning(true, verifying: false);
+            _worker?.Send(new
+            {
+                type = "delete_from_device",
+                udid = _activeUdid,
+                backup_dir = _backupDir,
+                remote_paths = targets.Select(i => i.RemotePath).ToArray()
+            });
+        }
+    }
+
     private void OnBackupSelectedClick(object sender, RoutedEventArgs e)
     {
         var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;
@@ -797,7 +959,8 @@ public sealed partial class MainWindow : Window
             include_videos = _includeVideos,
             include_aae = _includeAae,
             only_remote_paths = selected,
-            date_prefix = _datePrefix
+            date_prefix = _datePrefix,
+            organize_by_month = _organizeByMonth
         });
     }
 
@@ -811,10 +974,11 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (_activeUdid is null || _backupDir is null) return;
+        _lastRunFailedPaths.Clear();
         _completedBytes = 0;
         _transferWatch.Restart();
         SetRunning(true, verifying: false);
-        _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix });
+        _worker?.Send(new { type = "start_backup", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
     }
 
     private void OnVerifyClick(object sender, RoutedEventArgs e)
@@ -835,6 +999,6 @@ public sealed partial class MainWindow : Window
         if (folder is null) return;
         _transferWatch.Restart();
         SetRunning(true, verifying: false);
-        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix });
+        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
     }
 }

@@ -33,6 +33,8 @@ struct DeviceConfig {
     prune_orphan_aae: bool,
     #[serde(default)]
     date_prefix: bool,
+    #[serde(default)]
+    organize_by_month: bool,
 }
 
 impl DeviceConfig {
@@ -44,6 +46,7 @@ impl DeviceConfig {
             include_aae: false,
             prune_orphan_aae: true,
             date_prefix: false,
+            organize_by_month: false,
         }
     }
 }
@@ -54,6 +57,7 @@ enum FilterMode {
     Pending,
     BackedUp,
     Archived,
+    Failed,
     Aae,
 }
 
@@ -125,6 +129,10 @@ struct DeviceSession {
     progress_fraction: f64,
     completed_bytes: u64,
     total_pending_bytes: u64,
+    dedup_saved_bytes: u64,
+    dedup_saved_count: u64,
+    last_backup_at: Option<i64>,
+    last_run_failed_paths: HashSet<String>,
     transfer_started_at: Option<std::time::Instant>,
     selected_item: Option<MediaItemInfo>,
     mock_source_dir: Option<PathBuf>,
@@ -140,6 +148,7 @@ fn item_matches_filter(item: &MediaItemInfo, filter: FilterMode, query: &str) ->
         FilterMode::Pending => !is_aae && item.status == FileStatus::Pending,
         FilterMode::BackedUp => !is_aae && item.status == FileStatus::BackedUp,
         FilterMode::Archived => !is_aae && item.status == FileStatus::Archived,
+        FilterMode::Failed => item.status == FileStatus::Failed,
         FilterMode::Aae => is_aae,
     };
     if !status_ok {
@@ -171,6 +180,10 @@ impl DeviceSession {
             progress_fraction: 0.0,
             completed_bytes: 0,
             total_pending_bytes: 0,
+            dedup_saved_bytes: 0,
+            dedup_saved_count: 0,
+            last_backup_at: None,
+            last_run_failed_paths: HashSet::new(),
             transfer_started_at: None,
             selected_item: None,
             mock_source_dir,
@@ -191,6 +204,7 @@ impl DeviceSession {
     }
 
     fn start_backup(&mut self, cfg: &DeviceConfig, only_remote_paths: Option<Vec<String>>) {
+        self.last_run_failed_paths.clear();
         self.is_running = true;
         self.is_verifying = false;
         self.completed_bytes = 0;
@@ -208,6 +222,42 @@ impl DeviceSession {
                 include_aae: cfg.include_aae,
                 mock_source_dir: self.mock_source_dir.clone(),
                 only_remote_paths,
+                date_prefix: cfg.date_prefix,
+                organize_by_month: cfg.organize_by_month,
+            });
+        }
+    }
+
+    fn free_phone_space(&mut self, cfg: &DeviceConfig, remote_paths: Vec<String>) {
+        if remote_paths.is_empty() {
+            return;
+        }
+        self.is_running = true;
+        self.is_verifying = false;
+        self.progress_fraction = 0.0;
+        self.status_line = format!("Verifying backups and freeing space on {}...", self.device.name);
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::DeleteFromDevice {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                remote_paths,
+                mock_source_dir: self.mock_source_dir.clone(),
+            });
+        }
+    }
+
+    fn migrate_layout(&mut self, cfg: &DeviceConfig) {
+        self.is_running = true;
+        self.status_line = if cfg.organize_by_month {
+            "Organizing existing files into YYYY/MM/...".into()
+        } else {
+            "Migrating files to Flat layout...".into()
+        };
+        if let Some(w) = &mut self.worker {
+            w.send(&WorkerCommand::MigrateLayout {
+                udid: self.device.udid.clone(),
+                backup_dir: cfg.backup_dir.clone(),
+                organize_by_month: cfg.organize_by_month,
                 date_prefix: cfg.date_prefix,
             });
         }
@@ -250,6 +300,7 @@ impl DeviceSession {
                 include_videos: cfg.include_videos,
                 include_aae: cfg.include_aae,
                 date_prefix: cfg.date_prefix,
+                organize_by_month: cfg.organize_by_month,
             });
         }
     }
@@ -274,6 +325,7 @@ struct AppState {
     configs: HashMap<String, DeviceConfig>,
     sessions: HashMap<String, DeviceSession>,
     selected_udid: Option<String>,
+    allow_wifi: bool,
     demo_mode: bool,
 }
 
@@ -317,10 +369,13 @@ fn lock_folder(dir: &Path, udid: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn list_usb_devices() -> Vec<ConnectedDevice> {
-    Command::new(worker_binary())
-        .arg("--list-devices")
-        .output()
+fn list_usb_devices(allow_wifi: bool) -> Vec<ConnectedDevice> {
+    let mut cmd = Command::new(worker_binary());
+    cmd.arg("--list-devices");
+    if allow_wifi {
+        cmd.arg("--allow-wifi");
+    }
+    cmd.output()
         .ok()
         .and_then(|o| serde_json::from_slice(&o.stdout).ok())
         .unwrap_or_default()
@@ -357,12 +412,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             device_id: 1,
             name: "Vasu's iPhone 16 Pro".into(),
             device_class: "iPhone".into(),
+            connection: "usb".into(),
         };
         let d2 = ConnectedDevice {
             udid: "00008130-009F8E7D6C5B0002".into(),
             device_id: 2,
             name: "Vasu's iPad 8".into(),
             device_class: "iPad".into(),
+            connection: "usb".into(),
         };
         let cfg = DeviceConfig::with_dir(dst);
         let mut s1 = DeviceSession::new(d1.clone(), Some(base.join("iphone_dcim")));
@@ -378,6 +435,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         configs,
         sessions,
         selected_udid,
+        allow_wifi: false,
         demo_mode,
     }));
 
@@ -423,6 +481,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .label("Back Up Selected")
         .visible(false)
         .build();
+    let retry_failed_btn = gtk4::Button::builder()
+        .label("Retry Failed")
+        .visible(false)
+        .build();
+    let free_phone_btn = gtk4::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .tooltip_text("Free Up Verified Originals from Phone")
+        .build();
     let backup_btn = gtk4::Button::builder()
         .label("Start Backup")
         .css_classes(["suggested-action"])
@@ -433,9 +499,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     header.set_title_widget(Some(&title_widget));
     header.pack_end(&backup_btn);
     header.pack_end(&backup_sel_btn);
+    header.pack_end(&retry_failed_btn);
     header.pack_end(&scan_btn);
     header.pack_end(&verify_btn);
     header.pack_end(&import_btn);
+    header.pack_end(&free_phone_btn);
 
     // Filter + Layout bar
     let status_label = gtk4::Label::builder()
@@ -456,12 +524,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     f_done.set_group(Some(&f_all));
     let f_arch = gtk4::ToggleButton::with_label("On Disk Only");
     f_arch.set_group(Some(&f_all));
+    let f_fail = gtk4::ToggleButton::with_label("Failed");
+    f_fail.set_group(Some(&f_all));
     let f_aae = gtk4::ToggleButton::with_label(".AAE");
     f_aae.set_group(Some(&f_all));
     filter_box.append(&f_all);
     filter_box.append(&f_pend);
     filter_box.append(&f_done);
     filter_box.append(&f_arch);
+    filter_box.append(&f_fail);
     filter_box.append(&f_aae);
 
     let layout_box = gtk4::Box::builder()
@@ -683,6 +754,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let import_btn = import_btn.clone();
         let verify_btn = verify_btn.clone();
         let scan_btn = scan_btn.clone();
+        let free_phone_btn = free_phone_btn.clone();
+        let retry_failed_btn = retry_failed_btn.clone();
         let backup_btn = backup_btn.clone();
         let no_folder_page = no_folder_page.clone();
         let stack = stack.clone();
@@ -704,8 +777,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 } else {
                     "phone-symbolic"
                 };
+                let title = if dev.connection.eq_ignore_ascii_case("wifi") {
+                    format!("{} (Wi-Fi)", dev.name)
+                } else {
+                    dev.name.clone()
+                };
                 let row = adw::ActionRow::builder()
-                    .title(&dev.name)
+                    .title(&title)
                     .subtitle(&dev.udid)
                     .build();
                 row.add_prefix(&gtk4::Image::from_icon_name(icon_name));
@@ -716,6 +794,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 import_btn.set_sensitive(false);
                 verify_btn.set_sensitive(false);
                 scan_btn.set_sensitive(false);
+                free_phone_btn.set_sensitive(false);
+                retry_failed_btn.set_visible(false);
                 backup_btn.set_sensitive(false);
                 stack.set_visible_child_name("empty");
                 return;
@@ -724,6 +804,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 import_btn.set_sensitive(false);
                 verify_btn.set_sensitive(false);
                 scan_btn.set_sensitive(false);
+                free_phone_btn.set_sensitive(false);
+                retry_failed_btn.set_visible(false);
                 backup_btn.set_sensitive(false);
                 stack.set_visible_child_name("empty");
                 return;
@@ -733,6 +815,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             import_btn.set_sensitive(has_folder);
             verify_btn.set_sensitive(has_folder);
             scan_btn.set_sensitive(has_folder);
+            free_phone_btn.set_sensitive(has_folder && !sess.is_running);
+            let failed_cnt = sess.items.iter().filter(|i| i.status == FileStatus::Failed).count();
+            retry_failed_btn.set_visible(has_folder && failed_cnt > 0 && !sess.is_running);
+            if failed_cnt > 0 {
+                retry_failed_btn.set_label(&format!("Retry Failed ({failed_cnt})"));
+            }
             backup_btn.set_sensitive(has_folder);
 
             if !has_folder {
@@ -1026,6 +1114,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         (&f_pend, FilterMode::Pending),
         (&f_done, FilterMode::BackedUp),
         (&f_arch, FilterMode::Archived),
+        (&f_fail, FilterMode::Failed),
         (&f_aae, FilterMode::Aae),
     ] {
         let st = Rc::clone(&state);
@@ -1200,6 +1289,82 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         });
     }
 
+    // Wire Retry Failed + Free Up Phone Space
+    {
+        let st = Rc::clone(&state);
+        retry_failed_btn.connect_clicked(move |_| {
+            let mut st = st.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                let failed: Vec<String> = sess
+                    .items
+                    .iter()
+                    .filter(|i| i.status == FileStatus::Failed)
+                    .map(|i| i.remote_path.clone())
+                    .collect();
+                if !failed.is_empty() {
+                    sess.start_backup(&cfg, Some(failed));
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        free_phone_btn.connect_clicked(move |_| {
+            let st_r = st.borrow();
+            let Some(udid) = st_r.selected_udid.clone() else {
+                return;
+            };
+            let Some(sess) = st_r.sessions.get(&udid) else {
+                return;
+            };
+            let targets: Vec<String> = sess
+                .items
+                .iter()
+                .filter(|i| i.status == FileStatus::BackedUp && !i.file_name.to_ascii_lowercase().ends_with(".aae"))
+                .map(|i| i.remote_path.clone())
+                .collect();
+            let total_bytes: u64 = sess
+                .items
+                .iter()
+                .filter(|i| i.status == FileStatus::BackedUp && !i.file_name.to_ascii_lowercase().ends_with(".aae"))
+                .map(|i| i.size)
+                .sum();
+            let dev_name = sess.device.name.clone();
+            drop(st_r);
+            if targets.is_empty() {
+                return;
+            }
+            let dialog = adw::AlertDialog::builder()
+                .heading(format!("Free space on {dev_name}?"))
+                .body(format!(
+                    "Verify local BLAKE3 hashes for {} backed-up items ({:.1} MB), then delete originals from your device? Local backups stay untouched.",
+                    targets.len(),
+                    total_bytes as f64 / (1024.0 * 1024.0)
+                ))
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("free", "Free Space");
+            dialog.set_response_appearance("free", adw::ResponseAppearance::Destructive);
+            let st_cb = Rc::clone(&st);
+            dialog.connect_response(None, move |_, resp| {
+                if resp == "free" {
+                    let mut st = st_cb.borrow_mut();
+                    if let Some(cfg) = st.configs.get(&udid).cloned()
+                        && let Some(sess) = st.sessions.get_mut(&udid)
+                    {
+                        sess.free_phone_space(&cfg, targets.clone());
+                    }
+                }
+            });
+            dialog.present(Some(&win));
+        });
+    }
+
     // Wire Settings dialog (all options matching macOS)
     {
         let st = Rc::clone(&state);
@@ -1209,12 +1374,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         });
     }
 
-    // Periodic worker event drain + non-blocking background USB polling (every 2.5s)
+    // Periodic worker event drain + non-blocking background USB/Wi-Fi polling (every 2.5s)
     let (usb_tx, usb_rx) = mpsc::channel::<Vec<ConnectedDevice>>();
+    let allow_wifi_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(state.borrow().allow_wifi));
+    let allow_wifi_thread = std::sync::Arc::clone(&allow_wifi_flag);
     if !state.borrow().demo_mode {
         std::thread::spawn(move || {
             loop {
-                let devs = list_usb_devices();
+                let wifi = allow_wifi_thread.load(std::sync::atomic::Ordering::Relaxed);
+                let devs = list_usb_devices(wifi);
                 if usb_tx.send(devs).is_err() {
                     break;
                 }
@@ -1228,6 +1396,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let mut changed = false;
         {
             let mut st = state.borrow_mut();
+            allow_wifi_flag.store(st.allow_wifi, std::sync::atomic::Ordering::Relaxed);
             while let Ok(devs) = usb_rx.try_recv() {
                 if !st.demo_mode && st.devices.is_empty() && !devs.is_empty() {
                     st.devices = devs.clone();
@@ -1274,11 +1443,24 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             archived_files,
                             total_pending_bytes,
                             free_space_bytes,
-                            items,
+                            dedup_saved_bytes,
+                            dedup_saved_count,
+                            last_backup_at,
+                            mut items,
                             ..
                         } => {
+                            for it in &mut items {
+                                if it.status == FileStatus::Pending
+                                    && sess.last_run_failed_paths.contains(&it.remote_path)
+                                {
+                                    it.status = FileStatus::Failed;
+                                }
+                            }
                             sess.items = items;
                             sess.total_pending_bytes = total_pending_bytes;
+                            sess.dedup_saved_bytes = dedup_saved_bytes;
+                            sess.dedup_saved_count = dedup_saved_count;
+                            sess.last_backup_at = last_backup_at;
                             let free_str = free_space_bytes
                                 .map(|b| format!(" • {:.1} GB free", b as f64 / (1024.0 * 1024.0 * 1024.0)))
                                 .unwrap_or_default();
@@ -1324,10 +1506,17 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             dest_name,
                             ..
                         } => {
+                            sess.last_run_failed_paths.remove(&remote_path);
                             if let Some(it) = sess.items.iter_mut().find(|i| i.remote_path == remote_path) {
                                 sess.completed_bytes += it.size;
                                 it.status = FileStatus::BackedUp;
                                 it.dest_name = Some(dest_name);
+                            }
+                        }
+                        WorkerEvent::FileFailed { remote_path, .. } => {
+                            sess.last_run_failed_paths.insert(remote_path.clone());
+                            if let Some(it) = sess.items.iter_mut().find(|i| i.remote_path == remote_path) {
+                                it.status = FileStatus::Failed;
                             }
                         }
                         WorkerEvent::ThumbnailReady {
@@ -1371,6 +1560,28 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         }
                         WorkerEvent::DeletedFromDisk { .. } => {
                             sess.selected_item = None;
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
+                        }
+                        WorkerEvent::DeletedFromDevice {
+                            deleted_count,
+                            failed_count,
+                            freed_bytes,
+                            ..
+                        } => {
+                            sess.is_running = false;
+                            sess.status_line = format!(
+                                "Freed {:.1} MB on phone ({deleted_count} removed, {failed_count} skipped)",
+                                freed_bytes as f64 / (1024.0 * 1024.0)
+                            );
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
+                        }
+                        WorkerEvent::LayoutMigrated { moved_count, .. } => {
+                            sess.is_running = false;
+                            sess.status_line = format!("Migrated {moved_count} files safely");
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);
                             }
@@ -1522,6 +1733,10 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
             .title("Prefix Filenames with Date (YYYY-MM-DD_)")
             .active(cfg.date_prefix)
             .build();
+        let sw_month = adw::SwitchRow::builder()
+            .title("Organize New Backups by Month (YYYY/MM/)")
+            .active(cfg.organize_by_month)
+            .build();
 
         for (sw, field) in [
             (&sw_auto, "auto"),
@@ -1529,6 +1744,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
             (&sw_aae, "aae"),
             (&sw_prune, "prune"),
             (&sw_date, "date"),
+            (&sw_month, "month"),
         ] {
             let st_sw = Rc::clone(&state);
             let u_sw = udid.clone();
@@ -1543,6 +1759,7 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
                         "aae" => c.include_aae = val,
                         "prune" => c.prune_orphan_aae = val,
                         "date" => c.date_prefix = val,
+                        "month" => c.organize_by_month = val,
                         _ => {}
                     }
                     let snap = c.clone();
@@ -1556,11 +1773,32 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
             });
         }
 
+        let migrate_btn = gtk4::Button::with_label("Reorganize");
+        {
+            let st_m = Rc::clone(&state);
+            let u_m = udid.clone();
+            migrate_btn.connect_clicked(move |_| {
+                let mut st = st_m.borrow_mut();
+                if let Some(cfg) = st.configs.get(&u_m).cloned()
+                    && let Some(s) = st.sessions.get_mut(&u_m)
+                {
+                    s.migrate_layout(&cfg);
+                }
+            });
+        }
+        let migrate_row = adw::ActionRow::builder()
+            .title("Reorganize Existing Files")
+            .subtitle("Safely move existing backups on disk to match layout setting")
+            .build();
+        migrate_row.add_suffix(&migrate_btn);
+
         rules_group.add(&sw_auto);
         rules_group.add(&sw_vid);
         rules_group.add(&sw_aae);
         rules_group.add(&sw_prune);
         rules_group.add(&sw_date);
+        rules_group.add(&sw_month);
+        rules_group.add(&migrate_row);
 
         devices_page.add(&dest_group);
         devices_page.add(&rules_group);
@@ -1570,6 +1808,22 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
         .title("General")
         .icon_name("emblem-system-symbolic")
         .build();
+    let conn_group = adw::PreferencesGroup::builder()
+        .title("Connectivity")
+        .build();
+    let sw_wifi = adw::SwitchRow::builder()
+        .title("Allow Wi-Fi Sync (Experimental)")
+        .subtitle("Discovers paired iOS devices on your local Wi-Fi network")
+        .active(state.borrow().allow_wifi)
+        .build();
+    {
+        let st_w = Rc::clone(&state);
+        sw_wifi.connect_active_notify(move |row| {
+            st_w.borrow_mut().allow_wifi = row.is_active();
+        });
+    }
+    conn_group.add(&sw_wifi);
+    general_page.add(&conn_group);
     let safety_group = adw::PreferencesGroup::builder()
         .title("Safety & Deduplication")
         .build();

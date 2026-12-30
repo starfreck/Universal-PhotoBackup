@@ -6,6 +6,16 @@ use rusqlite::{Connection, params};
 use crate::BackupError;
 use crate::lock::INDEX_DB_NAME;
 
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Summary metrics persisted in `.iphone-backup/index.db`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackupSummaryStats {
+    pub dedup_saved_bytes: u64,
+    pub dedup_saved_count: u64,
+    pub last_backup_at: Option<i64>,
+}
+
 /// Record of a file already backed up into the folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFile {
@@ -32,29 +42,69 @@ pub struct BackupIndex {
 }
 
 impl BackupIndex {
-    /// Opens or initializes `index.db` in `DELETE` journal mode for exFAT/SMB portability.
+    /// Opens or initializes `index.db` in `DELETE` journal mode for exFAT/SMB portability,
+    /// backing up pre-migration databases before applying additive schema upgrades.
     pub fn open(meta_dir: &Path) -> Result<Self, BackupError> {
         let db_path = meta_dir.join(INDEX_DB_NAME);
-        let conn = Connection::open(db_path)?;
+        let existed = db_path.exists() && db_path.metadata().is_ok_and(|m| m.len() > 0);
+        let conn = Connection::open(&db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=DELETE;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;
-             CREATE TABLE IF NOT EXISTS backed_up_files (
-                 remote_path  TEXT PRIMARY KEY,
-                 file_size    INTEGER NOT NULL,
-                 mtime_secs   INTEGER NOT NULL,
-                 blake3_hex   TEXT NOT NULL,
-                 dest_name    TEXT NOT NULL,
-                 backed_up_at INTEGER NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_backed_up_hash ON backed_up_files(blake3_hex);
-             CREATE TABLE IF NOT EXISTS dcim_dir_cache (
-                 dir_path    TEXT PRIMARY KEY,
-                 mtime_secs  INTEGER NOT NULL,
-                 entry_count INTEGER NOT NULL
-             );",
+             PRAGMA busy_timeout=5000;",
         )?;
+
+        let current_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if existed && current_ver < CURRENT_SCHEMA_VERSION {
+            let bak_path = meta_dir.join(format!("index.db.bak-v{current_ver}"));
+            if !bak_path.exists() {
+                let _ = std::fs::copy(&db_path, &bak_path);
+            }
+        }
+
+        if current_ver < 1 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS backed_up_files (
+                     remote_path  TEXT PRIMARY KEY,
+                     file_size    INTEGER NOT NULL,
+                     mtime_secs   INTEGER NOT NULL,
+                     blake3_hex   TEXT NOT NULL,
+                     dest_name    TEXT NOT NULL,
+                     backed_up_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_backed_up_hash ON backed_up_files(blake3_hex);
+                 CREATE TABLE IF NOT EXISTS dcim_dir_cache (
+                     dir_path    TEXT PRIMARY KEY,
+                     mtime_secs  INTEGER NOT NULL,
+                     entry_count INTEGER NOT NULL
+                 );",
+            )?;
+        }
+
+        if current_ver < 2 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS backup_stats (
+                     key       TEXT PRIMARY KEY,
+                     value_int INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS backup_runs (
+                     id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                     started_at   INTEGER NOT NULL,
+                     finished_at  INTEGER NOT NULL,
+                     copied_count INTEGER NOT NULL,
+                     skipped_count INTEGER NOT NULL,
+                     failed_count INTEGER NOT NULL,
+                     bytes_copied INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO backup_stats(key, value_int)
+                 SELECT 'last_backup_at', COALESCE(MAX(backed_up_at), 0) FROM backed_up_files;",
+            )?;
+        }
+
+        if current_ver != CURRENT_SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
+        }
+
         Ok(Self { conn })
     }
 
@@ -173,6 +223,94 @@ impl BackupIndex {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Updates `dest_name` paths after safe layout migration.
+    pub fn update_dest_names(&mut self, updates: &[(String, String)]) -> Result<(), BackupError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE backed_up_files SET dest_name = ?1 WHERE remote_path = ?2")?;
+            for (remote_path, dest_name) in updates {
+                stmt.execute(params![dest_name, remote_path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Accumulates deduplicated file count and bytes saved.
+    pub fn record_dedup_savings(&mut self, count: u64, bytes: u64) -> Result<(), BackupError> {
+        if count == 0 && bytes == 0 {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO backup_stats(key, value_int) VALUES('dedup_saved_count', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_int = value_int + excluded.value_int",
+            params![count as i64],
+        )?;
+        tx.execute(
+            "INSERT INTO backup_stats(key, value_int) VALUES('dedup_saved_bytes', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_int = value_int + excluded.value_int",
+            params![bytes as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records a finished backup run and updates `last_backup_at`.
+    pub fn record_backup_run(
+        &mut self,
+        started_at: i64,
+        finished_at: i64,
+        copied: usize,
+        skipped: usize,
+        failed: usize,
+        bytes_copied: u64,
+    ) -> Result<(), BackupError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO backup_runs(started_at, finished_at, copied_count, skipped_count, failed_count, bytes_copied)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                started_at,
+                finished_at,
+                copied as i64,
+                skipped as i64,
+                failed as i64,
+                bytes_copied as i64,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO backup_stats(key, value_int) VALUES('last_backup_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_int = MAX(value_int, excluded.value_int)",
+            params![finished_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads persisted summary metrics (`dedup_saved_bytes`, `dedup_saved_count`, `last_backup_at`).
+    pub fn load_summary_stats(&self) -> Result<BackupSummaryStats, BackupError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value_int FROM backup_stats")?;
+        let mut stats = BackupSummaryStats::default();
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (key, val) = row?;
+            match key.as_str() {
+                "dedup_saved_bytes" => stats.dedup_saved_bytes = val.max(0) as u64,
+                "dedup_saved_count" => stats.dedup_saved_count = val.max(0) as u64,
+                "last_backup_at" if val > 0 => stats.last_backup_at = Some(val),
+                _ => {}
+            }
+        }
+        Ok(stats)
     }
 
     /// Removes entries (e.g. missing or corrupted files) so the next scan marks them Pending.

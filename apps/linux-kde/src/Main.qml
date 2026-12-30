@@ -38,7 +38,7 @@ Kirigami.ApplicationWindow {
             model: bridge.devices
             delegate: Controls.ItemDelegate {
                 width: parent.width
-                text: modelData.name
+                text: modelData.connection === "wifi" ? (modelData.name + " (Wi-Fi)") : modelData.name
                 icon.name: modelData.device_class === "iPad" ? "tablet" : "smartphone"
                 onClicked: bridge.selectDevice(modelData.udid)
             }
@@ -51,6 +51,18 @@ Kirigami.ApplicationWindow {
             Kirigami.Action { text: "Import"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0; onTriggered: importDialog.open() },
             Kirigami.Action { text: "Verify"; icon.name: "security-high"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.verify() },
             Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.scan() },
+            Kirigami.Action {
+                text: "Retry Failed (" + bridge.failedCount + ")"
+                icon.name: "view-refresh"
+                visible: bridge.failedCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
+                onTriggered: bridge.retryFailed()
+            },
+            Kirigami.Action {
+                text: "Free Phone Space"
+                icon.name: "edit-delete"
+                visible: bridge.backedUpCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
+                onTriggered: freeSpaceDialog.open()
+            },
             Kirigami.Action {
                 text: "Back Up Selected (" + root.selectedCount + ")"
                 icon.name: "emblem-ok"
@@ -97,6 +109,7 @@ Kirigami.ApplicationWindow {
                         { text: "Pending", val: "pending" },
                         { text: "Backed Up", val: "backed_up" },
                         { text: "On Disk Only", val: "archived" },
+                        { text: "Failed", val: "failed" },
                         { text: ".AAE", val: "aae" }
                     ]
                     textRole: "text"
@@ -263,6 +276,19 @@ Kirigami.ApplicationWindow {
             Controls.Switch { Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
             Controls.Switch { Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
             Controls.Switch { Kirigami.FormData.label: "Date Prefix (YYYY-MM-DD_):"; checked: bridge.datePrefix; onToggled: bridge.datePrefix = checked }
+            Controls.Switch { Kirigami.FormData.label: "Organize by Month (YYYY/MM/):"; checked: bridge.organizeByMonth; onToggled: bridge.organizeByMonth = checked }
+            Controls.Button {
+                Kirigami.FormData.label: "Existing Files:"
+                text: "Reorganize Existing Files"
+                enabled: bridge.backupDir.length > 0
+                onClicked: bridge.migrateLayout()
+            }
+            Controls.Switch { Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
+            Controls.Label {
+                Kirigami.FormData.label: "Summary:"
+                text: bridge.summaryLine.length ? bridge.summaryLine : "No duplicate savings recorded yet"
+                opacity: 0.75
+            }
             Controls.Label {
                 Kirigami.FormData.label: "iPhone Tip:"
                 text: "Settings → Photos → Transfer to Mac or PC → Keep Originals"
@@ -295,5 +321,18 @@ Kirigami.ApplicationWindow {
     FolderDialog {
         id: importDialog
         onAccepted: bridge.importFolder(selectedFolder)
+    }
+
+    Controls.Dialog {
+        id: freeSpaceDialog
+        title: "Free space on " + bridge.activeDeviceName + "?"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        modal: true
+        anchors.centerIn: parent
+        Controls.Label {
+            text: "Verifies local BLAKE3 hashes for " + bridge.backedUpCount + " backed-up items, then removes originals from your device. Local backups stay untouched."
+            wrapMode: Text.WordWrap
+        }
+        onAccepted: bridge.freePhoneSpace()
     }
 }

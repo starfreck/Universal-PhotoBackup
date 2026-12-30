@@ -22,6 +22,7 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
     let deviceId: UInt32
     let name: String
     let deviceClass: String
+    let connection: String
 
     var id: String { udid }
 
@@ -33,11 +34,18 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
         }
     }
 
-    init(udid: String, deviceId: UInt32, name: String, deviceClass: String = "iPhone") {
+    init(
+        udid: String,
+        deviceId: UInt32,
+        name: String,
+        deviceClass: String = "iPhone",
+        connection: String = "usb"
+    ) {
         self.udid = udid
         self.deviceId = deviceId
         self.name = name
         self.deviceClass = deviceClass
+        self.connection = connection
     }
 
     init(from decoder: Decoder) throws {
@@ -46,6 +54,7 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
         self.deviceId = try c.decode(UInt32.self, forKey: .deviceId)
         self.name = try c.decode(String.self, forKey: .name)
         self.deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass) ?? "iPhone"
+        self.connection = try c.decodeIfPresent(String.self, forKey: .connection) ?? "usb"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -53,6 +62,7 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
         case deviceId = "device_id"
         case name
         case deviceClass = "device_class"
+        case connection
     }
 }
 
@@ -84,6 +94,7 @@ struct DeviceConfig: Codable, Hashable {
     var includeAae: Bool = false
     var pruneOrphanAae: Bool = true
     var datePrefix: Bool = false
+    var organizeByMonth: Bool = false
 
     init(
         backupDir: String,
@@ -91,7 +102,8 @@ struct DeviceConfig: Codable, Hashable {
         includeVideos: Bool = true,
         includeAae: Bool = false,
         pruneOrphanAae: Bool = true,
-        datePrefix: Bool = false
+        datePrefix: Bool = false,
+        organizeByMonth: Bool = false
     ) {
         self.backupDir = backupDir
         self.autoBackup = autoBackup
@@ -99,6 +111,7 @@ struct DeviceConfig: Codable, Hashable {
         self.includeAae = includeAae
         self.pruneOrphanAae = pruneOrphanAae
         self.datePrefix = datePrefix
+        self.organizeByMonth = organizeByMonth
     }
 
     init(from decoder: Decoder) throws {
@@ -109,6 +122,7 @@ struct DeviceConfig: Codable, Hashable {
         self.includeAae = try c.decodeIfPresent(Bool.self, forKey: .includeAae) ?? false
         self.pruneOrphanAae = try c.decodeIfPresent(Bool.self, forKey: .pruneOrphanAae) ?? true
         self.datePrefix = try c.decodeIfPresent(Bool.self, forKey: .datePrefix) ?? false
+        self.organizeByMonth = try c.decodeIfPresent(Bool.self, forKey: .organizeByMonth) ?? false
     }
 
     enum CodingKeys: String, CodingKey {
@@ -118,6 +132,7 @@ struct DeviceConfig: Codable, Hashable {
         case includeAae = "include_aae"
         case pruneOrphanAae = "prune_orphan_aae"
         case datePrefix = "date_prefix"
+        case organizeByMonth = "organize_by_month"
     }
 }
 
@@ -126,6 +141,7 @@ enum FilterMode: String, CaseIterable, Identifiable {
     case pending = "Pending"
     case backedUp = "Backed Up"
     case archived = "On Disk Only"
+    case failed = "Failed"
     case aae = ".AAE"
 
     var id: String { rawValue }
@@ -224,7 +240,11 @@ final class DeviceSession: ObservableObject {
     @Published var selectedIds: Set<String> = []
     @Published var inspectorImage: NSImage?
     @Published var freeSpaceBytes: UInt64?
+    @Published var dedupSavedBytes: UInt64 = 0
+    @Published var dedupSavedCount: UInt64 = 0
+    @Published var lastBackupAt: Date?
     @Published var showDeleteConfirm = false
+    @Published var showFreePhoneConfirm = false
 
     var mockSourceDir: String?
     private var worker: WorkerClient?
@@ -233,6 +253,7 @@ final class DeviceSession: ObservableObject {
     private var inspectorLoadTask: Task<Void, Never>?
     private var inspectorLoadKey: String?
     private var requestedThumbs: Set<String> = []
+    private var lastRunFailedPaths: Set<String> = []
     private var pendingThumbBatch: [MediaItemInfo] = []
     private var thumbFlushTask: Task<Void, Never>?
     private var transferStartedAt: Date?
@@ -268,6 +289,7 @@ final class DeviceSession: ObservableObject {
 
     func startBackup(cfg: DeviceConfig, onlyRemotePaths: [String]? = nil) {
         lastConfig = cfg
+        lastRunFailedPaths.removeAll()
         isRunning = true
         isVerifying = false
         completedBytes = 0
@@ -275,7 +297,7 @@ final class DeviceSession: ObservableObject {
         transferStartedAt = Date()
         if let only = onlyRemotePaths, !only.isEmpty {
             let set = Set(only)
-            totalPendingBytes = items.filter { set.contains($0.remotePath) && $0.status == .pending }.reduce(0) { $0 + $1.size }
+            totalPendingBytes = items.filter { set.contains($0.remotePath) && ($0.status == .pending || $0.status == .failed) }.reduce(0) { $0 + $1.size }
             statusLine = "Backing up \(only.count) selected item(s)..."
         } else {
             statusLine = "Backing up pending raw photos..."
@@ -287,12 +309,49 @@ final class DeviceSession: ObservableObject {
             "include_videos": cfg.includeVideos,
             "include_aae": cfg.includeAae,
             "date_prefix": cfg.datePrefix,
+            "organize_by_month": cfg.organizeByMonth,
         ]
         if let onlyRemotePaths, !onlyRemotePaths.isEmpty {
             cmd["only_remote_paths"] = onlyRemotePaths
         }
         if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
         worker?.send(cmd)
+    }
+
+    func retryFailed(cfg: DeviceConfig) {
+        let failed = items.filter { $0.status == .failed }.map(\.remotePath)
+        guard !failed.isEmpty else { return }
+        startBackup(cfg: cfg, onlyRemotePaths: failed)
+    }
+
+    func freeUpPhoneSpace(cfg: DeviceConfig, remotePaths: [String]) {
+        guard !remotePaths.isEmpty else { return }
+        lastConfig = cfg
+        isRunning = true
+        isVerifying = false
+        progressValue = 0
+        statusLine = "Verifying backups and freeing space on \(device.name)..."
+        var cmd: [String: Any] = [
+            "type": "delete_from_device",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "remote_paths": remotePaths,
+        ]
+        if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
+        worker?.send(cmd)
+    }
+
+    func migrateLayout(cfg: DeviceConfig) {
+        lastConfig = cfg
+        isRunning = true
+        statusLine = cfg.organizeByMonth ? "Organizing existing files into YYYY/MM..." : "Migrating files to Flat layout..."
+        worker?.send([
+            "type": "migrate_layout",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "organize_by_month": cfg.organizeByMonth,
+            "date_prefix": cfg.datePrefix,
+        ])
     }
 
     func cancel() {
@@ -331,6 +390,7 @@ final class DeviceSession: ObservableObject {
             "include_videos": cfg.includeVideos,
             "include_aae": cfg.includeAae,
             "date_prefix": cfg.datePrefix,
+            "organize_by_month": cfg.organizeByMonth,
         ])
     }
 
@@ -447,7 +507,10 @@ final class DeviceSession: ObservableObject {
         switch type {
         case "scan_complete":
             if let data = try? JSONSerialization.data(withJSONObject: event["items"] ?? []),
-               let decoded = try? JSONDecoder().decode([MediaItemInfo].self, from: data) {
+               var decoded = try? JSONDecoder().decode([MediaItemInfo].self, from: data) {
+                for i in decoded.indices where lastRunFailedPaths.contains(decoded[i].remotePath) && decoded[i].status == .pending {
+                    decoded[i].status = .failed
+                }
                 self.items = decoded
             }
             let total = event["total_files"] as? Int ?? 0
@@ -456,6 +519,11 @@ final class DeviceSession: ObservableObject {
             let archived = event["archived_files"] as? Int ?? 0
             self.totalPendingBytes = (event["total_pending_bytes"] as? NSNumber)?.uint64Value ?? 0
             self.freeSpaceBytes = (event["free_space_bytes"] as? NSNumber)?.uint64Value
+            self.dedupSavedBytes = (event["dedup_saved_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.dedupSavedCount = (event["dedup_saved_count"] as? NSNumber)?.uint64Value ?? 0
+            if let ts = (event["last_backup_at"] as? NSNumber)?.doubleValue, ts > 0 {
+                self.lastBackupAt = Date(timeIntervalSince1970: ts)
+            }
             let freeStr = freeSpaceBytes.map { " • \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)) free" } ?? ""
             self.statusLine = "\(total) items • \(backed) on phone • \(archived) on disk only • \(pending) pending\(freeStr)"
         case "file_progress":
@@ -490,6 +558,7 @@ final class DeviceSession: ObservableObject {
         case "file_completed":
             if let rp = event["remote_path"] as? String,
                let dn = event["dest_name"] as? String {
+                lastRunFailedPaths.remove(rp)
                 if let idx = items.firstIndex(where: { $0.remotePath == rp }) {
                     completedBytes += items[idx].size
                     items[idx].status = .backedUp
@@ -498,6 +567,13 @@ final class DeviceSession: ObservableObject {
                     completedBytes += currentFileSize
                 }
                 currentFileSize = 0
+            }
+        case "file_failed":
+            if let rp = event["remote_path"] as? String {
+                lastRunFailedPaths.insert(rp)
+                if let idx = items.firstIndex(where: { $0.remotePath == rp }) {
+                    items[idx].status = .failed
+                }
             }
         case "thumbnail_ready":
             if let rp = event["remote_path"] as? String,
@@ -537,6 +613,20 @@ final class DeviceSession: ObservableObject {
             selectedItem = nil
             statusLine = "Deleted from disk"
             if let cfg = lastConfig { scan(cfg: cfg) }
+        case "deleted_from_device":
+            isRunning = false
+            progressValue = 1.0
+            let deleted = event["deleted_count"] as? Int ?? 0
+            let failed = event["failed_count"] as? Int ?? 0
+            let freed = (event["freed_bytes"] as? NSNumber)?.int64Value ?? 0
+            let freedStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            statusLine = "Freed \(freedStr) on phone (\(deleted) removed, \(failed) skipped)"
+            if let cfg = lastConfig { scan(cfg: cfg) }
+        case "layout_migrated":
+            isRunning = false
+            let moved = event["moved_count"] as? Int ?? 0
+            statusLine = "Migrated \(moved) files safely"
+            if let cfg = lastConfig { scan(cfg: cfg) }
         case "error":
             isRunning = false
             statusLine = "Error: \(event["message"] as? String ?? "unknown")"
@@ -554,6 +644,11 @@ final class AppStore: ObservableObject {
     @Published var selectedDeviceId: String?
     @Published var settingsDeviceId: String?
     @Published var alertMessage: String?
+    @Published var allowWifi: Bool = UserDefaults.standard.bool(forKey: "allow_wifi") {
+        didSet {
+            UserDefaults.standard.set(allowWifi, forKey: "allow_wifi")
+        }
+    }
 
     let demoMode: Bool
     let workerURL: URL
@@ -621,10 +716,11 @@ final class AppStore: ObservableObject {
 
     private func pollDevicesLoop() async {
         while true {
+            let wifi = self.allowWifi
             let list = await Task.detached(priority: .utility) { [workerURL] () -> [ConnectedDevice] in
                 let proc = Process()
                 proc.executableURL = workerURL
-                proc.arguments = ["--list-devices"]
+                proc.arguments = wifi ? ["--list-devices", "--allow-wifi"] : ["--list-devices"]
                 let pipe = Pipe()
                 proc.standardOutput = pipe
                 guard (try? proc.run()) != nil else { return [] }

@@ -44,6 +44,7 @@ fn worker_process_handles_scan_backup_verify_over_stdio_ipc() {
             mock_source_dir: Some(src_dir.path().to_path_buf()),
             only_remote_paths: None,
             date_prefix: false,
+            organize_by_month: false,
         },
         WorkerCommand::VerifyBackup {
             udid: udid.into(),

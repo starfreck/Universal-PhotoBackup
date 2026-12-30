@@ -26,9 +26,12 @@ pub enum WorkerCommand {
         /// Optional subset of remote paths to back up (selective backup).
         #[serde(default)]
         only_remote_paths: Option<Vec<String>>,
-        /// Prepend `YYYY-MM-DD_` capture date prefix while keeping flat folder layout.
+        /// Prepend `YYYY-MM-DD_` capture date prefix while keeping folder layout.
         #[serde(default)]
         date_prefix: bool,
+        /// Organize newly backed-up files into `YYYY/MM/` subfolders.
+        #[serde(default)]
+        organize_by_month: bool,
     },
     /// Generate cached JPEG thumbnails for the requested remote paths.
     GenerateThumbnails {
@@ -52,6 +55,14 @@ pub enum WorkerCommand {
         dest_name: String,
         remove_orphan_aae: bool,
     },
+    /// Delete backed-up originals from the connected iPhone after verifying local BLAKE3 integrity.
+    DeleteFromDevice {
+        udid: String,
+        backup_dir: PathBuf,
+        remote_paths: Vec<String>,
+        #[serde(default)]
+        mock_source_dir: Option<PathBuf>,
+    },
     /// Import manually backed-up photos from `source_dir` into `backup_dir` with BLAKE3 deduplication.
     ImportFolder {
         udid: String,
@@ -59,7 +70,18 @@ pub enum WorkerCommand {
         source_dir: PathBuf,
         include_videos: bool,
         include_aae: bool,
-        /// Prepend `YYYY-MM-DD_` capture date prefix while keeping flat folder layout.
+        /// Prepend `YYYY-MM-DD_` capture date prefix.
+        #[serde(default)]
+        date_prefix: bool,
+        /// Organize imported files into `YYYY/MM/` subfolders.
+        #[serde(default)]
+        organize_by_month: bool,
+    },
+    /// Safely migrate existing backed-up files on disk to `Flat` or `YYYY/MM/` layout.
+    MigrateLayout {
+        udid: String,
+        backup_dir: PathBuf,
+        organize_by_month: bool,
         #[serde(default)]
         date_prefix: bool,
     },
@@ -106,6 +128,12 @@ pub enum WorkerEvent {
         total_pending_bytes: u64,
         #[serde(default)]
         free_space_bytes: Option<u64>,
+        #[serde(default)]
+        dedup_saved_bytes: u64,
+        #[serde(default)]
+        dedup_saved_count: u64,
+        #[serde(default)]
+        last_backup_at: Option<i64>,
         items: Vec<MediaItemInfo>,
     },
     FileProgress {
@@ -120,6 +148,14 @@ pub enum WorkerEvent {
         remote_path: String,
         dest_name: String,
         blake3_hex: String,
+    },
+    FileFailed {
+        udid: String,
+        remote_path: String,
+        file_name: String,
+        size: u64,
+        mtime_secs: i64,
+        error: String,
     },
     ThumbnailReady {
         udid: String,
@@ -149,6 +185,16 @@ pub enum WorkerEvent {
         udid: String,
         remote_path: String,
         removed_aae_count: usize,
+    },
+    DeletedFromDevice {
+        udid: String,
+        deleted_count: usize,
+        failed_count: usize,
+        freed_bytes: u64,
+    },
+    LayoutMigrated {
+        udid: String,
+        moved_count: usize,
     },
     Error {
         udid: String,

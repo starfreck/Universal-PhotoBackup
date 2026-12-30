@@ -87,6 +87,25 @@ struct SettingsView: View {
                         Toggle("Include .AAE Edit Sidecars", isOn: binding(for: udid, keyPath: \.includeAae, rescan: true))
                         Toggle("Auto-Prune Orphan .AAE Files", isOn: binding(for: udid, keyPath: \.pruneOrphanAae))
                         Toggle("Prefix Filenames with Date (YYYY-MM-DD_)", isOn: binding(for: udid, keyPath: \.datePrefix))
+                        Toggle("Organize New Backups by Month (YYYY/MM/)", isOn: binding(for: udid, keyPath: \.organizeByMonth))
+                        if !cfg.backupDir.isEmpty {
+                            Button("Reorganize Existing Files to Match Layout") {
+                                store.sessions[udid]?.migrateLayout(cfg: cfg)
+                            }
+                        }
+                    }
+
+                    if let sess = store.sessions[udid] {
+                        Section("Backup Summary") {
+                            let photos = sess.items.filter { !$0.isAae && $0.fileName.lowercased().hasSuffix(".mov") == false && $0.fileName.lowercased().hasSuffix(".mp4") == false }.count
+                            let videos = sess.items.filter { $0.fileName.lowercased().hasSuffix(".mov") || $0.fileName.lowercased().hasSuffix(".mp4") }.count
+                            LabeledContent("Photos", value: "\(photos)")
+                            LabeledContent("Videos", value: "\(videos)")
+                            LabeledContent("Dedup Saved", value: "\(ByteCountFormatter.string(fromByteCount: Int64(sess.dedupSavedBytes), countStyle: .file)) (\(sess.dedupSavedCount) skipped)")
+                            if let last = sess.lastBackupAt {
+                                LabeledContent("Last Backup", value: last.formatted(date: .abbreviated, time: .shortened))
+                            }
+                        }
                     }
                 }
             }
@@ -105,6 +124,12 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+            Section("Connectivity") {
+                Toggle("Allow Wi-Fi Sync (Experimental)", isOn: $store.allowWifi)
+                Text("Discovers previously paired iOS devices on your local Wi-Fi network. USB cable is still preferred when plugged in.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Section("Safety & Deduplication") {
                 LabeledContent("Folder Lock", value: "1 Device = 1 Folder")

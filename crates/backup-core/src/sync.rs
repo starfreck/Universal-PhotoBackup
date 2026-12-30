@@ -91,15 +91,7 @@ pub fn available_disk_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-/// Formats `original` with an opt-in `YYYY-MM-DD_` capture date prefix in flat storage.
-pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
-    if original.len() >= 11
-        && original.as_bytes()[4] == b'-'
-        && original.as_bytes()[7] == b'-'
-        && original.as_bytes()[10] == b'_'
-    {
-        return original.to_string();
-    }
+fn civil_from_unix_secs(mtime_secs: i64) -> (i64, u8, u8) {
     let days = mtime_secs.div_euclid(86_400);
     // Howard Hinnant civil-from-days algorithm (Gregorian calendar).
     let z = days + 719_468;
@@ -112,25 +104,90 @@ pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m as u8, d as u8)
+}
+
+/// Formats `original` with an opt-in `YYYY-MM-DD_` capture date prefix in flat storage.
+pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
+    if original.len() >= 11
+        && original.as_bytes()[4] == b'-'
+        && original.as_bytes()[7] == b'-'
+        && original.as_bytes()[10] == b'_'
+    {
+        return original.to_string();
+    }
+    let (y, m, d) = civil_from_unix_secs(mtime_secs);
     format!("{y:04}-{m:02}-{d:02}_{original}")
 }
 
-/// Computes a non-colliding flat destination filename inside `backup_dir`.
+/// Formats desired relative destination path (`file` or `YYYY/MM/file`, plus optional date prefix).
+pub fn format_dest_rel_path(
+    mtime_secs: i64,
+    original: &str,
+    date_prefix: bool,
+    organize_by_month: bool,
+) -> String {
+    let base = if date_prefix {
+        format_date_prefix(mtime_secs, original)
+    } else {
+        original.to_string()
+    };
+    if organize_by_month && mtime_secs > 0 {
+        let (y, m, _) = civil_from_unix_secs(mtime_secs);
+        format!("{y:04}/{m:02}/{base}")
+    } else {
+        base
+    }
+}
+
+/// Appends a timestamped log line into `.iphone-backup/backup.log` (rotates above 5 MiB).
+pub fn append_backup_log(meta_dir: &Path, line: &str) {
+    use std::io::Write;
+    let log_path = meta_dir.join("backup.log");
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() > 5 * 1024 * 1024
+    {
+        let _ = std::fs::rename(&log_path, meta_dir.join("backup.log.1"));
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
+
+/// Computes a non-colliding relative destination path inside `backup_dir` (POSIX forward slashes).
 pub fn resolve_dest_filename(
     backup_dir: &Path,
     desired_name: &str,
     blake3_hex: &str,
     mtime_secs: i64,
 ) -> String {
-    if !backup_dir.join(desired_name).exists() {
-        return desired_name.to_string();
+    let normalized = desired_name.replace('\\', "/");
+    if !backup_dir.join(&normalized).exists() {
+        return normalized;
     }
 
-    let path = Path::new(desired_name);
+    let path = Path::new(&normalized);
+    let parent_prefix = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_default();
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&normalized);
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(desired_name);
+        .unwrap_or(base_name);
     let ext = path.extension().and_then(|e| e.to_str());
     let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
 
@@ -142,8 +199,8 @@ pub fn resolve_dest_filename(
             format!("{mtime_secs}_{short_hash}_{attempt}")
         };
         let candidate = match ext {
-            Some(e) => format!("{stem}_{suffix}.{e}"),
-            None => format!("{stem}_{suffix}"),
+            Some(e) => format!("{parent_prefix}{stem}_{suffix}.{e}"),
+            None => format!("{parent_prefix}{stem}_{suffix}"),
         };
         if !backup_dir.join(&candidate).exists() {
             return candidate;
@@ -162,15 +219,49 @@ pub async fn atomic_copy_and_hash<R, F, H>(
     desired_name: &str,
     mtime_secs: i64,
     find_existing_by_hash: H,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(String, String, u64), BackupError>
 where
     R: AsyncRead + Unpin,
     F: FnMut(u64),
     H: FnOnce(&str) -> Option<String>,
 {
+    let (dest, hex, written, _) = atomic_copy_and_hash_with_dedup(
+        reader,
+        backup_dir,
+        meta_dir,
+        udid,
+        desired_name,
+        mtime_secs,
+        find_existing_by_hash,
+        on_progress,
+    )
+    .await?;
+    Ok((dest, hex, written))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn atomic_copy_and_hash_with_dedup<R, F, H>(
+    reader: &mut R,
+    backup_dir: &Path,
+    meta_dir: &Path,
+    udid: &str,
+    desired_name: &str,
+    mtime_secs: i64,
+    find_existing_by_hash: H,
+    mut on_progress: F,
+) -> Result<(String, String, u64, bool), BackupError>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(u64),
+    H: FnOnce(&str) -> Option<String>,
+{
     let short_udid: String = udid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    let tmp_name = format!("tmp_{short_udid}_{desired_name}");
+    let flat_tmp_leaf = Path::new(desired_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmpfile");
+    let tmp_name = format!("tmp_{short_udid}_{flat_tmp_leaf}");
     let tmp_path = meta_dir.join(tmp_name);
 
     let result = async {
@@ -224,7 +315,7 @@ where
         {
             drop(tmp_file);
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Ok((existing_dest, blake3_hex, total_written));
+            return Ok((existing_dest, blake3_hex, total_written, true));
         }
 
         tmp_file.sync_all().await?;
@@ -237,9 +328,12 @@ where
 
         let dest_name = resolve_dest_filename(backup_dir, desired_name, &blake3_hex, mtime_secs);
         let dest_path = backup_dir.join(&dest_name);
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         tokio::fs::rename(&tmp_path, &dest_path).await?;
 
-        Ok::<_, BackupError>((dest_name, blake3_hex, total_written))
+        Ok::<_, BackupError>((dest_name, blake3_hex, total_written, false))
     }
     .await;
 
@@ -335,7 +429,7 @@ where
     run_backup_with_options(source, udid, backup_dir, filter, None, false, cancel, emit).await
 }
 
-/// Incremental flat backup with optional selective path filter and `YYYY-MM-DD_` prefix naming.
+/// Incremental flat/organized backup with optional selective path filter and `YYYY-MM-DD_` prefix.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_backup_with_options<S, E>(
     source: &S,
@@ -345,15 +439,52 @@ pub async fn run_backup_with_options<S, E>(
     only_remote_paths: Option<&HashSet<String>>,
     date_prefix: bool,
     cancel: Arc<AtomicBool>,
+    emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    S: MediaSource + ?Sized,
+    E: FnMut(WorkerEvent),
+{
+    run_backup_with_layout(
+        source,
+        udid,
+        backup_dir,
+        filter,
+        only_remote_paths,
+        date_prefix,
+        false,
+        cancel,
+        emit,
+    )
+    .await
+}
+
+/// Incremental backup with 2-stream read prefetch, optional `YYYY/MM/` layout, failure tracking,
+/// dedup savings tracking, and persistent `.iphone-backup/backup.log`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_backup_with_layout<S, E>(
+    source: &S,
+    udid: &str,
+    backup_dir: &Path,
+    filter: MediaFilter,
+    only_remote_paths: Option<&HashSet<String>>,
+    date_prefix: bool,
+    organize_by_month: bool,
+    cancel: Arc<AtomicBool>,
     mut emit: E,
 ) -> Result<(usize, usize, usize), BackupError>
 where
     S: MediaSource + ?Sized,
     E: FnMut(WorkerEvent),
 {
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let mut index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
+    let stats = index.load_summary_stats()?;
     let dir_cache = index.load_dir_cache()?;
     let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
     index.upsert_dir_cache(&updated_dirs)?;
@@ -393,6 +524,9 @@ where
         archived_files: 0,
         total_pending_bytes: pending_bytes,
         free_space_bytes,
+        dedup_saved_bytes: stats.dedup_saved_bytes,
+        dedup_saved_count: stats.dedup_saved_count,
+        last_backup_at: stats.last_backup_at,
         items: scan_items,
     });
     if let Some(free) = free_space_bytes
@@ -408,49 +542,70 @@ where
     let mut copied_count = 0usize;
     let mut skipped_count = 0usize;
     let mut failed_count = 0usize;
+    let mut total_bytes_copied = 0u64;
+    let mut dedup_count_run = 0u64;
+    let mut dedup_bytes_run = 0u64;
     let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
     let mut known_hashes: HashMap<String, String> = known
         .values()
         .map(|k| (k.blake3_hex.clone(), k.dest_name.clone()))
         .collect();
 
+    // Filter down to actionable items so the 1-ahead prefetch knows the exact next file.
+    let mut queue = Vec::new();
     for rf in remote_files {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
         if let Some(only) = only_remote_paths
             && !only.contains(&rf.remote_path)
         {
             continue;
         }
-
         if is_already_backed_up(&rf, &known, backup_dir).is_some() {
             skipped_count += 1;
             continue;
         }
+        queue.push(rf);
+    }
 
-        let mut reader = match source.open_reader(&rf.remote_path).await {
+    let mut prefetched_reader: Option<Result<crate::device::BoxedAsyncRead, BackupError>> = None;
+    for i in 0..queue.len() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let rf = &queue[i];
+        let reader_res = match prefetched_reader.take() {
+            Some(r) => r,
+            None => source.open_reader(&rf.remote_path).await,
+        };
+
+        let mut reader = match reader_res {
             Ok(r) => r,
             Err(err) => {
                 failed_count += 1;
+                let msg = format!("failed to open {}: {err}", rf.remote_path);
+                append_backup_log(&meta_dir, &msg);
+                emit(WorkerEvent::FileFailed {
+                    udid: udid.to_string(),
+                    remote_path: rf.remote_path.clone(),
+                    file_name: rf.file_name.clone(),
+                    size: rf.size,
+                    mtime_secs: rf.mtime_secs,
+                    error: msg.clone(),
+                });
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to open {}: {err}", rf.remote_path),
+                    message: msg,
                 });
                 continue;
             }
         };
 
         let remote_path_clone = rf.remote_path.clone();
-        let desired_name = if date_prefix {
-            format_date_prefix(rf.mtime_secs, &rf.file_name)
-        } else {
-            rf.file_name.clone()
-        };
+        let desired_name =
+            format_dest_rel_path(rf.mtime_secs, &rf.file_name, date_prefix, organize_by_month);
         let total_bytes = rf.size;
         let udid_str = udid.to_string();
 
-        let copy_res = atomic_copy_and_hash(
+        let copy_fut = atomic_copy_and_hash_with_dedup(
             &mut reader,
             backup_dir,
             &meta_dir,
@@ -472,13 +627,29 @@ where
                     total_bytes,
                 });
             },
-        )
-        .await;
+        );
+
+        let next_remote = queue.get(i + 1).map(|n| n.remote_path.as_str());
+        let copy_res = if let Some(next_path) = next_remote
+            && !cancel.load(Ordering::Relaxed)
+        {
+            let (c_res, next_res) = tokio::join!(copy_fut, source.open_reader(next_path));
+            prefetched_reader = Some(next_res);
+            c_res
+        } else {
+            copy_fut.await
+        };
 
         match copy_res {
-            Ok((dest_name, blake3_hex, actual_size)) => {
+            Ok((dest_name, blake3_hex, actual_size, was_deduped)) => {
                 known_hashes.insert(blake3_hex.clone(), dest_name.clone());
                 copied_count += 1;
+                if was_deduped {
+                    dedup_count_run += 1;
+                    dedup_bytes_run += actual_size;
+                } else {
+                    total_bytes_copied += actual_size;
+                }
                 let now_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
@@ -492,7 +663,7 @@ where
                 });
 
                 pending_batch.push(BackedUpEntry {
-                    remote_path: rf.remote_path,
+                    remote_path: rf.remote_path.clone(),
                     file_size: actual_size,
                     mtime_secs: rf.mtime_secs,
                     blake3_hex,
@@ -507,9 +678,19 @@ where
             }
             Err(err) => {
                 failed_count += 1;
+                let msg = format!("failed to copy {}: {err}", rf.remote_path);
+                append_backup_log(&meta_dir, &msg);
+                emit(WorkerEvent::FileFailed {
+                    udid: udid.to_string(),
+                    remote_path: rf.remote_path.clone(),
+                    file_name: rf.file_name.clone(),
+                    size: rf.size,
+                    mtime_secs: rf.mtime_secs,
+                    error: msg.clone(),
+                });
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to copy {}: {err}", rf.remote_path),
+                    message: msg,
                 });
             }
         }
@@ -518,6 +699,25 @@ where
     if !pending_batch.is_empty() {
         index.insert_batch(&pending_batch)?;
     }
+    let finished_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    index.record_dedup_savings(dedup_count_run, dedup_bytes_run)?;
+    index.record_backup_run(
+        started_at,
+        finished_at,
+        copied_count,
+        skipped_count,
+        failed_count,
+        total_bytes_copied,
+    )?;
+    append_backup_log(
+        &meta_dir,
+        &format!(
+            "backup finished: copied={copied_count} skipped={skipped_count} failed={failed_count} dedup_saved_bytes={dedup_bytes_run}"
+        ),
+    );
 
     Ok((copied_count, skipped_count, failed_count))
 }
@@ -692,17 +892,33 @@ fn canonical_media_stem(stem: &str) -> String {
     }
 }
 
-/// Removes `.AAE` sidecar files in `backup_dir` that no longer have a matching media file stem.
+fn collect_backup_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_name() == ".iphone-backup" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_backup_files_recursive(base, &path, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(base)
+        {
+            out.push((path.clone(), rel.to_string_lossy().replace('\\', "/")));
+        }
+    }
+}
+
+/// Removes `.AAE` sidecar files in `backup_dir` (including subfolders) that no longer have a matching media file stem.
 pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<usize, BackupError> {
+    let mut all_files = Vec::new();
+    collect_backup_files_recursive(backup_dir, backup_dir, &mut all_files);
     let mut media_stems = HashSet::new();
     let mut aae_files = Vec::new();
 
-    for entry in std::fs::read_dir(backup_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
+    for (path, rel_name) in all_files {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -711,7 +927,7 @@ pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<us
         };
         let canonical = canonical_media_stem(stem);
         if ext.eq_ignore_ascii_case("aae") {
-            aae_files.push((path.clone(), canonical));
+            aae_files.push((path, rel_name, canonical));
         } else {
             media_stems.insert(canonical);
         }
@@ -719,11 +935,8 @@ pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<us
 
     let orphan_names: HashSet<String> = aae_files
         .into_iter()
-        .filter(|(_, stem)| !media_stems.contains(stem))
-        .filter_map(|(path, _)| {
-            let name = path.file_name()?.to_string_lossy().to_string();
-            std::fs::remove_file(&path).ok().map(|_| name)
-        })
+        .filter(|(_, _, stem)| !media_stems.contains(stem))
+        .filter_map(|(path, rel_name, _)| std::fs::remove_file(&path).ok().map(|_| rel_name))
         .collect();
 
     if orphan_names.is_empty() {
@@ -741,7 +954,7 @@ pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<us
     Ok(orphan_names.len())
 }
 
-/// Deletes `dest_name` from `backup_dir` and unindexes `remote_path`.
+/// Deletes `dest_name` from `backup_dir` (flat or safe `YYYY/MM/` subpath) and unindexes `remote_path`.
 /// If `remove_orphan_aae` is true, also removes any orphaned `.AAE` sidecars.
 pub fn delete_photo_from_disk(
     udid: &str,
@@ -750,10 +963,11 @@ pub fn delete_photo_from_disk(
     dest_name: &str,
     remove_orphan_aae: bool,
 ) -> Result<usize, BackupError> {
-    let valid_single_name = Path::new(dest_name)
-        .file_name()
-        .is_some_and(|n| n == std::ffi::OsStr::new(dest_name));
-    if !valid_single_name || dest_name.is_empty() {
+    let valid_rel_path = !dest_name.is_empty()
+        && Path::new(dest_name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !valid_rel_path {
         return Err(BackupError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid backup filename: {dest_name}"),
@@ -775,6 +989,152 @@ pub fn delete_photo_from_disk(
     }
 }
 
+/// Safely frees space on the device by deleting ONLY items whose local backup copy exists
+/// and passes live BLAKE3 verification against `index.db`. Local files remain intact (`On Disk Only`).
+pub async fn delete_from_device_verified<S, E>(
+    source: &S,
+    udid: &str,
+    backup_dir: &Path,
+    remote_paths: &[String],
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<(usize, usize, u64), BackupError>
+where
+    S: MediaSource + ?Sized,
+    E: FnMut(WorkerEvent),
+{
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+
+    let mut deleted_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let total = remote_paths.len().max(1) as u64;
+
+    for (idx, rp) in remote_paths.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(entry) = known.get(rp) else {
+            failed_count += 1;
+            continue;
+        };
+        let local_path = backup_dir.join(&entry.dest_name);
+        let verified_ok = tokio::task::spawn_blocking({
+            let local_path = local_path.clone();
+            let expected_hex = entry.blake3_hex.clone();
+            move || -> bool {
+                let Ok(mut f) = std::fs::File::open(&local_path) else {
+                    return false;
+                };
+                let mut hasher = blake3::Hasher::new();
+                if hasher.update_reader(&mut f).is_err() {
+                    return false;
+                }
+                hasher.finalize().to_hex().to_string() == expected_hex
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        if !verified_ok {
+            failed_count += 1;
+            let msg = format!("refused phone delete for {rp}: local backup failed BLAKE3 check");
+            append_backup_log(&meta_dir, &msg);
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: msg,
+            });
+            continue;
+        }
+
+        emit(WorkerEvent::FileProgress {
+            udid: udid.to_string(),
+            remote_path: rp.clone(),
+            dest_name: entry.dest_name.clone(),
+            bytes_written: (idx + 1) as u64,
+            total_bytes: total,
+        });
+
+        match source.delete_remote_file(rp).await {
+            Ok(()) => {
+                deleted_count += 1;
+                freed_bytes += entry.file_size;
+            }
+            Err(err) => {
+                failed_count += 1;
+                let msg = format!("failed to remove {rp} from device: {err}");
+                append_backup_log(&meta_dir, &msg);
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    append_backup_log(
+        &meta_dir,
+        &format!(
+            "free_phone_space: deleted={deleted_count} failed={failed_count} freed_bytes={freed_bytes}"
+        ),
+    );
+    Ok((deleted_count, failed_count, freed_bytes))
+}
+
+/// Safely migrates existing backed-up files on disk between `Flat` and `YYYY/MM/` layouts,
+/// updating `index.db` atomically and resolving any collisions without overwriting data.
+pub fn migrate_backup_layout(
+    udid: &str,
+    backup_dir: &Path,
+    organize_by_month: bool,
+    date_prefix: bool,
+) -> Result<usize, BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+    let mut updates = Vec::new();
+    let mut moved_by_dest: HashMap<String, String> = HashMap::new();
+
+    for (rp, entry) in known {
+        let src = backup_dir.join(&entry.dest_name);
+        if !src.exists() {
+            updates.push((rp, entry.dest_name));
+            continue;
+        }
+        if let Some(new_dest) = moved_by_dest.get(&entry.dest_name) {
+            updates.push((rp, new_dest.clone()));
+            continue;
+        }
+        let leaf = Path::new(&entry.dest_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&entry.dest_name);
+        let desired = format_dest_rel_path(entry.mtime_secs, leaf, date_prefix, organize_by_month);
+        if desired == entry.dest_name {
+            continue;
+        }
+        let target_rel =
+            resolve_dest_filename(backup_dir, &desired, &entry.blake3_hex, entry.mtime_secs);
+        let target_abs = backup_dir.join(&target_rel);
+        if let Some(parent) = target_abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&src, &target_abs)?;
+        moved_by_dest.insert(entry.dest_name, target_rel.clone());
+        updates.push((rp, target_rel));
+    }
+
+    let count = moved_by_dest.len();
+    index.update_dest_names(&updates)?;
+    append_backup_log(
+        &meta_dir,
+        &format!("layout_migration: organize_by_month={organize_by_month} moved={count}"),
+    );
+    Ok(count)
+}
+
 /// Imports manually backed-up photos from `source_dir` flat into `backup_dir`.
 ///
 /// Deduplicates by BLAKE3 hash against `index.db` by default, resolves filename
@@ -794,13 +1154,41 @@ where
         .await
 }
 
-/// Imports manually backed-up photos with optional `YYYY-MM-DD_` flat filename prefix.
+/// Imports manually backed-up photos with optional `YYYY-MM-DD_` filename prefix.
 pub async fn import_existing_backup_with_options<E>(
     udid: &str,
     backup_dir: &Path,
     source_dir: &Path,
     filter: MediaFilter,
     date_prefix: bool,
+    cancel: Arc<AtomicBool>,
+    emit: E,
+) -> Result<(usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    import_existing_backup_with_layout(
+        udid,
+        backup_dir,
+        source_dir,
+        filter,
+        date_prefix,
+        false,
+        cancel,
+        emit,
+    )
+    .await
+}
+
+/// Imports manually backed-up photos and `.zip` archives with optional date prefix and `YYYY/MM/` layout.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_existing_backup_with_layout<E>(
+    udid: &str,
+    backup_dir: &Path,
+    source_dir: &Path,
+    filter: MediaFilter,
+    date_prefix: bool,
+    organize_by_month: bool,
     cancel: Arc<AtomicBool>,
     mut emit: E,
 ) -> Result<(usize, usize, usize), BackupError>
@@ -821,6 +1209,7 @@ where
 
     let mut imported_count = 0usize;
     let mut deduped_count = 0usize;
+    let mut dedup_bytes = 0u64;
     let mut failed_count = 0usize;
     let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
 
@@ -840,18 +1229,21 @@ where
             &meta_dir,
             filter,
             date_prefix,
+            organize_by_month,
             &cancel,
             &mut index,
             &mut known_hashes,
             &mut pending_batch,
             &mut imported_count,
             &mut deduped_count,
+            &mut dedup_bytes,
             &mut failed_count,
             &mut emit,
         )?;
         if !pending_batch.is_empty() {
             index.insert_batch(&pending_batch)?;
         }
+        index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
         return Ok((imported_count, deduped_count, failed_count));
     }
 
@@ -913,6 +1305,7 @@ where
             && backup_dir.join(&existing_dest).exists()
         {
             deduped_count += 1;
+            dedup_bytes += rf.size;
             continue;
         }
 
@@ -928,11 +1321,8 @@ where
             }
         };
 
-        let desired_name = if date_prefix {
-            format_date_prefix(rf.mtime_secs, &rf.file_name)
-        } else {
-            rf.file_name.clone()
-        };
+        let desired_name =
+            format_dest_rel_path(rf.mtime_secs, &rf.file_name, date_prefix, organize_by_month);
         let udid_str = udid.to_string();
         let total_bytes = rf.size;
 
@@ -1005,12 +1395,14 @@ where
             &meta_dir,
             filter,
             date_prefix,
+            organize_by_month,
             &cancel,
             &mut index,
             &mut known_hashes,
             &mut pending_batch,
             &mut imported_count,
             &mut deduped_count,
+            &mut dedup_bytes,
             &mut failed_count,
             &mut emit,
         ) {
@@ -1025,6 +1417,7 @@ where
     if !pending_batch.is_empty() {
         index.insert_batch(&pending_batch)?;
     }
+    index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
 
     Ok((imported_count, deduped_count, failed_count))
 }
@@ -1072,12 +1465,14 @@ fn import_zip_archive<E>(
     meta_dir: &Path,
     filter: MediaFilter,
     date_prefix: bool,
+    organize_by_month: bool,
     cancel: &AtomicBool,
     index: &mut BackupIndex,
     known_hashes: &mut HashMap<String, String>,
     pending_batch: &mut Vec<BackedUpEntry>,
     imported_count: &mut usize,
     deduped_count: &mut usize,
+    dedup_bytes: &mut u64,
     failed_count: &mut usize,
     emit: &mut E,
 ) -> Result<(), BackupError>
@@ -1145,14 +1540,15 @@ where
             })
             .filter(|t| *t > 0)
             .unwrap_or(0);
-        let desired_name = if date_prefix {
-            format_date_prefix(mtime_secs, base_name)
-        } else {
-            base_name.to_string()
-        };
+        let desired_name =
+            format_dest_rel_path(mtime_secs, base_name, date_prefix, organize_by_month);
         let remote_key = format!("imported-zip://{zip_label}!/{entry_name}");
         let total_bytes = entry.size();
-        let tmp_path = meta_dir.join(format!("tmp_{short_udid}_zip_{i}_{desired_name}"));
+        let flat_zip_leaf = Path::new(&desired_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(base_name);
+        let tmp_path = meta_dir.join(format!("tmp_{short_udid}_zip_{i}_{flat_zip_leaf}"));
 
         let stream_res: Result<(String, u64), std::io::Error> = (|| {
             let mut tmp_file = std::fs::File::create(&tmp_path)?;
@@ -1205,11 +1601,23 @@ where
         {
             let _ = std::fs::remove_file(&tmp_path);
             *deduped_count += 1;
+            *dedup_bytes += actual_size;
             continue;
         }
 
         let dest_name = resolve_dest_filename(backup_dir, &desired_name, &blake3_hex, mtime_secs);
         let dest_path = backup_dir.join(&dest_name);
+        if let Some(parent) = dest_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            *failed_count += 1;
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: format!("failed to prepare folder for {entry_name}: {err}"),
+            });
+            continue;
+        }
         if let Err(err) = std::fs::rename(&tmp_path, &dest_path) {
             let _ = std::fs::remove_file(&tmp_path);
             *failed_count += 1;

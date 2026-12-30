@@ -7,6 +7,8 @@
     "verify_backup",
     "import_folder",
     "delete_from_disk",
+    "delete_from_device",
+    "migrate_layout",
     "generate_thumbnails"
   ],
   "settings": [
@@ -15,13 +17,16 @@
     { "key": "include_videos", "type": "bool", "default": true, "description": "Include .MOV and .MP4 videos" },
     { "key": "include_aae", "type": "bool", "default": false, "description": "Include .AAE edit sidecars" },
     { "key": "prune_orphan_aae", "type": "bool", "default": true, "description": "Remove orphan .AAE sidecars using canonical stem matching" },
-    { "key": "date_prefix", "type": "bool", "default": false, "description": "Prefix filenames with YYYY-MM-DD_" }
+    { "key": "date_prefix", "type": "bool", "default": false, "description": "Prefix filenames with YYYY-MM-DD_" },
+    { "key": "organize_by_month", "type": "bool", "default": false, "description": "Organize newly backed-up files into YYYY/MM/ subfolders" },
+    { "key": "allow_wifi", "type": "bool", "default": false, "description": "Discover paired iOS devices over local Wi-Fi via usbmuxd" }
   ],
   "filter_tabs": [
     { "id": "all", "label": "All", "excludes_aae": true },
     { "id": "pending", "label": "Pending", "excludes_aae": true },
     { "id": "backed_up", "label": "Backed Up", "excludes_aae": true },
     { "id": "archived", "label": "On Disk Only", "excludes_aae": true },
+    { "id": "failed", "label": "Failed", "excludes_aae": false },
     { "id": "aae", "label": ".AAE", "only_aae": true }
   ],
   "ux_requirements": {
