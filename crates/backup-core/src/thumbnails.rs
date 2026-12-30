@@ -145,16 +145,17 @@ where
                     ext,
                     is_prefix_only,
                 } => {
+                    let orientation = read_exif_orientation(&bytes[..bytes.len().min(PREFIX_READ_BYTES)]);
                     if is_prefix_only
                         && let Some(exif_bytes) = extract_exif_thumbnail(&bytes)
-                        && resize_and_save_jpeg(&exif_bytes, &out_path).is_ok()
+                        && resize_and_save_jpeg_oriented(&exif_bytes, &out_path, orientation).is_ok()
                     {
                         Some((remote_path, out_path))
                     } else if matches!(
                         ext.as_str(),
                         "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
                     ) {
-                        resize_and_save_jpeg(&bytes, &out_path)
+                        resize_and_save_jpeg_oriented(&bytes, &out_path, orientation)
                             .is_ok()
                             .then_some((remote_path, out_path))
                     } else if matches!(ext.as_str(), "heic" | "heif" | "mov" | "mp4") {
@@ -237,7 +238,7 @@ pub fn device_thumb_cache_dir(udid: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
         .collect();
-    base.join("iphone-backup").join("thumbs").join(safe_udid)
+    base.join("iphone-backup").join("thumbs_v2").join(safe_udid)
 }
 
 /// Computes a deterministic cache file path for a remote media item.
@@ -294,8 +295,9 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
 
     // Fast path 2: Fetch first 128 KiB over USB for embedded EXIF JPEG thumbnail.
     let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
+    let prefix_orientation = read_exif_orientation(&prefix);
     if let Some(thumb_bytes) = extract_exif_thumbnail(&prefix)
-        && resize_and_save_jpeg(&thumb_bytes, &out_path).is_ok()
+        && resize_and_save_jpeg_oriented(&thumb_bytes, &out_path, prefix_orientation).is_ok()
     {
         return Ok(Some(out_path));
     }
@@ -310,10 +312,12 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
         reader.read_to_end(&mut full_bytes).await?;
 
         let out_clone = out_path.clone();
-        let res =
-            tokio::task::spawn_blocking(move || resize_and_save_jpeg(&full_bytes, &out_clone))
-                .await
-                .map_err(|e| BackupError::Device(format!("thumbnail task panicked: {e}")))?;
+        let res = tokio::task::spawn_blocking(move || {
+            let orient = read_exif_orientation(&full_bytes[..full_bytes.len().min(PREFIX_READ_BYTES)]);
+            resize_and_save_jpeg_oriented(&full_bytes, &out_clone, orient)
+        })
+        .await
+        .map_err(|e| BackupError::Device(format!("thumbnail task panicked: {e}")))?;
         return Ok(res.ok().map(|_| out_path));
     }
 
@@ -349,12 +353,14 @@ fn thumbnail_from_local_file(local_path: &Path, out_path: &Path, ext: &str) -> b
         "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
     ) {
         if let Ok(bytes) = fs::read(local_path) {
-            if let Some(exif_thumb) = extract_exif_thumbnail(&bytes[..bytes.len().min(PREFIX_READ_BYTES)]) {
-                if resize_and_save_jpeg(&exif_thumb, out_path).is_ok() {
+            let head = &bytes[..bytes.len().min(PREFIX_READ_BYTES)];
+            let orient = read_exif_orientation(head);
+            if let Some(exif_thumb) = extract_exif_thumbnail(head) {
+                if resize_and_save_jpeg_oriented(&exif_thumb, out_path, orient).is_ok() {
                     return true;
                 }
             }
-            if resize_and_save_jpeg(&bytes, out_path).is_ok() {
+            if resize_and_save_jpeg_oriented(&bytes, out_path, orient).is_ok() {
                 return true;
             }
         }
@@ -527,8 +533,37 @@ fn extract_exif_thumbnail(prefix: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn read_exif_orientation(prefix: &[u8]) -> u32 {
+    exif::Reader::new()
+        .read_from_container(&mut Cursor::new(prefix))
+        .ok()
+        .and_then(|e| e.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)))
+        .unwrap_or(1)
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
 fn resize_and_save_jpeg(bytes: &[u8], out_path: &Path) -> Result<(), image::ImageError> {
-    let img = image::load_from_memory(bytes)?;
+    resize_and_save_jpeg_oriented(bytes, out_path, 1)
+}
+
+fn resize_and_save_jpeg_oriented(
+    bytes: &[u8],
+    out_path: &Path,
+    orientation: u32,
+) -> Result<(), image::ImageError> {
+    let img = apply_exif_orientation(image::load_from_memory(bytes)?, orientation);
     let thumb = img.thumbnail(THUMB_MAX_DIM, THUMB_MAX_DIM);
     let mut out = fs::File::create(out_path)?;
     thumb.write_to(&mut out, ImageFormat::Jpeg)

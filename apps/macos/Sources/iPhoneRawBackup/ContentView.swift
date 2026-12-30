@@ -270,7 +270,10 @@ struct DeviceDetailView: View {
 
                 if session.isRunning {
                     ProgressView(value: session.progressValue)
-                        .padding(.horizontal, 4)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: .capsule)
+                        .glassEffect(.regular, in: .capsule)
                 }
             }
             .padding(.horizontal, 14)
@@ -278,19 +281,20 @@ struct DeviceDetailView: View {
             .padding(.bottom, 6)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(session.statusLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: .capsule)
             .glassEffect(.regular, in: .capsule)
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
