@@ -35,7 +35,11 @@ fn default_connection() -> String {
     "usb".to_string()
 }
 
-/// Summary of a USB or Wi-Fi connected iOS/iPadOS device discovered via `usbmuxd`.
+fn default_platform() -> String {
+    "ios".to_string()
+}
+
+/// Summary of a USB or Wi-Fi connected phone/tablet (iOS/iPadOS or Android MTP).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectedDevice {
     pub udid: String,
@@ -45,6 +49,8 @@ pub struct ConnectedDevice {
     pub device_class: String,
     #[serde(default = "default_connection")]
     pub connection: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
 }
 
 /// Lists all USB-connected iPhones and iPads via `usbmuxd`.
@@ -99,6 +105,7 @@ pub async fn list_connected_devices_with_options(
             name,
             device_class,
             connection: conn_label.to_string(),
+            platform: "ios".to_string(),
         });
     }
     Ok(out)

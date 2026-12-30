@@ -1,3 +1,4 @@
+pub mod android;
 pub mod device;
 pub mod index;
 pub mod ipc;
@@ -10,7 +11,7 @@ use thiserror::Error;
 /// Errors returned by the core backup engine.
 #[derive(Debug, Error)]
 pub enum BackupError {
-    #[error("backup folder '{path}' is locked to another iPhone (found UDID '{found}', expected '{expected}')")]
+    #[error("backup folder '{path}' is locked to another device (found UDID '{found}', expected '{expected}')")]
     FolderOwnedByOtherDevice {
         path: String,
         expected: String,

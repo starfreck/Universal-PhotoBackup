@@ -163,7 +163,7 @@
                             <ComboBoxItem Content="Backed Up" />
                             <ComboBoxItem Content="On Disk Only" />
                             <ComboBoxItem Content="Failed" />
-                            <ComboBoxItem Content=".AAE" />
+                            <ComboBoxItem x:Name="AaeFilterItem" Content=".AAE" />
                         </ComboBox>
 
                         <TextBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
@@ -178,7 +178,7 @@
                         <StackPanel Spacing="10" HorizontalAlignment="Center" MaxWidth="420">
                             <FontIcon x:Name="EmptyIcon" Glyph="&#xE8EA;" FontSize="40" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
                             <TextBlock x:Name="EmptyTitle" Text="No Device Selected" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" TextAlignment="Center" />
-                            <TextBlock x:Name="EmptyDesc" Text="Plug in an iPhone or iPad via USB and tap Trust." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+                            <TextBlock x:Name="EmptyDesc" Text="Plug in an iPhone, iPad, or Android phone via USB." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
                             <Button x:Name="EmptyActionBtn" Content="Choose Folder..." Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed" Click="OnChooseFolderClick" />
                         </StackPanel>
                     </Border>

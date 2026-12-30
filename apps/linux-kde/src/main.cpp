@@ -35,6 +35,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool isCancelling READ isCancelling NOTIFY runningChanged)
     Q_PROPERTY(bool isPaused READ isPaused NOTIFY runningChanged)
     Q_PROPERTY(bool isOffline READ isOffline NOTIFY settingsChanged)
+    Q_PROPERTY(bool isAndroid READ isAndroid NOTIFY settingsChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
     Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
@@ -113,6 +114,17 @@ public:
         }
         return false;
     }
+    bool isAndroid() const {
+        if (activeUdid_.startsWith(QStringLiteral("android:"))) return true;
+        for (const auto& v : devices_) {
+            const QVariantMap m = v.toMap();
+            if (m["udid"].toString() == activeUdid_) {
+                return m["platform"].toString().compare(QStringLiteral("android"), Qt::CaseInsensitive) == 0
+                    || m["device_class"].toString().compare(QStringLiteral("android"), Qt::CaseInsensitive) == 0;
+            }
+        }
+        return false;
+    }
     double progressValue() const { return progressValue_; }
     QString filterMode() const { return filterMode_; }
     QString searchText() const { return searchText_; }
@@ -137,7 +149,7 @@ public:
                     const QString err = QString::fromUtf8(lock->readAllStandardError()).trimmed();
                     lock->deleteLater();
                     if (exitCode != 0) {
-                        statusLine_ = err.isEmpty() ? QStringLiteral("Folder is locked to a different iPhone") : err;
+                        statusLine_ = err.isEmpty() ? QStringLiteral("Folder is locked to a different device") : err;
                         emit statusChanged();
                         return;
                     }
@@ -176,9 +188,11 @@ public:
                 if (configs_.contains(udid)) {
                     QJsonObject obj = configs_[udid].toObject();
                     if (obj["device_name"].toString() != m["name"].toString()
-                        || obj["device_class"].toString() != m["device_class"].toString()) {
+                        || obj["device_class"].toString() != m["device_class"].toString()
+                        || obj["platform"].toString() != m["platform"].toString()) {
                         obj["device_name"] = m["name"].toString();
                         obj["device_class"] = m["device_class"].toString();
+                        obj["platform"] = m["platform"].toString();
                         configs_[udid] = obj;
                         cfgDirty = true;
                     }
@@ -194,11 +208,14 @@ public:
                 const QString bdir = obj["backup_dir"].toString();
                 if (!bdir.isEmpty() && !liveIds.contains(udid)) {
                     QVariantMap m;
+                    const bool isAnd = obj["platform"].toString().compare(QStringLiteral("android"), Qt::CaseInsensitive) == 0
+                        || udid.startsWith(QStringLiteral("android:"));
                     m["udid"] = udid;
                     m["device_id"] = 0;
                     const QString fallbackName = QDir(bdir).dirName();
                     m["name"] = obj["device_name"].toString().isEmpty() ? fallbackName : obj["device_name"].toString();
-                    m["device_class"] = obj["device_class"].toString().isEmpty() ? QStringLiteral("iPhone") : obj["device_class"].toString();
+                    m["device_class"] = obj["device_class"].toString().isEmpty() ? (isAnd ? QStringLiteral("Android") : QStringLiteral("iPhone")) : obj["device_class"].toString();
+                    m["platform"] = obj["platform"].toString().isEmpty() ? (isAnd ? QStringLiteral("android") : QStringLiteral("ios")) : obj["platform"].toString();
                     m["connection"] = QStringLiteral("offline");
                     next.append(m);
                 }
@@ -412,6 +429,7 @@ private:
             if (m["udid"].toString() == activeUdid_) {
                 obj["device_name"] = m["name"].toString();
                 obj["device_class"] = m["device_class"].toString();
+                obj["platform"] = m["platform"].toString();
                 break;
             }
         }

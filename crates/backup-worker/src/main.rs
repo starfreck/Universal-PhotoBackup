@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use backup_core::android::{AndroidMediaSource, is_android_udid, list_android_devices};
 use backup_core::device::{
     AfcMediaSource, LocalMockSource, MediaSource, list_connected_devices_with_options,
 };
@@ -27,19 +28,34 @@ fn emit_event(event: &WorkerEvent) {
     }
 }
 
-async fn connect_source(
+async fn connect_live_source(udid: &str) -> Result<Arc<dyn MediaSource>, String> {
+    if is_android_udid(udid) {
+        let android = AndroidMediaSource::connect_by_udid(udid)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(android))
+    } else {
+        let afc = AfcMediaSource::connect_by_udid(udid)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(afc))
+    }
+}
+
+async fn get_or_connect_source(
+    cache: &mut std::collections::HashMap<String, Arc<dyn MediaSource>>,
     udid: &str,
     mock_source_dir: Option<PathBuf>,
-) -> Result<Box<dyn MediaSource>, String> {
-    match mock_source_dir {
-        Some(dir) => Ok(Box::new(LocalMockSource::new(dir))),
-        None => {
-            let afc = AfcMediaSource::connect_by_udid(udid)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(Box::new(afc))
-        }
+) -> Result<Arc<dyn MediaSource>, String> {
+    if let Some(dir) = mock_source_dir {
+        return Ok(Arc::new(LocalMockSource::new(dir)));
     }
+    if let Some(existing) = cache.get(udid) {
+        return Ok(Arc::clone(existing));
+    }
+    let src = connect_live_source(udid).await?;
+    cache.insert(udid.to_string(), Arc::clone(&src));
+    Ok(src)
 }
 
 #[tokio::main]
@@ -47,13 +63,23 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--list-devices") {
         let allow_wifi = args.iter().any(|a| a == "--allow-wifi");
-        match list_connected_devices_with_options(allow_wifi).await {
-            Ok(devices) => {
+        let ios_res = list_connected_devices_with_options(allow_wifi).await;
+        let android_devices = tokio::task::spawn_blocking(list_android_devices)
+            .await
+            .unwrap_or_default();
+        match (ios_res, android_devices.is_empty()) {
+            (Ok(mut devices), _) => {
+                devices.extend(android_devices);
                 if let Ok(json) = serde_json::to_string(&devices) {
                     println!("{json}");
                 }
             }
-            Err(err) => {
+            (Err(_), false) => {
+                if let Ok(json) = serde_json::to_string(&android_devices) {
+                    println!("{json}");
+                }
+            }
+            (Err(err), true) => {
                 eprintln!("{err}");
                 std::process::exit(1);
             }
@@ -111,7 +137,7 @@ async fn main() {
         }
     });
 
-    let mut afc_cache: std::collections::HashMap<String, Arc<AfcMediaSource>> =
+    let mut source_cache: std::collections::HashMap<String, Arc<dyn MediaSource>> =
         std::collections::HashMap::new();
     let mut active_thumb_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -148,25 +174,25 @@ async fn main() {
                     let src = LocalMockSource::new(dir);
                     scan_device(&src, &udid, &backup_dir, filter).await
                 } else {
-                    if !afc_cache.contains_key(&udid)
-                        && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
+                    if !source_cache.contains_key(&udid)
+                        && let Ok(src) = connect_live_source(&udid).await
                     {
-                        afc_cache.insert(udid.clone(), Arc::new(afc));
+                        source_cache.insert(udid.clone(), src);
                     }
-                    if let Some(src) = afc_cache.get(&udid).cloned() {
+                    if let Some(src) = source_cache.get(&udid).cloned() {
                         let mut first = scan_device(src.as_ref(), &udid, &backup_dir, filter).await;
                         if first.is_err() {
-                            afc_cache.remove(&udid);
-                            if let Ok(fresh) = AfcMediaSource::connect_by_udid(&udid).await {
-                                afc_cache.insert(udid.clone(), Arc::new(fresh));
-                                first = scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter).await;
+                            source_cache.remove(&udid);
+                            if let Ok(fresh) = connect_live_source(&udid).await {
+                                source_cache.insert(udid.clone(), fresh);
+                                first = scan_device(source_cache[&udid].as_ref(), &udid, &backup_dir, filter).await;
                             } else if backup_dir.exists() {
                                 first = scan_offline_folder(&udid, &backup_dir, filter);
                             }
                         }
                         first
                     } else if backup_dir.exists() {
-                        // Offline fallback: browse & manage locked backup folder even when phone is unplugged.
+                        // Offline fallback: browse & manage locked backup folder even when device is unplugged.
                         scan_offline_folder(&udid, &backup_dir, filter)
                     } else {
                         Err(backup_core::BackupError::Device(format!(
@@ -234,7 +260,7 @@ async fn main() {
                     h.abort();
                 }
                 cancel.store(false, Ordering::Relaxed);
-                let source = match connect_source(&udid, mock_source_dir).await {
+                let source = match get_or_connect_source(&mut source_cache, &udid, mock_source_dir).await {
                     Ok(s) => s,
                     Err(message) => {
                         emit_event(&WorkerEvent::Error { udid, message });
@@ -308,12 +334,12 @@ async fn main() {
                         .await;
                     }));
                 } else {
-                    if !afc_cache.contains_key(&udid)
-                        && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
+                    if !source_cache.contains_key(&udid)
+                        && let Ok(src) = connect_live_source(&udid).await
                     {
-                        afc_cache.insert(udid.clone(), Arc::new(afc));
+                        source_cache.insert(udid.clone(), src);
                     }
-                    if let Some(src) = afc_cache.get(&udid).cloned() {
+                    if let Some(src) = source_cache.get(&udid).cloned() {
                         active_thumb_task = Some(tokio::spawn(async move {
                             let udid_ev = udid.clone();
                             let _ = generate_thumbnails_streaming(
@@ -433,7 +459,7 @@ async fn main() {
                     h.abort();
                 }
                 cancel.store(false, Ordering::Relaxed);
-                let source = match connect_source(&udid, mock_source_dir).await {
+                let source = match get_or_connect_source(&mut source_cache, &udid, mock_source_dir).await {
                     Ok(s) => s,
                     Err(message) => {
                         emit_event(&WorkerEvent::Error { udid, message });

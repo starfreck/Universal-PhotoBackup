@@ -101,7 +101,7 @@ struct ContentView: View {
                 ContentUnavailableView(
                     "No Device or Backup Selected",
                     systemImage: "iphone.and.ipad",
-                    description: Text("Select a saved backup folder from the sidebar to import folders/.zip archives offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)")
+                    description: Text("Select a saved backup folder from the sidebar to import folders/.zip archives offline, or plug in an iPhone, iPad, or Android phone via USB.")
                 )
             }
         }
@@ -283,7 +283,7 @@ struct DeviceDetailView: View {
                 GlassEffectContainer(spacing: 10) {
                     HStack(spacing: 10) {
                         HStack(spacing: 2) {
-                            ForEach(FilterMode.allCases) { mode in
+                            ForEach(FilterMode.allCases.filter { !session.device.isAndroid || $0 != .aae }) { mode in
                                 let isActive = session.filter == mode
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.16)) {

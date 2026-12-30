@@ -106,7 +106,13 @@ Kirigami.ApplicationWindow {
                 }
 
                 Controls.ComboBox {
-                    model: [
+                    model: bridge.isAndroid ? [
+                        { text: "All", val: "all" },
+                        { text: "Pending", val: "pending" },
+                        { text: "Backed Up", val: "backed_up" },
+                        { text: "On Disk Only", val: "archived" },
+                        { text: "Failed", val: "failed" }
+                    ] : [
                         { text: "All", val: "all" },
                         { text: "Pending", val: "pending" },
                         { text: "Backed Up", val: "backed_up" },
@@ -160,7 +166,7 @@ Kirigami.ApplicationWindow {
                     ? "Scanning local files, recovering EXIF dates, checking BLAKE3 hashes for duplicates, and copying into your backup folder."
                     : (bridge.isVerifying ? "Checking local backup files against index.db."
                     : (bridge.isRunning ? "Originals are being transferred and hashed with BLAKE3."
-                    : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone or iPad via USB and click Scan. (Android USB support is planned.)"))
+                    : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB and click Scan."))
             }
 
             GridView {
@@ -280,8 +286,8 @@ Kirigami.ApplicationWindow {
             }
             Controls.Switch { Kirigami.FormData.label: "Auto-Backup on Connect:"; checked: bridge.autoBackup; onToggled: bridge.autoBackup = checked }
             Controls.Switch { Kirigami.FormData.label: "Include Videos:"; checked: bridge.includeVideos; onToggled: bridge.includeVideos = checked }
-            Controls.Switch { Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
-            Controls.Switch { Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
+            Controls.Switch { visible: !bridge.isAndroid; Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
+            Controls.Switch { visible: !bridge.isAndroid; Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
             Controls.Switch { Kirigami.FormData.label: "Date Prefix (YYYY-MM-DD_):"; checked: bridge.datePrefix; onToggled: bridge.datePrefix = checked }
             Controls.Switch { Kirigami.FormData.label: "Organize by Month (YYYY/MM/):"; checked: bridge.organizeByMonth; onToggled: bridge.organizeByMonth = checked }
             Controls.Button {
@@ -299,6 +305,11 @@ Kirigami.ApplicationWindow {
             Controls.Label {
                 Kirigami.FormData.label: "iPhone Tip:"
                 text: "Settings → Photos → Transfer to Mac or PC → Keep Originals"
+                opacity: 0.75
+            }
+            Controls.Label {
+                Kirigami.FormData.label: "Android Tip:"
+                text: "Plug in via USB and choose File Transfer / MTP (no USB Debugging needed)"
                 opacity: 0.75
             }
             RowLayout {

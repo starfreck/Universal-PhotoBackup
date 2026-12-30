@@ -31,7 +31,7 @@ struct SettingsView: View {
                     ContentUnavailableView(
                         "No Devices Connected",
                         systemImage: "iphone.slash",
-                        description: Text("Plug in an iPhone or iPad over USB and tap Trust to configure its backup folder.")
+                        description: Text("Plug in an iPhone, iPad, or Android phone over USB to configure its backup folder.")
                     )
                 }
             } else {
@@ -84,8 +84,10 @@ struct SettingsView: View {
                     Section("Sync & Media Rules") {
                         Toggle("Auto-Backup on USB Connect", isOn: binding(for: udid, keyPath: \.autoBackup))
                         Toggle("Include Videos (.MOV / .MP4)", isOn: binding(for: udid, keyPath: \.includeVideos, rescan: true))
-                        Toggle("Include .AAE Edit Sidecars", isOn: binding(for: udid, keyPath: \.includeAae, rescan: true))
-                        Toggle("Auto-Prune Orphan .AAE Files", isOn: binding(for: udid, keyPath: \.pruneOrphanAae))
+                        if !dev.isAndroid {
+                            Toggle("Include .AAE Edit Sidecars", isOn: binding(for: udid, keyPath: \.includeAae, rescan: true))
+                            Toggle("Auto-Prune Orphan .AAE Files", isOn: binding(for: udid, keyPath: \.pruneOrphanAae))
+                        }
                         Toggle("Prefix Filenames with Date (YYYY-MM-DD_)", isOn: binding(for: udid, keyPath: \.datePrefix))
                         Toggle("Organize New Backups by Month (YYYY/MM/)", isOn: binding(for: udid, keyPath: \.organizeByMonth))
                         if !cfg.backupDir.isEmpty {
@@ -121,6 +123,15 @@ struct SettingsView: View {
                     Text("Settings → Apps → Photos → Transfer to Mac or PC → Keep Originals")
                         .font(.callout.weight(.medium))
                     Text("Disables on-the-fly HEIC/MOV conversion on your device so raw originals and BLAKE3 hashes stay intact.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("Android USB Transfer Mode") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Plug in via USB and choose File Transfer / MTP")
+                        .font(.callout.weight(.medium))
+                    Text("Scans DCIM, Pictures, Movies, and Download across internal storage and microSD without Developer Mode or USB Debugging. Close Android File Transfer before scanning on macOS.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

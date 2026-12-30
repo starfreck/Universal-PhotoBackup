@@ -23,14 +23,24 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
     let name: String
     let deviceClass: String
     let connection: String
+    let platform: String
 
     var id: String { udid }
 
+    var isAndroid: Bool {
+        platform.lowercased() == "android"
+            || deviceClass.lowercased() == "android"
+            || udid.hasPrefix("android:")
+    }
+
     var symbolName: String {
+        if isAndroid {
+            return "candybarphone"
+        }
         switch deviceClass.lowercased() {
-        case "ipad": "ipad"
-        case "ipod": "ipodtouch"
-        default: "iphone"
+        case "ipad": return "ipad"
+        case "ipod": return "ipodtouch"
+        default: return "iphone"
         }
     }
 
@@ -39,22 +49,34 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
         deviceId: UInt32,
         name: String,
         deviceClass: String = "iPhone",
-        connection: String = "usb"
+        connection: String = "usb",
+        platform: String? = nil
     ) {
         self.udid = udid
         self.deviceId = deviceId
         self.name = name
         self.deviceClass = deviceClass
         self.connection = connection
+        if let platform {
+            self.platform = platform
+        } else if deviceClass.lowercased() == "android" || udid.hasPrefix("android:") {
+            self.platform = "android"
+        } else {
+            self.platform = "ios"
+        }
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.udid = try c.decode(String.self, forKey: .udid)
+        let udid = try c.decode(String.self, forKey: .udid)
+        let deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass) ?? "iPhone"
+        let decodedPlatform = try c.decodeIfPresent(String.self, forKey: .platform)
+        self.udid = udid
         self.deviceId = try c.decode(UInt32.self, forKey: .deviceId)
         self.name = try c.decode(String.self, forKey: .name)
-        self.deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass) ?? "iPhone"
+        self.deviceClass = deviceClass
         self.connection = try c.decodeIfPresent(String.self, forKey: .connection) ?? "usb"
+        self.platform = decodedPlatform ?? (deviceClass.lowercased() == "android" || udid.hasPrefix("android:") ? "android" : "ios")
     }
 
     enum CodingKeys: String, CodingKey {
@@ -63,6 +85,7 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
         case name
         case deviceClass = "device_class"
         case connection
+        case platform
     }
 }
 
@@ -97,6 +120,7 @@ struct DeviceConfig: Codable, Hashable {
     var organizeByMonth: Bool = false
     var deviceName: String?
     var deviceClass: String?
+    var platform: String?
 
     init(
         backupDir: String,
@@ -107,7 +131,8 @@ struct DeviceConfig: Codable, Hashable {
         datePrefix: Bool = false,
         organizeByMonth: Bool = false,
         deviceName: String? = nil,
-        deviceClass: String? = nil
+        deviceClass: String? = nil,
+        platform: String? = nil
     ) {
         self.backupDir = backupDir
         self.autoBackup = autoBackup
@@ -118,6 +143,7 @@ struct DeviceConfig: Codable, Hashable {
         self.organizeByMonth = organizeByMonth
         self.deviceName = deviceName
         self.deviceClass = deviceClass
+        self.platform = platform
     }
 
     init(from decoder: Decoder) throws {
@@ -131,6 +157,7 @@ struct DeviceConfig: Codable, Hashable {
         self.organizeByMonth = try c.decodeIfPresent(Bool.self, forKey: .organizeByMonth) ?? false
         self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
         self.deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass)
+        self.platform = try c.decodeIfPresent(String.self, forKey: .platform)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -143,6 +170,7 @@ struct DeviceConfig: Codable, Hashable {
         case organizeByMonth = "organize_by_month"
         case deviceName = "device_name"
         case deviceClass = "device_class"
+        case platform
     }
 }
 
@@ -750,7 +778,7 @@ final class AppStore: ObservableObject {
         guard lockProc.terminationStatus == 0 else {
             let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            alertMessage = (msg?.isEmpty == false ? msg! : "Folder is already locked to a different iPhone.")
+            alertMessage = (msg?.isEmpty == false ? msg! : "Folder is already locked to a different device.")
             return nil
         }
 
@@ -759,6 +787,7 @@ final class AppStore: ObservableObject {
         if let dev = devices.first(where: { $0.udid == udid }) {
             cfg.deviceName = dev.name
             cfg.deviceClass = dev.deviceClass
+            cfg.platform = dev.platform
         }
         configs[udid] = cfg
         saveConfigs()
@@ -791,9 +820,10 @@ final class AppStore: ObservableObject {
             var configDirty = false
             for dev in liveList {
                 if var cfg = configs[dev.udid],
-                   cfg.deviceName != dev.name || cfg.deviceClass != dev.deviceClass {
+                   cfg.deviceName != dev.name || cfg.deviceClass != dev.deviceClass || cfg.platform != dev.platform {
                     cfg.deviceName = dev.name
                     cfg.deviceClass = dev.deviceClass
+                    cfg.platform = dev.platform
                     configs[dev.udid] = cfg
                     configDirty = true
                 }
@@ -808,8 +838,9 @@ final class AppStore: ObservableObject {
                     udid: udid,
                     deviceId: 0,
                     name: cfg.deviceName ?? fallbackName,
-                    deviceClass: cfg.deviceClass ?? "iPhone",
-                    connection: "offline"
+                    deviceClass: cfg.deviceClass ?? (udid.hasPrefix("android:") ? "Android" : "iPhone"),
+                    connection: "offline",
+                    platform: cfg.platform
                 ))
             }
 

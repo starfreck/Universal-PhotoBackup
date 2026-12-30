@@ -85,6 +85,7 @@ public sealed class DeviceConfigModel
     public bool organize_by_month { get; set; }
     public string? device_name { get; set; }
     public string? device_class { get; set; }
+    public string? platform { get; set; }
 }
 
 public sealed partial class MainWindow : Window
@@ -201,6 +202,7 @@ public sealed partial class MainWindow : Window
                 organize_by_month = _organizeByMonth,
                 device_name = dev?.name,
                 device_class = dev?.device_class,
+                platform = dev?.platform,
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
@@ -238,18 +240,31 @@ public sealed partial class MainWindow : Window
     private string ActiveDeviceName() =>
         _devices.FirstOrDefault(d => d.udid == _activeUdid)?.name ?? "Universal PhotoBackup";
 
+    private bool IsActiveAndroid() =>
+        _devices.FirstOrDefault(d => d.udid == _activeUdid)?.IsAndroid == true;
+
     private void UpdateFolderGateUI()
     {
         if (ImportBtn is null || EmptyState is null) return;
         var hasDevice = _activeUdid is not null;
         var hasFolder = hasDevice && !string.IsNullOrEmpty(_backupDir);
         var offline = IsOffline();
+        var isAndroid = IsActiveAndroid();
 
         DeviceHeaderTitle.Text = hasDevice ? ActiveDeviceName() : "Universal PhotoBackup";
         DeviceHeaderSubtitle.Text = hasFolder
             ? (offline ? $"{_backupDir} (Offline)" : _backupDir!)
-            : (hasDevice ? "Choose a locked backup folder to get started" : "Select a saved backup folder or connect an iPhone/iPad");
+            : (hasDevice ? "Choose a locked backup folder to get started" : "Select a saved backup folder or connect an iPhone, iPad, or Android phone");
         TitleSubtitle.Text = hasFolder ? $"- {Path.GetFileName(_backupDir)}" : "";
+
+        if (AaeFilterItem is not null)
+        {
+            AaeFilterItem.Visibility = isAndroid ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (isAndroid && FilterBox is not null && FilterBox.SelectedIndex == 5)
+        {
+            FilterBox.SelectedIndex = 0;
+        }
 
         ImportBtn.IsEnabled = hasFolder;
         VerifyBtn.IsEnabled = hasFolder;
@@ -300,10 +315,12 @@ public sealed partial class MainWindow : Window
         bool cfgDirty = false;
         foreach (var d in liveList)
         {
-            if (_configs.TryGetValue(d.udid, out var c) && (c.device_name != d.name || c.device_class != d.device_class))
+            if (_configs.TryGetValue(d.udid, out var c)
+                && (c.device_name != d.name || c.device_class != d.device_class || c.platform != d.platform))
             {
                 c.device_name = d.name;
                 c.device_class = d.device_class;
+                c.platform = d.platform;
                 cfgDirty = true;
             }
         }
@@ -315,13 +332,16 @@ public sealed partial class MainWindow : Window
         {
             if (!string.IsNullOrEmpty(kv.Value.backup_dir) && !liveIds.Contains(kv.Key))
             {
+                var isAnd = string.Equals(kv.Value.platform, "android", StringComparison.OrdinalIgnoreCase)
+                    || kv.Key.StartsWith("android:", StringComparison.Ordinal);
                 merged.Add(new ConnectedDevice
                 {
                     udid = kv.Key,
                     device_id = 0,
                     name = string.IsNullOrEmpty(kv.Value.device_name) ? Path.GetFileName(kv.Value.backup_dir) : kv.Value.device_name!,
-                    device_class = string.IsNullOrEmpty(kv.Value.device_class) ? "iPhone" : kv.Value.device_class!,
+                    device_class = string.IsNullOrEmpty(kv.Value.device_class) ? (isAnd ? "Android" : "iPhone") : kv.Value.device_class!,
                     connection = "offline",
+                    platform = string.IsNullOrEmpty(kv.Value.platform) ? (isAnd ? "android" : "ios") : kv.Value.platform!,
                 });
             }
         }
@@ -641,7 +661,7 @@ public sealed partial class MainWindow : Window
             EmptyState.Visibility = Visibility.Visible;
             EmptyIcon.Glyph = "\uE8EA";
             EmptyTitle.Text = "No Device or Backup Selected";
-            EmptyDesc.Text = "Select a saved backup folder from the left sidebar to import folders/.zip archives offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)";
+            EmptyDesc.Text = "Select a saved backup folder from the left sidebar to import folders/.zip archives offline, or plug in an iPhone, iPad, or Android phone via USB.";
             EmptyActionBtn.Visibility = Visibility.Collapsed;
             return;
         }
@@ -844,7 +864,7 @@ public sealed partial class MainWindow : Window
             var err = proc.StandardError.ReadToEnd().Trim();
             proc.WaitForExit();
             if (proc.ExitCode == 0) return true;
-            error = string.IsNullOrEmpty(err) ? "Folder is locked to another iPhone." : err;
+            error = string.IsNullOrEmpty(err) ? "Folder is locked to another device." : err;
             return false;
         }
         catch (Exception ex) { error = ex.Message; return false; }
@@ -920,6 +940,14 @@ public sealed partial class MainWindow : Window
                 Title = "iPhone Raw Transfer Tip",
                 Message = "On iPhone, open Settings -> Apps -> Photos -> Transfer to Mac or PC -> Keep Originals to avoid on-device JPEG conversion."
             };
+            var androidTipBanner = new InfoBar
+            {
+                IsOpen = true,
+                IsClosable = false,
+                Severity = InfoBarSeverity.Informational,
+                Title = "Android USB File Transfer Tip",
+                Message = "Plug in via USB and select File Transfer / MTP. Scans DCIM, Pictures, Movies, and Download across Internal storage and microSD without USB Debugging."
+            };
             var aboutRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Margin = new Thickness(0, 6, 0, 0) };
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.svg");
             if (File.Exists(iconPath))
@@ -928,21 +956,25 @@ public sealed partial class MainWindow : Window
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.5 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.12 • Rust + AFC / MTP + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
             panel.Children.Add(folderBtn);
             panel.Children.Add(autoSw);
             panel.Children.Add(vidSw);
-            panel.Children.Add(aaeSw);
-            panel.Children.Add(pruneSw);
+            if (!IsActiveAndroid())
+            {
+                panel.Children.Add(aaeSw);
+                panel.Children.Add(pruneSw);
+            }
             panel.Children.Add(dateSw);
             panel.Children.Add(monthSw);
             panel.Children.Add(migrateBtn);
             panel.Children.Add(wifiSw);
             panel.Children.Add(summaryText);
             panel.Children.Add(tipBanner);
+            panel.Children.Add(androidTipBanner);
             panel.Children.Add(aboutRow);
 
             var dlg = new ContentDialog { Title = "Settings", Content = new ScrollViewer { Content = panel, MaxHeight = 460 }, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };

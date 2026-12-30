@@ -42,6 +42,9 @@
     "close_inspector": { "macos": "Esc", "windows": "Esc", "linux_gnome": "Close button", "linux_kde": "Esc" }
   },
   "platform_notes": {
+    "android_mtp": {
+      "summary": "All four platforms support plug-and-play Android USB MTP (macOS/Linux via nusb+GVfs, Windows via WPD), scanning DCIM/Pictures/Movies/Download across Internal and SD storages. .AAE controls are hidden on Android devices."
+    },
     "direct_zip_picker": {
       "macos": "NSOpenPanel allows selecting either a .zip file or a folder in one picker.",
       "windows": "FolderPicker imports nested .zip files inside any selected folder.",

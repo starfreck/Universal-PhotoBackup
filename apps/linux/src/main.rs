@@ -39,6 +39,8 @@ struct DeviceConfig {
     device_name: Option<String>,
     #[serde(default)]
     device_class: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
 }
 
 impl DeviceConfig {
@@ -53,6 +55,7 @@ impl DeviceConfig {
             organize_by_month: false,
             device_name: None,
             device_class: None,
+            platform: None,
         }
     }
 }
@@ -437,6 +440,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             name: "Vasu's iPhone 16 Pro".into(),
             device_class: "iPhone".into(),
             connection: "usb".into(),
+            platform: "ios".into(),
         };
         let d2 = ConnectedDevice {
             udid: "00008130-009F8E7D6C5B0002".into(),
@@ -444,6 +448,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             name: "Vasu's iPad 8".into(),
             device_class: "iPad".into(),
             connection: "usb".into(),
+            platform: "ios".into(),
         };
         let cfg = DeviceConfig::with_dir(dst);
         let mut s1 = DeviceSession::new(d1.clone(), Some(base.join("iphone_dcim")));
@@ -464,12 +469,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Saved Backup")
                 .to_string();
+            let is_android = cfg.platform.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("android"))
+                || udid.starts_with("android:");
             let dev = ConnectedDevice {
                 udid: udid.clone(),
                 device_id: 0,
                 name: cfg.device_name.clone().unwrap_or(fallback_name),
-                device_class: cfg.device_class.clone().unwrap_or_else(|| "iPhone".into()),
+                device_class: cfg
+                    .device_class
+                    .clone()
+                    .unwrap_or_else(|| if is_android { "Android" } else { "iPhone" }.into()),
                 connection: "offline".into(),
+                platform: cfg
+                    .platform
+                    .clone()
+                    .unwrap_or_else(|| if is_android { "android" } else { "ios" }.into()),
             };
             let mut s = DeviceSession::new(dev.clone(), None);
             s.scan(cfg);
@@ -677,7 +691,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let empty_page = adw::StatusPage::builder()
         .icon_name("phone-symbolic")
         .title("No Device or Backup Selected")
-        .description("Select a saved backup folder from the sidebar to browse or import folders/.zip files offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)")
+        .description("Select a saved backup folder from the sidebar to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB.")
         .build();
 
     let no_folder_choose_btn = gtk4::Button::builder()
@@ -828,6 +842,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let free_phone_btn = free_phone_btn.clone();
         let retry_failed_btn = retry_failed_btn.clone();
         let backup_btn = backup_btn.clone();
+        let f_aae = f_aae.clone();
+        let f_all = f_all.clone();
         let no_folder_page = no_folder_page.clone();
         let stack = stack.clone();
         let flow_grid = flow_grid.clone();
@@ -884,6 +900,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
             let has_folder = st.configs.contains_key(udid);
             let is_offline = sess.device.connection.eq_ignore_ascii_case("offline");
+            let is_android = sess.device.platform.eq_ignore_ascii_case("android")
+                || sess.device.device_class.eq_ignore_ascii_case("android")
+                || sess.device.udid.starts_with("android:");
+            f_aae.set_visible(!is_android);
+            if is_android && f_aae.is_active() {
+                f_all.set_active(true);
+            }
             import_btn.set_sensitive(has_folder);
             verify_btn.set_sensitive(has_folder);
             scan_btn.set_sensitive(has_folder);
@@ -1517,10 +1540,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     for d in &live_devs {
                         if let Some(c) = st.configs.get_mut(&d.udid)
                             && (c.device_name.as_deref() != Some(d.name.as_str())
-                                || c.device_class.as_deref() != Some(d.device_class.as_str()))
+                                || c.device_class.as_deref() != Some(d.device_class.as_str())
+                                || c.platform.as_deref() != Some(d.platform.as_str()))
                         {
                             c.device_name = Some(d.name.clone());
                             c.device_class = Some(d.device_class.clone());
+                            c.platform = Some(d.platform.clone());
                             cfg_dirty = true;
                         }
                     }
@@ -1538,12 +1563,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("Saved Backup")
                                 .to_string();
+                            let is_android = cfg.platform.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("android"))
+                                || udid.starts_with("android:");
                             merged.push(ConnectedDevice {
                                 udid: udid.clone(),
                                 device_id: 0,
                                 name: cfg.device_name.clone().unwrap_or(fallback_name),
-                                device_class: cfg.device_class.clone().unwrap_or_else(|| "iPhone".into()),
+                                device_class: cfg
+                                    .device_class
+                                    .clone()
+                                    .unwrap_or_else(|| if is_android { "Android" } else { "iPhone" }.into()),
                                 connection: "offline".into(),
+                                platform: cfg
+                                    .platform
+                                    .clone()
+                                    .unwrap_or_else(|| if is_android { "android" } else { "ios" }.into()),
                             });
                         }
                     }
@@ -1851,6 +1885,14 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
         .or_else(|| st_ref.devices.first().map(|d| d.udid.clone()));
 
     if let Some(udid) = udid_opt {
+        let is_android = st_ref
+            .sessions
+            .get(&udid)
+            .is_some_and(|s| {
+                s.device.platform.eq_ignore_ascii_case("android")
+                    || s.device.device_class.eq_ignore_ascii_case("android")
+            })
+            || udid.starts_with("android:");
         let cfg = st_ref
             .configs
             .get(&udid)
@@ -1986,8 +2028,10 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
 
         rules_group.add(&sw_auto);
         rules_group.add(&sw_vid);
-        rules_group.add(&sw_aae);
-        rules_group.add(&sw_prune);
+        if !is_android {
+            rules_group.add(&sw_aae);
+            rules_group.add(&sw_prune);
+        }
         rules_group.add(&sw_date);
         rules_group.add(&sw_month);
         rules_group.add(&migrate_row);
@@ -2023,6 +2067,12 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
         &adw::ActionRow::builder()
             .title("iPhone: Keep Originals")
             .subtitle("On iPhone: Settings → Photos → Transfer to Mac or PC → Keep Originals (disables conversion)")
+            .build(),
+    );
+    safety_group.add(
+        &adw::ActionRow::builder()
+            .title("Android: File Transfer / MTP")
+            .subtitle("Plug in via USB and choose File Transfer / MTP. Scans DCIM, Pictures, Movies, and Download without USB Debugging.")
             .build(),
     );
     safety_group.add(

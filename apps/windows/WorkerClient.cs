@@ -15,6 +15,12 @@ public sealed class ConnectedDevice
     public string name { get; set; } = "";
     public string device_class { get; set; } = "iPhone";
     public string connection { get; set; } = "usb";
+    public string platform { get; set; } = "ios";
+
+    public bool IsAndroid =>
+        string.Equals(platform, "android", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(device_class, "Android", StringComparison.OrdinalIgnoreCase)
+        || udid.StartsWith("android:", StringComparison.Ordinal);
 }
 
 public sealed class WorkerClient : IDisposable

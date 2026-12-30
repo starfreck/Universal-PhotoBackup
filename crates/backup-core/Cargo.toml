@@ -16,11 +16,22 @@ thiserror = "2.0"
 tokio = { version = "1.45", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+nusb = { version = "0.2", features = ["tokio"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.59", features = [
+    "Win32_Devices_PortableDevices",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [dev-dependencies]
 tempfile = "3.20"
