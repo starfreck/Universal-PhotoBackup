@@ -98,6 +98,9 @@ public sealed partial class MainWindow : Window
     private string? _backupDir;
     private bool _isRunning;
     private bool _isVerifying;
+    private bool _isImporting;
+    private bool _isCancelling;
+    private bool _isPaused;
     private double _completedBytes;
     private double _totalPendingBytes;
     private readonly Stopwatch _transferWatch = new();
@@ -326,15 +329,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SetRunning(bool running, bool verifying = false)
+    private void SetRunning(bool running, bool verifying = false, bool importing = false)
     {
         _isRunning = running;
         _isVerifying = verifying;
+        _isImporting = importing;
+        if (!running) _isCancelling = false;
         ProgressRow.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         BackupProgress.Value = 0;
         ProgressText.Text = "0%";
-        BackupBtnLabel.Text = running ? "Pause" : "Backup";
+        BackupBtn.IsEnabled = !string.IsNullOrEmpty(_backupDir) && !_isCancelling;
+        BackupBtnLabel.Text = _isCancelling ? "Pausing..." : (running ? "Pause" : (_isPaused ? "Resume" : "Backup"));
         BackupBtnIcon.Glyph = running ? "\uE769" : "\uE768";
+        UpdateRetryFailedButton();
         UpdateEmptyState();
     }
 
@@ -389,6 +396,7 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "file_progress")
         {
+            if (_isCancelling) return;
             var destName = root.GetProperty("dest_name").GetString() ?? "";
             var written = root.GetProperty("bytes_written").GetDouble();
             var total = root.GetProperty("total_bytes").GetDouble();
@@ -398,6 +406,13 @@ public sealed partial class MainWindow : Window
                 BackupProgress.Value = pct;
                 ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
                 StatusText.Text = $"Verifying {destName}...";
+            }
+            else if (_isImporting && total > 0)
+            {
+                var pct = Math.Min(1.0, written / total);
+                BackupProgress.Value = pct;
+                ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
+                StatusText.Text = $"Importing {destName}...";
             }
             else
             {
@@ -476,11 +491,20 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "backup_complete" || type == "verify_complete" || type == "import_complete")
         {
+            var cancelled = root.TryGetProperty("cancelled", out var ce) && ce.GetBoolean();
+            _isPaused = cancelled && type == "backup_complete";
             SetRunning(false);
-            StatusBanner.Severity = InfoBarSeverity.Success;
-            StatusBanner.Title = "Complete";
-            StatusBanner.Message = $"Finished: {type}";
-            StatusBanner.IsOpen = true;
+            if (cancelled)
+            {
+                StatusText.Text = "Paused";
+            }
+            else
+            {
+                StatusBanner.Severity = InfoBarSeverity.Success;
+                StatusBanner.Title = "Complete";
+                StatusBanner.Message = $"Finished: {type}";
+                StatusBanner.IsOpen = true;
+            }
             OnScanClick(this, new RoutedEventArgs());
         }
         else if (type == "error")
@@ -968,12 +992,16 @@ public sealed partial class MainWindow : Window
     {
         if (_isRunning)
         {
+            if (_isCancelling) return;
+            _isCancelling = true;
+            BackupBtn.IsEnabled = false;
+            BackupBtnLabel.Text = "Pausing...";
+            StatusText.Text = "Pausing...";
             _worker?.Send(new { type = "cancel" });
-            SetRunning(false);
-            StatusText.Text = "Paused";
             return;
         }
         if (_activeUdid is null || _backupDir is null) return;
+        _isPaused = false;
         _lastRunFailedPaths.Clear();
         _completedBytes = 0;
         _transferWatch.Restart();
@@ -997,8 +1025,9 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
+        _isPaused = false;
         _transferWatch.Restart();
-        SetRunning(true, verifying: false);
+        SetRunning(true, verifying: false, importing: true);
         _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
     }
 }

@@ -357,6 +357,88 @@ async fn import_zip_archive_direct_and_nested_deduplicates() {
 }
 
 #[tokio::test]
+async fn import_skips_appledouble_and_recovers_exif_date_and_supports_clean_cancel() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E00BB";
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: false,
+    };
+
+    // AppleDouble resource fork outside __MACOSX must be skipped, and real JPG keeps content.
+    fs::write(src_dir.path().join("._IMG_0001.JPG"), b"appledouble-junk").unwrap();
+    fs::write(src_dir.path().join("IMG_REAL.JPG"), b"real-jpg-bytes").unwrap();
+
+    // Minimal valid TIFF+EXIF inside JPEG APP1 marker with DateTimeOriginal = "2021:07:04 12:00:00".
+    let mut exif_jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    let dt = b"2021:07:04 12:00:00\0";
+    // TIFF header (little-endian II*): 0th IFD at offset 8 -> 1 tag (ExifOffset 0x8769) -> Exif IFD at offset 26 -> 1 tag (DateTimeOriginal 0x9003) -> value at offset 44
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"Exif\0\0");
+    tiff.extend_from_slice(b"II\x2A\x00\x08\x00\x00\x00"); // little-endian, IFD0 @ 8
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // IFD0 count = 1
+    tiff.extend_from_slice(&0x8769u16.to_le_bytes()); // ExifIFDPointer
+    tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
+    tiff.extend_from_slice(&1u32.to_le_bytes()); // count
+    tiff.extend_from_slice(&26u32.to_le_bytes()); // offset to Exif IFD
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+    // Offset 26: Exif IFD
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // Exif IFD count = 1
+    tiff.extend_from_slice(&0x9003u16.to_le_bytes()); // DateTimeOriginal
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(dt.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&44u32.to_le_bytes()); // offset to string
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+    tiff.extend_from_slice(dt);
+    let seg_len = (tiff.len() + 2) as u16;
+    exif_jpg.extend_from_slice(&seg_len.to_be_bytes());
+    exif_jpg.extend_from_slice(&tiff);
+    exif_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    fs::write(src_dir.path().join("IMG_EXIF.JPG"), &exif_jpg).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (imp, dup, fail) = backup_core::sync::import_existing_backup_with_layout(
+        udid,
+        dst_dir.path(),
+        src_dir.path(),
+        filter,
+        true,
+        true,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((imp, dup, fail), (2, 0, 0));
+    assert!(!dst_dir.path().join("._IMG_0001.JPG").exists());
+    assert!(dst_dir.path().join("2021/07/2021-07-04_IMG_EXIF.JPG").exists());
+
+    // Pre-cancelled run leaves 0 temp files and copies 0 files.
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (c2, d2, f2) = backup_core::sync::import_existing_backup_with_layout(
+        udid,
+        dst_dir.path(),
+        src_dir.path(),
+        filter,
+        false,
+        false,
+        cancel,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((c2, d2, f2), (0, 0, 0));
+    let meta_dir = dst_dir.path().join(".iphone-backup");
+    let leftovers: Vec<_> = fs::read_dir(&meta_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("tmp_"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[tokio::test]
 async fn legacy_db_migrates_safely_and_coexists_with_year_month_layout() {
     let src_dir = tempdir().unwrap();
     let dst_dir = tempdir().unwrap();

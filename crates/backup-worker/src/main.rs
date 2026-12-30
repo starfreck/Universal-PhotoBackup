@@ -278,6 +278,7 @@ async fn main() {
                             copied_count,
                             skipped_count,
                             failed_count,
+                            cancelled: cancel.load(Ordering::Relaxed),
                         });
                     }
                     Err(err) => emit_event(&WorkerEvent::Error {
@@ -373,6 +374,7 @@ async fn main() {
                             missing_count,
                             corrupted_count,
                             orphan_aae_removed,
+                            cancelled: cancel.load(Ordering::Relaxed),
                         });
                     }
                     Err(err) => emit_event(&WorkerEvent::Error {
@@ -486,6 +488,7 @@ async fn main() {
                             imported_count,
                             deduped_count,
                             failed_count,
+                            cancelled: cancel.load(Ordering::Relaxed),
                         });
                     }
                     Err(err) => emit_event(&WorkerEvent::Error {

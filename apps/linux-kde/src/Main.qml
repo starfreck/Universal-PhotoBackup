@@ -70,9 +70,9 @@ Kirigami.ApplicationWindow {
                 onTriggered: bridge.startBackupSelected(Object.keys(root.selectedPaths))
             },
             Kirigami.Action {
-                text: bridge.isRunning ? "Pause" : "Start Backup"
+                text: bridge.isCancelling ? "Pausing..." : (bridge.isRunning ? "Pause" : (bridge.isPaused ? "Resume" : "Start Backup"))
                 icon.name: bridge.isRunning ? "media-playback-pause" : "media-playback-start"
-                enabled: bridge.backupDir.length > 0
+                enabled: bridge.backupDir.length > 0 && !bridge.isCancelling
                 onTriggered: bridge.isRunning ? bridge.cancel() : bridge.startBackup()
             },
             Kirigami.Action {

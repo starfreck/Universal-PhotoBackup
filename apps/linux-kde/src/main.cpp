@@ -30,6 +30,8 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(int failedCount READ failedCount NOTIFY itemsChanged)
     Q_PROPERTY(int backedUpCount READ backedUpCount NOTIFY itemsChanged)
     Q_PROPERTY(bool isRunning READ isRunning NOTIFY runningChanged)
+    Q_PROPERTY(bool isCancelling READ isCancelling NOTIFY runningChanged)
+    Q_PROPERTY(bool isPaused READ isPaused NOTIFY runningChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
     Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
@@ -95,6 +97,8 @@ public:
         return c;
     }
     bool isRunning() const { return isRunning_; }
+    bool isCancelling() const { return isCancelling_; }
+    bool isPaused() const { return isPaused_; }
     double progressValue() const { return progressValue_; }
     QString filterMode() const { return filterMode_; }
     QString searchText() const { return searchText_; }
@@ -231,6 +235,9 @@ public:
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = false;
+        isImporting_ = false;
+        isCancelling_ = false;
+        isPaused_ = false;
         completedBytes_ = 0;
         progressValue_ = 0.0;
         transferTimer_.restart();
@@ -252,18 +259,21 @@ public:
     }
 
     Q_INVOKABLE void cancel() {
-        send({{"type", "cancel"}});
-        isRunning_ = false;
-        isVerifying_ = false;
-        statusLine_ = "Paused";
+        if (!isRunning_ || isCancelling_) return;
+        isCancelling_ = true;
+        statusLine_ = "Pausing...";
         emit runningChanged();
         emit statusChanged();
+        send({{"type", "cancel"}});
     }
 
     Q_INVOKABLE void verify() {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = true;
+        isImporting_ = false;
+        isCancelling_ = false;
+        isPaused_ = false;
         progressValue_ = 0.0;
         emit runningChanged();
         emit progressChanged();
@@ -274,8 +284,13 @@ public:
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = false;
+        isImporting_ = true;
+        isCancelling_ = false;
+        isPaused_ = false;
+        progressValue_ = 0.0;
         transferTimer_.restart();
         emit runningChanged();
+        emit progressChanged();
         send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}});
     }
 
@@ -457,12 +472,16 @@ private:
             thumbs_.insert(ev["remote_path"].toString(), ev["thumb_path"].toString());
             rebuildFiltered();
         } else if (type == "file_progress") {
+            if (isCancelling_) return;
             const double written = ev["bytes_written"].toDouble();
             const double total = ev["total_bytes"].toDouble();
             const QString dn = ev["dest_name"].toString();
             if (isVerifying_ && total > 0) {
                 progressValue_ = qMin(1.0, written / total);
                 statusLine_ = QString("Verifying %1...").arg(dn);
+            } else if (isImporting_ && total > 0) {
+                progressValue_ = qMin(1.0, written / total);
+                statusLine_ = QString("Importing %1...").arg(dn);
             } else {
                 const double done = completedBytes_ + written;
                 if (totalPendingBytes_ > 0) {
@@ -527,10 +546,18 @@ private:
             emit statusChanged();
             scan();
         } else if (type == "backup_complete" || type == "verify_complete" || type == "import_complete") {
+            const bool cancelled = ev["cancelled"].toBool(false);
             isRunning_ = false;
             isVerifying_ = false;
-            progressValue_ = 1.0;
-            statusLine_ = QString("Finished: %1").arg(type);
+            isImporting_ = false;
+            isCancelling_ = false;
+            isPaused_ = cancelled && type == "backup_complete";
+            if (cancelled) {
+                statusLine_ = QString("Paused");
+            } else {
+                progressValue_ = 1.0;
+                statusLine_ = QString("Finished: %1").arg(type);
+            }
             emit runningChanged();
             emit progressChanged();
             emit statusChanged();
@@ -572,6 +599,9 @@ private:
     QSet<QString> lastRunFailedPaths_;
     bool isRunning_{false};
     bool isVerifying_{false};
+    bool isImporting_{false};
+    bool isCancelling_{false};
+    bool isPaused_{false};
     double progressValue_{0.0};
     double completedBytes_{0.0};
     double totalPendingBytes_{0.0};

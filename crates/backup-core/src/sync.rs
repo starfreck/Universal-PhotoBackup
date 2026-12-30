@@ -226,6 +226,7 @@ where
     F: FnMut(u64),
     H: FnOnce(&str) -> Option<String>,
 {
+    let never_cancel = AtomicBool::new(false);
     let (dest, hex, written, _) = atomic_copy_and_hash_with_dedup(
         reader,
         backup_dir,
@@ -233,6 +234,7 @@ where
         udid,
         desired_name,
         mtime_secs,
+        &never_cancel,
         find_existing_by_hash,
         on_progress,
     )
@@ -248,6 +250,7 @@ async fn atomic_copy_and_hash_with_dedup<R, F, H>(
     udid: &str,
     desired_name: &str,
     mtime_secs: i64,
+    cancel: &AtomicBool,
     find_existing_by_hash: H,
     mut on_progress: F,
 ) -> Result<(String, String, u64, bool), BackupError>
@@ -270,9 +273,15 @@ where
 
         let read_fut = async {
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(BackupError::Device("cancelled".into()));
+                }
                 let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
                 let mut filled = 0usize;
                 while filled < COPY_CHUNK_BYTES {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(BackupError::Device("cancelled".into()));
+                    }
                     let n = reader.read(&mut chunk[filled..]).await?;
                     if n == 0 {
                         break;
@@ -612,6 +621,7 @@ where
             udid,
             &desired_name,
             rf.mtime_secs,
+            cancel.as_ref(),
             |hash| {
                 known_hashes
                     .get(hash)
@@ -677,6 +687,9 @@ where
                 }
             }
             Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 failed_count += 1;
                 let msg = format!("failed to copy {}: {err}", rf.remote_path);
                 append_backup_log(&meta_dir, &msg);
@@ -1222,6 +1235,7 @@ where
         if !is_zip {
             return Ok((0, 0, 0));
         }
+        let mut dummy_processed = 0u64;
         import_zip_archive(
             source_dir,
             udid,
@@ -1230,6 +1244,8 @@ where
             filter,
             date_prefix,
             organize_by_month,
+            0,
+            &mut dummy_processed,
             &cancel,
             &mut index,
             &mut known_hashes,
@@ -1256,12 +1272,27 @@ where
         .list_media(filter)
         .await?
         .into_iter()
-        .filter(|rf| !rf.remote_path.split('/').any(|seg| seg == ".iphone-backup"))
+        .filter(|rf| {
+            !rf.file_name.starts_with("._")
+                && !rf.remote_path.split('/').any(|seg| seg == ".iphone-backup" || seg == "__MACOSX")
+        })
         .collect();
 
-    // Parallel BLAKE3 pre-hash in-place so duplicates skip temp copies altogether.
+    let total_import_bytes: u64 = files.iter().map(|f| f.size).sum::<u64>()
+        + zip_paths
+            .iter()
+            .filter_map(|zp| std::fs::File::open(zp).ok().and_then(|f| zip::ZipArchive::new(f).ok()))
+            .map(|mut a| {
+                (0..a.len())
+                    .filter_map(|i| a.by_index(i).ok().map(|e| if e.is_dir() { 0 } else { e.size() }))
+                    .sum::<u64>()
+            })
+            .sum::<u64>();
+    let mut processed_import_bytes: u64 = 0;
+
+    // Parallel BLAKE3 pre-hash in-place and recover EXIF capture timestamp when file mtime was reset.
     let src_root = source_dir.to_path_buf();
-    let hashed_files: Vec<(RemoteMediaFile, Result<String, std::io::Error>)> =
+    let hashed_files: Vec<(RemoteMediaFile, Result<(String, Option<i64>), std::io::Error>)> =
         tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
             files
@@ -1269,9 +1300,13 @@ where
                 .map(|rf| {
                     let full = src_root.join(rf.remote_path.trim_start_matches('/'));
                     let hash_res = std::fs::File::open(&full).and_then(|mut f| {
+                        let mut prefix = [0u8; 64 * 1024];
+                        let n = std::io::Read::read(&mut f, &mut prefix)?;
+                        let exif_ts = read_exif_capture_unix_secs(&prefix[..n]);
                         let mut hasher = blake3::Hasher::new();
+                        hasher.update(&prefix[..n]);
                         hasher.update_reader(&mut f)?;
-                        Ok(hasher.finalize().to_hex().to_string())
+                        Ok((hasher.finalize().to_hex().to_string(), exif_ts))
                     });
                     (rf, hash_res)
                 })
@@ -1284,11 +1319,11 @@ where
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let remote_key = format!("imported://{}", rf.remote_path.trim_start_matches('/'));
-        let blake3_hex = match hash_res {
-            Ok(h) => h,
+        let (blake3_hex, exif_ts) = match hash_res {
+            Ok(pair) => pair,
             Err(err) => {
                 failed_count += 1;
+                processed_import_bytes += rf.size;
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
                     message: format!("failed to read {}: {err}", rf.remote_path),
@@ -1296,6 +1331,12 @@ where
                 continue;
             }
         };
+        let effective_mtime = exif_ts.unwrap_or(rf.mtime_secs);
+        let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
+        let remote_key = format!(
+            "imported://{short_hash}/{}",
+            rf.remote_path.trim_start_matches('/')
+        );
 
         let existing = known_hashes
             .get(&blake3_hex)
@@ -1306,6 +1347,16 @@ where
         {
             deduped_count += 1;
             dedup_bytes += rf.size;
+            processed_import_bytes += rf.size;
+            if total_import_bytes > 0 {
+                emit(WorkerEvent::FileProgress {
+                    udid: udid.to_string(),
+                    remote_path: remote_key,
+                    dest_name: rf.file_name.clone(),
+                    bytes_written: processed_import_bytes,
+                    total_bytes: total_import_bytes,
+                });
+            }
             continue;
         }
 
@@ -1313,6 +1364,7 @@ where
             Ok(r) => r,
             Err(err) => {
                 failed_count += 1;
+                processed_import_bytes += rf.size;
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
                     message: format!("failed to open {}: {err}", rf.remote_path),
@@ -1322,17 +1374,19 @@ where
         };
 
         let desired_name =
-            format_dest_rel_path(rf.mtime_secs, &rf.file_name, date_prefix, organize_by_month);
+            format_dest_rel_path(effective_mtime, &rf.file_name, date_prefix, organize_by_month);
         let udid_str = udid.to_string();
-        let total_bytes = rf.size;
+        let agg_base = processed_import_bytes;
+        let agg_total = total_import_bytes.max(1);
 
-        let copy_res = atomic_copy_and_hash(
+        let copy_res = atomic_copy_and_hash_with_dedup(
             &mut reader,
             backup_dir,
             &meta_dir,
             udid,
             &desired_name,
-            rf.mtime_secs,
+            effective_mtime,
+            cancel.as_ref(),
             |hash| {
                 known_hashes
                     .get(hash)
@@ -1344,16 +1398,17 @@ where
                     udid: udid_str.clone(),
                     remote_path: remote_key.clone(),
                     dest_name: desired_name.clone(),
-                    bytes_written,
-                    total_bytes,
+                    bytes_written: agg_base + bytes_written,
+                    total_bytes: agg_total,
                 });
             },
         )
         .await;
 
         match copy_res {
-            Ok((dest_name, blake3_hex, actual_size)) => {
+            Ok((dest_name, blake3_hex, actual_size, _)) => {
                 imported_count += 1;
+                processed_import_bytes += actual_size;
                 known_hashes.insert(blake3_hex.clone(), dest_name.clone());
                 let now_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1363,7 +1418,7 @@ where
                 pending_batch.push(BackedUpEntry {
                     remote_path: remote_key,
                     file_size: actual_size,
-                    mtime_secs: rf.mtime_secs,
+                    mtime_secs: effective_mtime,
                     blake3_hex,
                     dest_name,
                     backed_up_at: now_secs,
@@ -1375,7 +1430,11 @@ where
                 }
             }
             Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
                 failed_count += 1;
+                processed_import_bytes += rf.size;
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
                     message: format!("failed to import {}: {err}", rf.remote_path),
@@ -1396,6 +1455,8 @@ where
             filter,
             date_prefix,
             organize_by_month,
+            total_import_bytes,
+            &mut processed_import_bytes,
             &cancel,
             &mut index,
             &mut known_hashes,
@@ -1457,6 +1518,33 @@ fn civil_to_unix_secs(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8)
     days * 86_400 + hour as i64 * 3_600 + min as i64 * 60 + sec as i64
 }
 
+fn read_exif_capture_unix_secs(prefix: &[u8]) -> Option<i64> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(prefix))
+        .ok()?;
+    let field = exif
+        .get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
+        .or_else(|| exif.get_field(exif::Tag::DateTimeDigitized, exif::In::PRIMARY))?;
+    let exif::Value::Ascii(ref vals) = field.value else {
+        return None;
+    };
+    let s = std::str::from_utf8(vals.first()?).ok()?.trim();
+    // "YYYY:MM:DD HH:MM:SS"
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u8 = s[5..7].parse().ok()?;
+    let d: u8 = s[8..10].parse().ok()?;
+    let hh: u8 = s[11..13].parse().ok()?;
+    let mm: u8 = s[14..16].parse().ok()?;
+    let ss: u8 = s[17..19].parse().ok()?;
+    if y < 1990 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(civil_to_unix_secs(y, m, d, hh, mm, ss))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_zip_archive<E>(
     zip_path: &Path,
@@ -1466,6 +1554,8 @@ fn import_zip_archive<E>(
     filter: MediaFilter,
     date_prefix: bool,
     organize_by_month: bool,
+    total_import_bytes: u64,
+    processed_import_bytes: &mut u64,
     cancel: &AtomicBool,
     index: &mut BackupIndex,
     known_hashes: &mut HashMap<String, String>,
@@ -1493,6 +1583,14 @@ where
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
+    let archive_total_bytes: u64 = if total_import_bytes > 0 {
+        total_import_bytes
+    } else {
+        (0..archive.len())
+            .filter_map(|idx| archive.by_index(idx).ok().map(|e| if e.is_dir() { 0 } else { e.size() }))
+            .sum::<u64>()
+            .max(1)
+    };
 
     for i in 0..archive.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -1522,11 +1620,11 @@ where
         let Some(base_name) = Path::new(&entry_name).file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_supported_media(base_name, filter) {
+        if base_name.starts_with("._") || !is_supported_media(base_name, filter) {
             continue;
         }
 
-        let mtime_secs = entry
+        let zip_mtime = entry
             .last_modified()
             .map(|dt| {
                 civil_to_unix_secs(
@@ -1540,47 +1638,55 @@ where
             })
             .filter(|t| *t > 0)
             .unwrap_or(0);
-        let desired_name =
-            format_dest_rel_path(mtime_secs, base_name, date_prefix, organize_by_month);
-        let remote_key = format!("imported-zip://{zip_label}!/{entry_name}");
-        let total_bytes = entry.size();
-        let flat_zip_leaf = Path::new(&desired_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(base_name);
-        let tmp_path = meta_dir.join(format!("tmp_{short_udid}_zip_{i}_{flat_zip_leaf}"));
+        let tmp_path = meta_dir.join(format!("tmp_{short_udid}_zip_{i}_{base_name}"));
+        let agg_base = *processed_import_bytes;
 
-        let stream_res: Result<(String, u64), std::io::Error> = (|| {
+        let stream_res: Result<(String, u64, Option<i64>, bool), std::io::Error> = (|| {
             let mut tmp_file = std::fs::File::create(&tmp_path)?;
             let mut hasher = blake3::Hasher::new();
             let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+            let mut header_buf = Vec::new();
             let mut written = 0u64;
+            let mut was_cancelled = false;
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    break;
+                }
                 let n = entry.read(&mut buf)?;
                 if n == 0 {
                     break;
+                }
+                if header_buf.len() < 64 * 1024 {
+                    let take = (64 * 1024 - header_buf.len()).min(n);
+                    header_buf.extend_from_slice(&buf[..take]);
                 }
                 hasher.update(&buf[..n]);
                 tmp_file.write_all(&buf[..n])?;
                 written += n as u64;
                 emit(WorkerEvent::FileProgress {
                     udid: udid.to_string(),
-                    remote_path: remote_key.clone(),
-                    dest_name: desired_name.clone(),
-                    bytes_written: written,
-                    total_bytes,
+                    remote_path: format!("imported-zip://{zip_label}!/{entry_name}"),
+                    dest_name: base_name.to_string(),
+                    bytes_written: agg_base + written,
+                    total_bytes: archive_total_bytes,
                 });
             }
+            if was_cancelled {
+                return Ok((String::new(), written, None, true));
+            }
             tmp_file.sync_all()?;
-            if mtime_secs > 0 {
-                let captured = UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs as u64);
+            let exif_ts = read_exif_capture_unix_secs(&header_buf);
+            let effective_ts = exif_ts.unwrap_or(zip_mtime);
+            if effective_ts > 0 {
+                let captured = UNIX_EPOCH + std::time::Duration::from_secs(effective_ts as u64);
                 let _ = tmp_file.set_modified(captured);
             }
-            Ok((hasher.finalize().to_hex().to_string(), written))
+            Ok((hasher.finalize().to_hex().to_string(), written, exif_ts, false))
         })();
 
-        let (blake3_hex, actual_size) = match stream_res {
-            Ok(pair) => pair,
+        let (blake3_hex, actual_size, exif_ts, was_cancelled) = match stream_res {
+            Ok(tuple) => tuple,
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 *failed_count += 1;
@@ -1591,6 +1697,16 @@ where
                 continue;
             }
         };
+
+        if was_cancelled {
+            let _ = std::fs::remove_file(&tmp_path);
+            break;
+        }
+
+        *processed_import_bytes += actual_size;
+        let effective_mtime = exif_ts.unwrap_or(zip_mtime);
+        let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
+        let remote_key = format!("imported-zip://{short_hash}/{zip_label}!/{entry_name}");
 
         let existing = known_hashes
             .get(&blake3_hex)
@@ -1605,7 +1721,9 @@ where
             continue;
         }
 
-        let dest_name = resolve_dest_filename(backup_dir, &desired_name, &blake3_hex, mtime_secs);
+        let desired_name =
+            format_dest_rel_path(effective_mtime, base_name, date_prefix, organize_by_month);
+        let dest_name = resolve_dest_filename(backup_dir, &desired_name, &blake3_hex, effective_mtime);
         let dest_path = backup_dir.join(&dest_name);
         if let Some(parent) = dest_path.parent()
             && let Err(err) = std::fs::create_dir_all(parent)
@@ -1638,7 +1756,7 @@ where
         pending_batch.push(BackedUpEntry {
             remote_path: remote_key,
             file_size: actual_size,
-            mtime_secs,
+            mtime_secs: effective_mtime,
             blake3_hex,
             dest_name,
             backed_up_at: now_secs,

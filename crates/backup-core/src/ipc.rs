@@ -167,6 +167,8 @@ pub enum WorkerEvent {
         copied_count: usize,
         skipped_count: usize,
         failed_count: usize,
+        #[serde(default)]
+        cancelled: bool,
     },
     VerifyComplete {
         udid: String,
@@ -174,12 +176,16 @@ pub enum WorkerEvent {
         missing_count: usize,
         corrupted_count: usize,
         orphan_aae_removed: usize,
+        #[serde(default)]
+        cancelled: bool,
     },
     ImportComplete {
         udid: String,
         imported_count: usize,
         deduped_count: usize,
         failed_count: usize,
+        #[serde(default)]
+        cancelled: bool,
     },
     DeletedFromDisk {
         udid: String,

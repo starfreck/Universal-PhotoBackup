@@ -234,6 +234,9 @@ final class DeviceSession: ObservableObject {
     @Published var searchText: String = ""
     @Published var isRunning = false
     @Published var isVerifying = false
+    @Published var isImporting = false
+    @Published var isCancelling = false
+    @Published var isPaused = false
     @Published var statusLine = "Ready. Click Scan to load photos"
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
@@ -292,6 +295,9 @@ final class DeviceSession: ObservableObject {
         lastRunFailedPaths.removeAll()
         isRunning = true
         isVerifying = false
+        isImporting = false
+        isCancelling = false
+        isPaused = false
         completedBytes = 0
         progressValue = 0
         transferStartedAt = Date()
@@ -355,17 +361,19 @@ final class DeviceSession: ObservableObject {
     }
 
     func cancel() {
+        guard isRunning, !isCancelling else { return }
+        isCancelling = true
+        statusLine = "Pausing..."
         worker?.send(["type": "cancel"])
-        isRunning = false
-        isVerifying = false
-        transferStartedAt = nil
-        statusLine = "Paused"
     }
 
     func verify(cfg: DeviceConfig) {
         lastConfig = cfg
         isRunning = true
         isVerifying = true
+        isImporting = false
+        isCancelling = false
+        isPaused = false
         progressValue = 0
         transferStartedAt = Date()
         statusLine = "Verifying BLAKE3 hashes..."
@@ -380,6 +388,11 @@ final class DeviceSession: ObservableObject {
     func importFolder(sourceDir: String, cfg: DeviceConfig) {
         lastConfig = cfg
         isRunning = true
+        isVerifying = false
+        isImporting = true
+        isCancelling = false
+        isPaused = false
+        progressValue = 0
         transferStartedAt = Date()
         statusLine = "Importing from \(URL(fileURLWithPath: sourceDir).lastPathComponent)..."
         worker?.send([
@@ -527,6 +540,7 @@ final class DeviceSession: ObservableObject {
             let freeStr = freeSpaceBytes.map { " • \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)) free" } ?? ""
             self.statusLine = "\(total) items • \(backed) on phone • \(archived) on disk only • \(pending) pending\(freeStr)"
         case "file_progress":
+            if isCancelling { break }
             let name = event["dest_name"] as? String ?? ""
             let written = (event["bytes_written"] as? NSNumber)?.uint64Value ?? 0
             let total = (event["total_bytes"] as? NSNumber)?.uint64Value ?? 0
@@ -534,6 +548,9 @@ final class DeviceSession: ObservableObject {
             if isVerifying, total > 0 {
                 progressValue = min(1.0, Double(written) / Double(total))
                 statusLine = "Verifying \(name) (\(written)/\(total))..."
+            } else if isImporting, total > 0 {
+                progressValue = min(1.0, Double(written) / Double(total))
+                statusLine = "Importing \(name)..."
             } else {
                 let doneBytes = completedBytes + written
                 var speedSuffix = ""
@@ -581,30 +598,58 @@ final class DeviceSession: ObservableObject {
                 thumbnails[rp] = URL(fileURLWithPath: tp)
             }
         case "backup_complete":
+            let cancelled = event["cancelled"] as? Bool ?? false
             isRunning = false
+            isVerifying = false
+            isImporting = false
+            isCancelling = false
+            isPaused = cancelled
             transferStartedAt = nil
-            progressValue = 1.0
             let copied = event["copied_count"] as? Int ?? 0
             let skipped = event["skipped_count"] as? Int ?? 0
             let failed = event["failed_count"] as? Int ?? 0
-            statusLine = "Done: \(copied) copied, \(skipped) skipped, \(failed) failed"
+            if cancelled {
+                statusLine = "Paused (\(copied) copied)"
+            } else {
+                progressValue = 1.0
+                statusLine = "Done: \(copied) copied, \(skipped) skipped, \(failed) failed"
+            }
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "verify_complete":
+            let cancelled = event["cancelled"] as? Bool ?? false
             isRunning = false
             isVerifying = false
+            isImporting = false
+            isCancelling = false
+            isPaused = false
             transferStartedAt = nil
-            progressValue = 1.0
-            let ok = event["verified_count"] as? Int ?? 0
-            let miss = event["missing_count"] as? Int ?? 0
-            let corr = event["corrupted_count"] as? Int ?? 0
-            statusLine = "Verified: \(ok) OK, \(miss) missing, \(corr) corrupted"
+            if cancelled {
+                statusLine = "Verify paused"
+            } else {
+                progressValue = 1.0
+                let ok = event["verified_count"] as? Int ?? 0
+                let miss = event["missing_count"] as? Int ?? 0
+                let corr = event["corrupted_count"] as? Int ?? 0
+                statusLine = "Verified: \(ok) OK, \(miss) missing, \(corr) corrupted"
+            }
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "import_complete":
+            let cancelled = event["cancelled"] as? Bool ?? false
             isRunning = false
-            progressValue = 1.0
-            let imp = event["imported_count"] as? Int ?? 0
-            let dup = event["deduped_count"] as? Int ?? 0
-            statusLine = "Imported \(imp) files (\(dup) duplicates skipped)"
+            isVerifying = false
+            isImporting = false
+            isCancelling = false
+            isPaused = false
+            transferStartedAt = nil
+            if cancelled {
+                let imp = event["imported_count"] as? Int ?? 0
+                statusLine = "Import paused (\(imp) imported)"
+            } else {
+                progressValue = 1.0
+                let imp = event["imported_count"] as? Int ?? 0
+                let dup = event["deduped_count"] as? Int ?? 0
+                statusLine = "Imported \(imp) files (\(dup) duplicates skipped)"
+            }
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "deleted_from_disk":
             if let rp = event["remote_path"] as? String {

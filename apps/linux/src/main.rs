@@ -125,6 +125,9 @@ struct DeviceSession {
     view_mode: ViewMode,
     is_running: bool,
     is_verifying: bool,
+    is_importing: bool,
+    is_cancelling: bool,
+    is_paused: bool,
     status_line: String,
     progress_fraction: f64,
     completed_bytes: u64,
@@ -176,6 +179,9 @@ impl DeviceSession {
             view_mode: ViewMode::Grid,
             is_running: false,
             is_verifying: false,
+            is_importing: false,
+            is_cancelling: false,
+            is_paused: false,
             status_line: "Ready. Click Scan to load photos".into(),
             progress_fraction: 0.0,
             completed_bytes: 0,
@@ -207,6 +213,9 @@ impl DeviceSession {
         self.last_run_failed_paths.clear();
         self.is_running = true;
         self.is_verifying = false;
+        self.is_importing = false;
+        self.is_cancelling = false;
+        self.is_paused = false;
         self.completed_bytes = 0;
         self.progress_fraction = 0.0;
         self.transfer_started_at = Some(std::time::Instant::now());
@@ -264,18 +273,22 @@ impl DeviceSession {
     }
 
     fn cancel(&mut self) {
+        if !self.is_running || self.is_cancelling {
+            return;
+        }
+        self.is_cancelling = true;
+        self.status_line = "Pausing...".into();
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::Cancel);
         }
-        self.is_running = false;
-        self.is_verifying = false;
-        self.transfer_started_at = None;
-        self.status_line = "Paused".into();
     }
 
     fn verify(&mut self, cfg: &DeviceConfig) {
         self.is_running = true;
         self.is_verifying = true;
+        self.is_importing = false;
+        self.is_cancelling = false;
+        self.is_paused = false;
         self.progress_fraction = 0.0;
         self.transfer_started_at = Some(std::time::Instant::now());
         self.status_line = "Verifying BLAKE3 hashes...".into();
@@ -290,6 +303,11 @@ impl DeviceSession {
 
     fn import_folder(&mut self, source_dir: PathBuf, cfg: &DeviceConfig) {
         self.is_running = true;
+        self.is_verifying = false;
+        self.is_importing = true;
+        self.is_cancelling = false;
+        self.is_paused = false;
+        self.progress_fraction = 0.0;
         self.transfer_started_at = Some(std::time::Instant::now());
         self.status_line = format!("Importing from {}...", source_dir.display());
         if let Some(w) = &mut self.worker {
@@ -821,15 +839,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             if failed_cnt > 0 {
                 retry_failed_btn.set_label(&format!("Retry Failed ({failed_cnt})"));
             }
-            backup_btn.set_sensitive(has_folder);
-
-            if !has_folder {
-                title_widget.set_title(&sess.device.name);
-                title_widget.set_subtitle("No folder locked");
-                no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
-                stack.set_visible_child_name("no_folder");
-                return;
-            }
+            backup_btn.set_sensitive(has_folder && !sess.is_cancelling);
 
             let folder_name = st
                 .configs
@@ -843,7 +853,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             progress_bar.set_visible(sess.is_running);
             progress_bar.set_fraction(sess.progress_fraction);
             progress_bar.set_text(Some(&format!("{}%", (sess.progress_fraction * 100.0).round() as i32)));
-            backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
+            backup_btn.set_label(if sess.is_cancelling {
+                "Pausing..."
+            } else if sess.is_running {
+                "Pause"
+            } else if sess.is_paused {
+                "Resume"
+            } else {
+                "Start Backup"
+            });
 
             let mut thumbs_to_fetch = Vec::new();
             for item in &sess.items {
@@ -1474,9 +1492,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             total_bytes,
                             ..
                         } => {
+                            if sess.is_cancelling {
+                                continue;
+                            }
                             if sess.is_verifying && total_bytes > 0 {
                                 sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
                                 sess.status_line = format!("Verifying {dest_name} ({bytes_written}/{total_bytes})...");
+                            } else if sess.is_importing && total_bytes > 0 {
+                                sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
+                                sess.status_line = format!("Importing {dest_name}...");
                             } else {
                                 let done = sess.completed_bytes + bytes_written;
                                 if sess.total_pending_bytes > 0 {
@@ -1530,30 +1554,49 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             copied_count,
                             skipped_count,
                             failed_count,
+                            cancelled,
                             ..
                         } => {
                             sess.is_running = false;
                             sess.is_verifying = false;
+                            sess.is_importing = false;
+                            sess.is_cancelling = false;
+                            sess.is_paused = cancelled;
                             sess.transfer_started_at = None;
-                            sess.progress_fraction = 1.0;
-                            sess.status_line = format!(
-                                "Done: {copied_count} copied, {skipped_count} skipped, {failed_count} failed"
-                            );
+                            if cancelled {
+                                sess.status_line = format!("Paused ({copied_count} copied)");
+                            } else {
+                                sess.progress_fraction = 1.0;
+                                sess.status_line = format!(
+                                    "Done: {copied_count} copied, {skipped_count} skipped, {failed_count} failed"
+                                );
+                            }
+                            if let Some(cfg) = &cfg_opt {
+                                sess.scan(cfg);
+                            }
                         }
                         WorkerEvent::VerifyComplete {
                             verified_count,
                             missing_count,
                             corrupted_count,
                             orphan_aae_removed,
+                            cancelled,
                             ..
                         } => {
                             sess.is_running = false;
                             sess.is_verifying = false;
+                            sess.is_importing = false;
+                            sess.is_cancelling = false;
+                            sess.is_paused = false;
                             sess.transfer_started_at = None;
-                            sess.progress_fraction = 1.0;
-                            sess.status_line = format!(
-                                "Verified: {verified_count} OK, {missing_count} missing, {corrupted_count} corrupted, {orphan_aae_removed} orphan .AAE removed"
-                            );
+                            if cancelled {
+                                sess.status_line = "Verify paused".into();
+                            } else {
+                                sess.progress_fraction = 1.0;
+                                sess.status_line = format!(
+                                    "Verified: {verified_count} OK, {missing_count} missing, {corrupted_count} corrupted, {orphan_aae_removed} orphan .AAE removed"
+                                );
+                            }
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);
                             }
@@ -1589,18 +1632,30 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         WorkerEvent::ImportComplete {
                             imported_count,
                             deduped_count,
+                            cancelled,
                             ..
                         } => {
                             sess.is_running = false;
-                            sess.status_line = format!(
-                                "Imported {imported_count} files ({deduped_count} duplicates skipped)"
-                            );
+                            sess.is_verifying = false;
+                            sess.is_importing = false;
+                            sess.is_cancelling = false;
+                            sess.is_paused = false;
+                            if cancelled {
+                                sess.status_line = format!("Import paused ({imported_count} imported)");
+                            } else {
+                                sess.progress_fraction = 1.0;
+                                sess.status_line = format!(
+                                    "Imported {imported_count} files ({deduped_count} duplicates skipped)"
+                                );
+                            }
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);
                             }
                         }
                         WorkerEvent::Error { message, .. } => {
                             sess.is_running = false;
+                            sess.is_cancelling = false;
+                            sess.is_importing = false;
                             sess.status_line = format!("Error: {message}");
                         }
                         _ => {}

@@ -395,10 +395,11 @@ struct DeviceDetailView: View {
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 if session.isRunning {
-                    Button("Pause", systemImage: "pause.fill") {
+                    Button(session.isCancelling ? "Pausing..." : "Pause", systemImage: "pause.fill") {
                         session.cancel()
                     }
                     .labelStyle(.titleAndIcon)
+                    .disabled(session.isCancelling)
                 } else {
                     if failedCount > 0 {
                         Button("Retry Failed (\(failedCount))", systemImage: "exclamationmark.arrow.circlepath") {
@@ -428,7 +429,7 @@ struct DeviceDetailView: View {
                             session.startBackup(cfg: cfg, onlyRemotePaths: Array(session.selectedIds))
                         }
                     }
-                    Button("Backup", systemImage: "play.fill") {
+                    Button(session.isPaused ? "Resume" : "Backup", systemImage: "play.fill") {
                         session.startBackup(cfg: cfg)
                     }
                     .labelStyle(.titleAndIcon)
