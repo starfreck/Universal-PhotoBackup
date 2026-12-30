@@ -253,6 +253,33 @@ async fn delete_photo_and_verify_prune_orphan_aae() {
 }
 
 #[tokio::test]
+async fn prune_orphan_aae_respects_date_prefix_and_collision_suffixes() {
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0077";
+    let meta_dir = backup_core::lock::ensure_folder_lock(dst_dir.path(), udid).unwrap();
+    let mut index = backup_core::index::BackupIndex::open(&meta_dir).unwrap();
+
+    // Photo without date prefix, sidecar with date prefix.
+    fs::write(dst_dir.path().join("IMG_0020.JPG"), b"jpg").unwrap();
+    fs::write(dst_dir.path().join("2024-05-12_IMG_0020.AAE"), b"<plist/>").unwrap();
+    // Photo with collision suffix, sidecar without.
+    fs::write(dst_dir.path().join("IMG_0021_1798223692_3a05ef96.JPG"), b"jpg2").unwrap();
+    fs::write(dst_dir.path().join("IMG_0021.AAE"), b"<plist/>").unwrap();
+    // iOS IMG_E / IMG_O pairing.
+    fs::write(dst_dir.path().join("IMG_E0022.JPG"), b"jpg3").unwrap();
+    fs::write(dst_dir.path().join("IMG_O0022.AAE"), b"<plist/>").unwrap();
+    // True orphan.
+    fs::write(dst_dir.path().join("IMG_9999.AAE"), b"<plist/>").unwrap();
+
+    let removed = backup_core::sync::prune_orphan_aae(dst_dir.path(), &mut index).unwrap();
+    assert_eq!(removed, 1);
+    assert!(dst_dir.path().join("2024-05-12_IMG_0020.AAE").exists());
+    assert!(dst_dir.path().join("IMG_0021.AAE").exists());
+    assert!(dst_dir.path().join("IMG_O0022.AAE").exists());
+    assert!(!dst_dir.path().join("IMG_9999.AAE").exists());
+}
+
+#[tokio::test]
 async fn import_existing_backup_deduplicates_with_current_and_future_iphone_sync() {
     let manual_old_dir = tempdir().unwrap();
     let iphone_dir = tempdir().unwrap();

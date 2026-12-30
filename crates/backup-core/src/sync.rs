@@ -639,6 +639,59 @@ where
     ))
 }
 
+/// Normalizes a media or sidecar stem so `.AAE` matching survives `YYYY-MM-DD_`
+/// date prefixes, collision suffixes (`_<mtime>_<hash>[_<n>]`), and iOS `IMG_E`/`IMG_O` pairs.
+fn canonical_media_stem(stem: &str) -> String {
+    let mut s = stem.to_ascii_lowercase();
+
+    // Strip leading YYYY-MM-DD_ prefix if present.
+    let bytes = s.as_bytes();
+    if bytes.len() > 11
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && bytes[10] == b'_'
+    {
+        s = s[11..].to_string();
+    }
+
+    // Strip optional trailing collision suffix: _<digits>_<8 hex>[_<digits>].
+    let parts: Vec<&str> = s.rsplitn(4, '_').collect();
+    let trimmed = if parts.len() == 4
+        && !parts[0].is_empty()
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1].len() == 8
+        && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+        && !parts[2].is_empty()
+        && parts[2].bytes().all(|b| b.is_ascii_digit())
+    {
+        parts[3].to_string()
+    } else if parts.len() >= 3
+        && parts[0].len() == 8
+        && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+        && !parts[1].is_empty()
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        s.rsplitn(3, '_').nth(2).unwrap_or(&s).to_string()
+    } else {
+        s
+    };
+
+    // Map iOS edited/original prefixes (IMG_E1234 / IMG_O1234 -> img_1234).
+    if let Some(rest) = trimmed
+        .strip_prefix("img_e")
+        .or_else(|| trimmed.strip_prefix("img_o"))
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && !rest.is_empty()
+    {
+        format!("img_{rest}")
+    } else {
+        trimmed
+    }
+}
+
 /// Removes `.AAE` sidecar files in `backup_dir` that no longer have a matching media file stem.
 pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<usize, BackupError> {
     let mut media_stems = HashSet::new();
@@ -656,10 +709,11 @@ pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<us
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        let canonical = canonical_media_stem(stem);
         if ext.eq_ignore_ascii_case("aae") {
-            aae_files.push((path.clone(), stem.to_ascii_lowercase()));
+            aae_files.push((path.clone(), canonical));
         } else {
-            media_stems.insert(stem.to_ascii_lowercase());
+            media_stems.insert(canonical);
         }
     }
 
