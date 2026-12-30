@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use tokio::sync::Mutex;
 
 use crate::BackupError;
@@ -1334,9 +1335,9 @@ mod wpd {
         PortableDevicePropVariantCollection, PortableDeviceValues, WPD_CLIENT_MAJOR_VERSION,
         WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME, WPD_CLIENT_REVISION,
         WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_DEVICE_OBJECT_ID,
-        WPD_DEVICE_SERIAL_NUMBER, WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_CREATED,
-        WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_ID, WPD_OBJECT_NAME,
-        WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
+        WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_CREATED, WPD_OBJECT_DATE_MODIFIED,
+        WPD_OBJECT_ID, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE,
+        WPD_RESOURCE_DEFAULT,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -1602,19 +1603,6 @@ mod wpd {
                     let dev = open_wpd_device(&pnp_id)?;
                     let content = unsafe { dev.Content() }
                         .map_err(|e| BackupError::Device(format!("WPD Content failed: {e}")))?;
-                    let _ = unsafe {
-                        let props = content.Properties();
-                        if let Ok(props) = props {
-                            let keys: IPortableDeviceKeyCollection = CoCreateInstance(
-                                &PortableDeviceKeyCollection,
-                                None,
-                                CLSCTX_INPROC_SERVER,
-                            )?;
-                            let _ = keys.Add(&WPD_DEVICE_SERIAL_NUMBER);
-                            let _ = props.GetValues(WPD_DEVICE_OBJECT_ID, &keys);
-                        }
-                        Ok::<_, windows::core::Error>(())
-                    };
                     Ok((dev, content))
                 })();
 
@@ -1905,8 +1893,8 @@ mod wpd {
     ) -> Result<Vec<u8>, BackupError> {
         unsafe {
             let resources: IPortableDeviceResources = content
-                .Resources()
-                .map_err(|e| BackupError::Device(format!("WPD Resources failed: {e}")))?;
+                .Transfer()
+                .map_err(|e| BackupError::Device(format!("WPD Transfer failed: {e}")))?;
             let wide_id = to_wide(object_id);
             let mut opt_buf: u32 = 0;
             let mut stream = None;
@@ -1949,10 +1937,10 @@ mod wpd {
         object_id: &str,
         tx: tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
     ) {
-        let res: Result<(), BackupError> = unsafe {
+        let res: Result<(), BackupError> = (|| unsafe {
             let resources: IPortableDeviceResources = content
-                .Resources()
-                .map_err(|e| BackupError::Device(format!("WPD Resources failed: {e}")))?;
+                .Transfer()
+                .map_err(|e| BackupError::Device(format!("WPD Transfer failed: {e}")))?;
             let wide_id = to_wide(object_id);
             let mut opt_buf: u32 = 0;
             let mut stream = None;
@@ -1988,7 +1976,7 @@ mod wpd {
                 }
             }
             Ok(())
-        };
+        })();
         if let Err(err) = res {
             let _ = tx.blocking_send(Err(std::io::Error::other(err.to_string())));
         }
