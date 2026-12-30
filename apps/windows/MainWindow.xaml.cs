@@ -115,6 +115,15 @@ public sealed partial class MainWindow : Window
         Title = "Universal PhotoBackup";
         try
         {
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+            if (File.Exists(icoPath))
+            {
+                AppWindow.SetIcon(icoPath);
+            }
+        }
+        catch { }
+        try
+        {
             ExtendsContentIntoTitleBar = true;
             SetTitleBar(AppTitleBar);
         }
@@ -620,6 +629,7 @@ public sealed partial class MainWindow : Window
                 Arguments = $"--lock-folder \"{dir}\" \"{udid}\"",
                 UseShellExecute = false,
                 RedirectStandardError = true,
+                StandardErrorEncoding = System.Text.Encoding.UTF8,
                 CreateNoWindow = true,
             });
             if (proc is null) return false;

@@ -42,16 +42,28 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Build release backup-worker + WinUI 3 app
+      - name: Build release backup-worker + WinUI 3 app + Setup.exe
         run: |
           cargo build --release -p backup-worker
           dotnet publish apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o dist/windows
           Copy-Item target/release/backup-worker.exe dist/windows/
           Compress-Archive -Path dist/windows/* -DestinationPath UniversalPhotoBackup-windows-x86_64.zip
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $isccPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          & $isccPath "/DAppVersion=$ver" apps/windows/installer.iss
+          Copy-Item dist/installer/UniversalPhotoBackup-Setup-x64.exe .
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-zip
-          path: UniversalPhotoBackup-windows-x86_64.zip
+          name: windows-release
+          path: |
+            UniversalPhotoBackup-windows-x86_64.zip
+            UniversalPhotoBackup-Setup-x64.exe
 
   build-linux:
     runs-on: ubuntu-latest

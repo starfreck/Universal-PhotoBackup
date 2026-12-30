@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -31,6 +32,8 @@ public sealed class WorkerClient : IDisposable
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
+                StandardInputEncoding = new UTF8Encoding(false),
+                StandardOutputEncoding = Encoding.UTF8,
                 CreateNoWindow = true,
             }
         };
@@ -75,6 +78,7 @@ public sealed class WorkerClient : IDisposable
                 Arguments = "--list-devices",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
+                StandardOutputEncoding = Encoding.UTF8,
                 CreateNoWindow = true,
             });
             if (proc is null) return new();
