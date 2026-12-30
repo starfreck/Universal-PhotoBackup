@@ -45,7 +45,7 @@ jobs:
       - name: Build release backup-worker + WinUI 3 app
         run: |
           cargo build --release -p backup-worker
-          dotnet publish apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained false -o dist/windows
+          dotnet publish apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o dist/windows
           Copy-Item target/release/backup-worker.exe dist/windows/
           Compress-Archive -Path dist/windows/* -DestinationPath UniversalPhotoBackup-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
