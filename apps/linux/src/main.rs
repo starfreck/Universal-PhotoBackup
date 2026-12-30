@@ -490,6 +490,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let progress_bar = gtk4::ProgressBar::builder()
         .margin_start(12)
         .margin_end(12)
+        .show_text(true)
         .visible(false)
         .build();
 
@@ -544,6 +545,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_bottom(12)
         .visible(false)
         .build();
+    let insp_image = gtk4::Picture::builder()
+        .content_fit(gtk4::ContentFit::Contain)
+        .can_shrink(true)
+        .hexpand(true)
+        .visible(false)
+        .build();
     let insp_name = gtk4::Label::builder()
         .halign(gtk4::Align::Start)
         .css_classes(["heading"])
@@ -557,6 +564,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .label("Delete from Disk")
         .css_classes(["destructive-action"])
         .build();
+    inspector_box.append(&insp_image);
     inspector_box.append(&insp_name);
     inspector_box.append(&insp_meta);
     inspector_box.append(&insp_reveal);
@@ -605,6 +613,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let flow_grid = flow_grid.clone();
         let table_list = table_list.clone();
         let inspector_box = inspector_box.clone();
+        let insp_image = insp_image.clone();
         let insp_name = insp_name.clone();
         let insp_meta = insp_meta.clone();
 
@@ -647,6 +656,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             status_label.set_text(&sess.status_line);
             progress_bar.set_visible(sess.is_running);
             progress_bar.set_fraction(sess.progress_fraction);
+            progress_bar.set_text(Some(&format!("{}%", (sess.progress_fraction * 100.0).round() as i32)));
             backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
 
             let mut thumbs_to_fetch = Vec::new();
@@ -784,8 +794,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 inspector_box.set_visible(true);
                 insp_name.set_text(&sel.file_name);
                 insp_meta.set_text(&format!("{} bytes", sel.size));
+                let full_path = st
+                    .configs
+                    .get(&thumb_udid)
+                    .zip(sel.dest_name.as_ref())
+                    .map(|(c, dn)| c.backup_dir.join(dn))
+                    .filter(|p| p.exists());
+                if let Some(p) = full_path.as_ref().or_else(|| sess.thumbnails.get(&sel.remote_path)) {
+                    insp_image.set_file(Some(&gtk4::gio::File::for_path(p)));
+                    insp_image.set_visible(true);
+                } else {
+                    insp_image.set_visible(false);
+                }
             } else {
                 inspector_box.set_visible(false);
+                insp_image.set_visible(false);
             }
         })
     };
@@ -1067,15 +1090,27 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         });
     }
 
-    // Periodic worker event drain + USB polling
+    // Periodic worker event drain + non-blocking background USB polling (every 2.5s)
+    let (usb_tx, usb_rx) = mpsc::channel::<Vec<ConnectedDevice>>();
+    if !state.borrow().demo_mode {
+        std::thread::spawn(move || {
+            loop {
+                let devs = list_usb_devices();
+                if usb_tx.send(devs).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2500));
+            }
+        });
+    }
+
     let ref_tick = Rc::clone(&refresh_ui);
     glib::timeout_add_local(Duration::from_millis(120), move || {
         let mut changed = false;
         {
             let mut st = state.borrow_mut();
-            if !st.demo_mode && st.devices.is_empty() {
-                let devs = list_usb_devices();
-                if !devs.is_empty() {
+            while let Ok(devs) = usb_rx.try_recv() {
+                if !st.demo_mode && st.devices.is_empty() && !devs.is_empty() {
                     st.devices = devs.clone();
                     if st.selected_udid.is_none() {
                         st.selected_udid = Some(devs[0].udid.clone());

@@ -159,8 +159,7 @@ struct DeviceDetailView: View {
                 Table(filteredItems, selection: $session.selectedIds) {
                     TableColumn("Name") { item in
                         HStack(spacing: 8) {
-                            if let thumb = session.thumbnails[item.remotePath],
-                               let nsImg = NSImage(contentsOf: thumb) {
+                            if let nsImg = session.cachedThumbnail(for: session.thumbnails[item.remotePath]) {
                                 Image(nsImage: nsImg)
                                     .resizable()
                                     .scaledToFill()
@@ -205,7 +204,7 @@ struct DeviceDetailView: View {
                         ForEach(filteredItems) { item in
                             PhotoTileView(
                                 item: item,
-                                thumbURL: session.thumbnails[item.remotePath],
+                                nsImage: session.cachedThumbnail(for: session.thumbnails[item.remotePath]),
                                 isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
                             )
                             .onAppear {
@@ -392,20 +391,22 @@ struct DeviceDetailView: View {
         )) {
             if let item = session.selectedItem {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let previewURL = item.destName.map({ URL(fileURLWithPath: cfg.backupDir).appendingPathComponent($0) }),
-                       let nsImg = NSImage(contentsOf: previewURL) ?? session.thumbnails[item.remotePath].flatMap({ NSImage(contentsOf: $0) }) {
+                    if let nsImg = session.inspectorImage {
                         Image(nsImage: nsImg)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(maxWidth: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
-                    } else if let thumb = session.thumbnails[item.remotePath],
-                              let nsImg = NSImage(contentsOf: thumb) {
-                        Image(nsImage: nsImg)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
+                    } else {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(.quaternary)
+                            .aspectRatio(4 / 3, contentMode: .fit)
                             .frame(maxWidth: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay {
+                                Image(systemName: "photo")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                            }
                     }
                     Text(item.fileName).font(.headline)
                     Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
@@ -444,6 +445,9 @@ struct DeviceDetailView: View {
                 }
                 .padding(16)
                 .inspectorColumnWidth(min: 240, ideal: 280, max: 520)
+                .task(id: "\(item.remotePath)|\(item.destName ?? "")|\(session.thumbnails[item.remotePath]?.path ?? "")") {
+                    session.loadInspectorImage(for: item, backupDir: cfg.backupDir)
+                }
             }
         }
     }
@@ -470,7 +474,7 @@ struct DeviceDetailView: View {
 
 struct PhotoTileView: View {
     let item: MediaItemInfo
-    let thumbURL: URL?
+    let nsImage: NSImage?
     let isSelected: Bool
 
     private var fileExt: String {
@@ -489,7 +493,7 @@ struct PhotoTileView: View {
                     Rectangle()
                         .fill(.quaternary)
 
-                    if let thumbURL, let nsImg = NSImage(contentsOf: thumbURL) {
+                    if let nsImg = nsImage {
                         Image(nsImage: nsImg)
                             .resizable()
                             .scaledToFill()

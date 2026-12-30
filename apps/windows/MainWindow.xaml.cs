@@ -231,10 +231,12 @@ public sealed partial class MainWindow : Window
     {
         _isRunning = running;
         _isVerifying = verifying;
-        BackupProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
+        ProgressRow.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         BackupProgress.Value = 0;
+        ProgressText.Text = "0%";
         BackupBtn.Label = running ? "Pause" : "Start Backup";
         BackupBtn.Icon = new SymbolIcon(running ? Symbol.Pause : Symbol.Play);
+        UpdateEmptyState();
     }
 
     private void HandleWorkerEvent(string? type, JsonElement root)
@@ -283,7 +285,9 @@ public sealed partial class MainWindow : Window
             var total = root.GetProperty("total_bytes").GetDouble();
             if (_isVerifying && total > 0)
             {
-                BackupProgress.Value = Math.Min(1.0, written / total);
+                var pct = Math.Min(1.0, written / total);
+                BackupProgress.Value = pct;
+                ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
                 StatusText.Text = $"Verifying {destName}...";
             }
             else
@@ -291,7 +295,9 @@ public sealed partial class MainWindow : Window
                 var done = _completedBytes + written;
                 if (_totalPendingBytes > 0)
                 {
-                    BackupProgress.Value = Math.Min(1.0, done / _totalPendingBytes);
+                    var pct = Math.Min(1.0, done / _totalPendingBytes);
+                    BackupProgress.Value = pct;
+                    ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
                 }
                 var speedSuffix = "";
                 var secs = _transferWatch.Elapsed.TotalSeconds;
@@ -386,6 +392,36 @@ public sealed partial class MainWindow : Window
 
         PhotoGrid.ItemsSource = _filtered;
         PhotoTable.ItemsSource = _filtered;
+        UpdateEmptyState();
+    }
+
+    private void UpdateEmptyState()
+    {
+        if (EmptyState is null) return;
+        if (_filtered.Count > 0)
+        {
+            EmptyState.Visibility = Visibility.Collapsed;
+            return;
+        }
+        EmptyState.Visibility = Visibility.Visible;
+        if (_isRunning && !_isVerifying)
+        {
+            EmptyIcon.Glyph = "\uE896";
+            EmptyTitle.Text = "Backing Up Photos...";
+            EmptyDesc.Text = "Photos are being streamed over USB and hashed with BLAKE3.";
+        }
+        else if (_items.Count == 0)
+        {
+            EmptyIcon.Glyph = "\uE8EA";
+            EmptyTitle.Text = "Ready to Scan";
+            EmptyDesc.Text = "Click Scan to load photos from your connected device.";
+        }
+        else
+        {
+            EmptyIcon.Glyph = "\uE73E";
+            EmptyTitle.Text = "All Caught Up";
+            EmptyDesc.Text = "No items match this filter.";
+        }
     }
 
     private void OnFilterChanged(object sender, SelectionChangedEventArgs e) => RefreshViews();
@@ -410,8 +446,27 @@ public sealed partial class MainWindow : Window
             _selectedItem = _filtered[idx];
             InspName.Text = _selectedItem.Name;
             InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}";
-            InspImage.Source = _selectedItem.ThumbImage;
-            InspImage.Visibility = _selectedItem.ThumbImage is null ? Visibility.Collapsed : Visibility.Visible;
+            if (_backupDir is not null && _selectedItem.DestName is { Length: > 0 } dest)
+            {
+                var fullPath = Path.Combine(_backupDir, dest);
+                if (File.Exists(fullPath))
+                {
+                    var fullBmp = new BitmapImage { DecodePixelWidth = 520 };
+                    fullBmp.UriSource = new Uri(fullPath);
+                    InspImage.Source = fullBmp;
+                    InspImage.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    InspImage.Source = _selectedItem.ThumbImage;
+                    InspImage.Visibility = _selectedItem.ThumbImage is null ? Visibility.Collapsed : Visibility.Visible;
+                }
+            }
+            else
+            {
+                InspImage.Source = _selectedItem.ThumbImage;
+                InspImage.Visibility = _selectedItem.ThumbImage is null ? Visibility.Collapsed : Visibility.Visible;
+            }
             InspectorSplit.IsPaneOpen = true;
         }
         else
@@ -464,6 +519,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private Task<(bool ok, string? error)> TryLockFolderAsync(string dir, string udid)
+    {
+        return Task.Run(() =>
+        {
+            var ok = TryLockFolder(dir, udid, out var err);
+            return (ok, err);
+        });
+    }
+
     private bool TryLockFolder(string dir, string udid, out string? error)
     {
         error = null;
@@ -506,7 +570,8 @@ public sealed partial class MainWindow : Window
                 var folder = await picker.PickSingleFolderAsync();
                 if (folder is not null)
                 {
-                    if (TryLockFolder(folder.Path, _activeUdid, out var err))
+                    var (ok, err) = await TryLockFolderAsync(folder.Path, _activeUdid);
+                    if (ok)
                     {
                         _backupDir = folder.Path;
                         folderBtn.Content = _backupDir;

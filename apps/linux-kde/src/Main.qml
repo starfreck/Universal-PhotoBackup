@@ -102,20 +102,30 @@ Kirigami.ApplicationWindow {
                 }
             }
 
-            Controls.ProgressBar {
+            RowLayout {
                 Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
                 visible: bridge.isRunning
-                from: 0
-                to: 1
-                value: bridge.progressValue
+                Controls.ProgressBar {
+                    Layout.fillWidth: true
+                    from: 0
+                    to: 1
+                    value: bridge.progressValue
+                }
+                Controls.Label {
+                    text: Math.round(bridge.progressValue * 100) + "%"
+                    font.bold: true
+                }
             }
 
             Kirigami.PlaceholderMessage {
                 Layout.fillWidth: true
                 visible: bridge.items.length === 0
-                icon.name: "smartphone"
-                text: "No Device Photos Loaded"
-                explanation: "Connect an iPhone or iPad via USB, choose a locked folder in Settings, and click Scan."
+                icon.name: bridge.isRunning ? "view-refresh" : "smartphone"
+                text: bridge.isRunning ? "Backing Up Photos..." : "No Device Photos Loaded"
+                explanation: bridge.isRunning
+                    ? "Photos are being streamed over USB and hashed with BLAKE3."
+                    : "Connect an iPhone or iPad via USB, choose a locked folder in Settings, and click Scan."
             }
 
             GridView {
@@ -191,11 +201,15 @@ Kirigami.ApplicationWindow {
         ColumnLayout {
             spacing: Kirigami.Units.largeSpacing
             Image {
-                visible: Boolean(bridge.selectedItem.thumb_path)
-                source: bridge.selectedItem.thumb_path ? ("file://" + bridge.selectedItem.thumb_path) : ""
-                Layout.preferredWidth: 280
-                Layout.preferredHeight: 220
+                visible: Boolean(bridge.selectedItem.dest_name || bridge.selectedItem.thumb_path)
+                source: bridge.selectedItem.dest_name && bridge.backupDir
+                    ? ("file://" + bridge.backupDir + "/" + bridge.selectedItem.dest_name)
+                    : (bridge.selectedItem.thumb_path ? ("file://" + bridge.selectedItem.thumb_path) : "")
+                Layout.fillWidth: true
+                Layout.preferredWidth: 320
+                Layout.maximumHeight: 420
                 fillMode: Image.PreserveAspectFit
+                asynchronous: true
             }
             Controls.Label {
                 text: (bridge.selectedItem.size || 0) + " bytes  •  " + (bridge.selectedItem.status || "")

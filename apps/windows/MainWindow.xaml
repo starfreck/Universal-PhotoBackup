@@ -19,7 +19,7 @@
                         Padding="16">
                     <StackPanel Spacing="12">
                         <TextBlock Text="Inspector" Style="{StaticResource SubtitleTextBlockStyle}" />
-                        <Image x:Name="InspImage" Height="180" Stretch="Uniform" Visibility="Collapsed" />
+                        <Image x:Name="InspImage" MaxHeight="420" HorizontalAlignment="Stretch" Stretch="Uniform" Visibility="Collapsed" />
                         <TextBlock x:Name="InspName" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
                         <TextBlock x:Name="InspMeta" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                         <Button Content="Reveal in Explorer" HorizontalAlignment="Stretch" Click="OnRevealClick" />
@@ -67,7 +67,20 @@
                 </CommandBar>
 
                 <InfoBar x:Name="StatusBanner" Grid.Row="1" IsOpen="False" IsClosable="True" />
-                <ProgressBar x:Name="BackupProgress" Grid.Row="2" Minimum="0" Maximum="1" Value="0" Visibility="Collapsed" />
+                <Grid x:Name="ProgressRow" Grid.Row="2" ColumnSpacing="10" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ProgressBar x:Name="BackupProgress" Minimum="0" Maximum="1" Value="0" VerticalAlignment="Center" />
+                    <TextBlock x:Name="ProgressText" Grid.Column="1" Text="0%" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" />
+                </Grid>
+
+                <StackPanel x:Name="EmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Visibility="Collapsed">
+                    <FontIcon x:Name="EmptyIcon" Glyph="&#xE8EA;" FontSize="36" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
+                    <TextBlock x:Name="EmptyTitle" Text="Ready to Scan" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
+                    <TextBlock x:Name="EmptyDesc" Text="Click Scan to load photos from your connected device." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
+                </StackPanel>
 
                 <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
                     <GridView.ItemTemplate>

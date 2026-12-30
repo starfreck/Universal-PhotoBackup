@@ -220,12 +220,16 @@ final class DeviceSession: ObservableObject {
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
     @Published var selectedIds: Set<String> = []
+    @Published var inspectorImage: NSImage?
     @Published var freeSpaceBytes: UInt64?
     @Published var showDeleteConfirm = false
 
     var mockSourceDir: String?
     private var worker: WorkerClient?
     private var lastConfig: DeviceConfig?
+    private let thumbnailCache = NSCache<NSString, NSImage>()
+    private var inspectorLoadTask: Task<Void, Never>?
+    private var inspectorLoadKey: String?
     private var requestedThumbs: Set<String> = []
     private var pendingThumbBatch: [MediaItemInfo] = []
     private var thumbFlushTask: Task<Void, Never>?
@@ -338,6 +342,50 @@ final class DeviceSession: ObservableObject {
             "dest_name": destName,
             "remove_orphan_aae": cfg.pruneOrphanAae,
         ])
+    }
+
+    func cachedThumbnail(for url: URL?) -> NSImage? {
+        guard let url else { return nil }
+        let key = url.path as NSString
+        if let cached = thumbnailCache.object(forKey: key) {
+            return cached
+        }
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        thumbnailCache.setObject(img, forKey: key)
+        return img
+    }
+
+    func loadInspectorImage(for item: MediaItemInfo?, backupDir: String) {
+        inspectorLoadTask?.cancel()
+        inspectorLoadTask = nil
+        guard let item else {
+            inspectorLoadKey = nil
+            inspectorImage = nil
+            return
+        }
+        let previewURL = item.destName.map { URL(fileURLWithPath: backupDir).appendingPathComponent($0) }
+        let thumbURL = thumbnails[item.remotePath]
+        let key = "\(item.remotePath)|\(previewURL?.path ?? "")|\(thumbURL?.path ?? "")"
+        if inspectorLoadKey == key, inspectorImage != nil { return }
+        inspectorLoadKey = key
+
+        // Show cached thumbnail immediately while full-res decodes off MainActor.
+        inspectorImage = cachedThumbnail(for: thumbURL)
+
+        inspectorLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var loaded: NSImage?
+            if let previewURL {
+                loaded = NSImage(contentsOf: previewURL)
+            }
+            if loaded == nil, let thumbURL {
+                loaded = NSImage(contentsOf: thumbURL)
+            }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard let self, self.inspectorLoadKey == key else { return }
+                self.inspectorImage = loaded
+            }
+        }
     }
 
     func requestThumbnails(for batch: [MediaItemInfo], cfg: DeviceConfig) {

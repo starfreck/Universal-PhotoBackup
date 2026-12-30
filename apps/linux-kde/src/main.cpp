@@ -89,19 +89,24 @@ public:
 
     void setBackupDir(const QString& v) {
         if (v.isEmpty() || activeUdid_.isEmpty()) return;
-        QProcess lock;
-        lock.start(workerBinary(), {"--lock-folder", v, activeUdid_});
-        lock.waitForFinished(3000);
-        if (lock.exitCode() != 0) {
-            statusLine_ = QString::fromUtf8(lock.readAllStandardError()).trimmed();
-            if (statusLine_.isEmpty()) statusLine_ = "Folder is locked to a different iPhone";
-            emit statusChanged();
-            return;
-        }
-        backupDir_ = v;
-        saveActiveConfig();
-        emit settingsChanged();
-        scan();
+        const QString udid = activeUdid_;
+        auto* lock = new QProcess(this);
+        connect(lock, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+                [this, lock, v, udid](int exitCode, QProcess::ExitStatus) {
+                    const QString err = QString::fromUtf8(lock->readAllStandardError()).trimmed();
+                    lock->deleteLater();
+                    if (exitCode != 0) {
+                        statusLine_ = err.isEmpty() ? QStringLiteral("Folder is locked to a different iPhone") : err;
+                        emit statusChanged();
+                        return;
+                    }
+                    if (activeUdid_ != udid) return;
+                    backupDir_ = v;
+                    saveActiveConfig();
+                    emit settingsChanged();
+                    scan();
+                });
+        lock->start(workerBinary(), {"--lock-folder", v, udid});
     }
     void setAutoBackup(bool v) { autoBackup_ = v; saveActiveConfig(); emit settingsChanged(); }
     void setIncludeVideos(bool v) { includeVideos_ = v; saveActiveConfig(); emit settingsChanged(); scan(); }
