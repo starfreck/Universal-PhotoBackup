@@ -243,26 +243,60 @@ struct DeviceDetailView: View {
             VStack(spacing: 6) {
                 GlassEffectContainer(spacing: 10) {
                     HStack(spacing: 10) {
-                        Picker("Filter", selection: $session.filter) {
+                        HStack(spacing: 2) {
                             ForEach(FilterMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
+                                let isActive = session.filter == mode
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        session.filter = mode
+                                    }
+                                } label: {
+                                    Text(mode.rawValue)
+                                        .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                        .foregroundStyle(isActive ? Color.white : Color.primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background {
+                                            if isActive {
+                                                Capsule().fill(Color.accentColor)
+                                            }
+                                        }
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 360)
                         .padding(3)
                         .glassEffect(.regular, in: .capsule)
 
                         Spacer()
 
-                        Picker("Layout", selection: $session.viewMode) {
-                            Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
-                            Image(systemName: "list.bullet").tag(ViewMode.table)
+                        HStack(spacing: 2) {
+                            ForEach([
+                                (ViewMode.grid, "square.grid.2x2", "Grid View"),
+                                (ViewMode.table, "list.bullet", "Table View")
+                            ], id: \.0) { mode, icon, helpText in
+                                let isActive = session.viewMode == mode
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        session.viewMode = mode
+                                    }
+                                } label: {
+                                    Image(systemName: icon)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(isActive ? Color.white : Color.primary)
+                                        .frame(width: 32, height: 26)
+                                        .background {
+                                            if isActive {
+                                                Capsule().fill(Color.accentColor)
+                                            }
+                                        }
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help(helpText)
+                            }
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 82)
                         .padding(3)
                         .glassEffect(.regular, in: .capsule)
                     }
@@ -358,12 +392,19 @@ struct DeviceDetailView: View {
         )) {
             if let item = session.selectedItem {
                 VStack(alignment: .leading, spacing: 12) {
-                    if let thumb = session.thumbnails[item.remotePath],
-                       let nsImg = NSImage(contentsOf: thumb) {
+                    if let previewURL = item.destName.map({ URL(fileURLWithPath: cfg.backupDir).appendingPathComponent($0) }),
+                       let nsImg = NSImage(contentsOf: previewURL) ?? session.thumbnails[item.remotePath].flatMap({ NSImage(contentsOf: $0) }) {
                         Image(nsImage: nsImg)
                             .resizable()
-                            .scaledToFit()
-                            .frame(maxHeight: 200)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    } else if let thumb = session.thumbnails[item.remotePath],
+                              let nsImg = NSImage(contentsOf: thumb) {
+                        Image(nsImage: nsImg)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     Text(item.fileName).font(.headline)
@@ -402,7 +443,7 @@ struct DeviceDetailView: View {
                     Spacer()
                 }
                 .padding(16)
-                .inspectorColumnWidth(min: 240, ideal: 260)
+                .inspectorColumnWidth(min: 240, ideal: 280, max: 520)
             }
         }
     }
