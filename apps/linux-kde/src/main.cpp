@@ -30,8 +30,11 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(int failedCount READ failedCount NOTIFY itemsChanged)
     Q_PROPERTY(int backedUpCount READ backedUpCount NOTIFY itemsChanged)
     Q_PROPERTY(bool isRunning READ isRunning NOTIFY runningChanged)
+    Q_PROPERTY(bool isVerifying READ isVerifying NOTIFY runningChanged)
+    Q_PROPERTY(bool isImporting READ isImporting NOTIFY runningChanged)
     Q_PROPERTY(bool isCancelling READ isCancelling NOTIFY runningChanged)
     Q_PROPERTY(bool isPaused READ isPaused NOTIFY runningChanged)
+    Q_PROPERTY(bool isOffline READ isOffline NOTIFY settingsChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
     Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
@@ -97,8 +100,19 @@ public:
         return c;
     }
     bool isRunning() const { return isRunning_; }
+    bool isVerifying() const { return isVerifying_; }
+    bool isImporting() const { return isImporting_; }
     bool isCancelling() const { return isCancelling_; }
     bool isPaused() const { return isPaused_; }
+    bool isOffline() const {
+        for (const auto& v : devices_) {
+            const QVariantMap m = v.toMap();
+            if (m["udid"].toString() == activeUdid_) {
+                return m["connection"].toString() == "offline";
+            }
+        }
+        return false;
+    }
     double progressValue() const { return progressValue_; }
     QString filterMode() const { return filterMode_; }
     QString searchText() const { return searchText_; }
@@ -152,12 +166,52 @@ public:
             devicePollProc_ = nullptr;
             auto arr = QJsonDocument::fromJson(out).array();
             QVariantList next;
-            for (const auto& v : arr) next.append(v.toObject().toVariantMap());
+            QSet<QString> liveIds;
+            bool cfgDirty = false;
+            for (const auto& v : arr) {
+                QVariantMap m = v.toObject().toVariantMap();
+                const QString udid = m["udid"].toString();
+                liveIds.insert(udid);
+                next.append(m);
+                if (configs_.contains(udid)) {
+                    QJsonObject obj = configs_[udid].toObject();
+                    if (obj["device_name"].toString() != m["name"].toString()
+                        || obj["device_class"].toString() != m["device_class"].toString()) {
+                        obj["device_name"] = m["name"].toString();
+                        obj["device_class"] = m["device_class"].toString();
+                        configs_[udid] = obj;
+                        cfgDirty = true;
+                    }
+                }
+            }
+            if (cfgDirty) {
+                QFile f(configPath());
+                if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(configs_).toJson());
+            }
+            for (auto it = configs_.constBegin(); it != configs_.constEnd(); ++it) {
+                const QString udid = it.key();
+                const QJsonObject obj = it.value().toObject();
+                const QString bdir = obj["backup_dir"].toString();
+                if (!bdir.isEmpty() && !liveIds.contains(udid)) {
+                    QVariantMap m;
+                    m["udid"] = udid;
+                    m["device_id"] = 0;
+                    const QString fallbackName = QDir(bdir).dirName();
+                    m["name"] = obj["device_name"].toString().isEmpty() ? fallbackName : obj["device_name"].toString();
+                    m["device_class"] = obj["device_class"].toString().isEmpty() ? QStringLiteral("iPhone") : obj["device_class"].toString();
+                    m["connection"] = QStringLiteral("offline");
+                    next.append(m);
+                }
+            }
             if (next != devices_) {
+                const bool wasOffline = isOffline();
                 devices_ = next;
                 emit devicesChanged();
+                emit settingsChanged();
                 if (activeUdid_.isEmpty() && !devices_.isEmpty()) {
                     selectDevice(devices_.first().toMap()["udid"].toString());
+                } else if (wasOffline && !isOffline()) {
+                    scan();
                 }
             }
         });
@@ -353,6 +407,14 @@ private:
         obj["prune_orphan_aae"] = pruneAae_;
         obj["date_prefix"] = datePrefix_;
         obj["organize_by_month"] = organizeByMonth_;
+        for (const auto& v : devices_) {
+            const QVariantMap m = v.toMap();
+            if (m["udid"].toString() == activeUdid_) {
+                obj["device_name"] = m["name"].toString();
+                obj["device_class"] = m["device_class"].toString();
+                break;
+            }
+        }
         configs_[activeUdid_] = obj;
         QFile f(configPath());
         if (f.open(QIODevice::WriteOnly)) {

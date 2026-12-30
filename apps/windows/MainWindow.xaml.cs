@@ -83,6 +83,8 @@ public sealed class DeviceConfigModel
     public bool prune_orphan_aae { get; set; } = true;
     public bool date_prefix { get; set; }
     public bool organize_by_month { get; set; }
+    public string? device_name { get; set; }
+    public string? device_class { get; set; }
 }
 
 public sealed partial class MainWindow : Window
@@ -187,6 +189,7 @@ public sealed partial class MainWindow : Window
     {
         if (_activeUdid is not null)
         {
+            var dev = _devices.FirstOrDefault(d => d.udid == _activeUdid);
             _configs[_activeUdid] = new DeviceConfigModel
             {
                 backup_dir = _backupDir ?? "",
@@ -196,6 +199,8 @@ public sealed partial class MainWindow : Window
                 prune_orphan_aae = _pruneOrphanAae,
                 date_prefix = _datePrefix,
                 organize_by_month = _organizeByMonth,
+                device_name = dev?.name,
+                device_class = dev?.device_class,
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
@@ -227,6 +232,9 @@ public sealed partial class MainWindow : Window
         UpdateFolderGateUI();
     }
 
+    private bool IsOffline() =>
+        string.Equals(_devices.FirstOrDefault(d => d.udid == _activeUdid)?.connection, "offline", StringComparison.OrdinalIgnoreCase);
+
     private string ActiveDeviceName() =>
         _devices.FirstOrDefault(d => d.udid == _activeUdid)?.name ?? "Universal PhotoBackup";
 
@@ -235,19 +243,21 @@ public sealed partial class MainWindow : Window
         if (ImportBtn is null || EmptyState is null) return;
         var hasDevice = _activeUdid is not null;
         var hasFolder = hasDevice && !string.IsNullOrEmpty(_backupDir);
+        var offline = IsOffline();
 
         DeviceHeaderTitle.Text = hasDevice ? ActiveDeviceName() : "Universal PhotoBackup";
         DeviceHeaderSubtitle.Text = hasFolder
-            ? _backupDir!
-            : (hasDevice ? "Choose a locked backup folder to get started" : "Connect an iPhone or iPad via USB");
+            ? (offline ? $"{_backupDir} (Offline)" : _backupDir!)
+            : (hasDevice ? "Choose a locked backup folder to get started" : "Select a saved backup folder or connect an iPhone/iPad");
         TitleSubtitle.Text = hasFolder ? $"- {Path.GetFileName(_backupDir)}" : "";
 
         ImportBtn.IsEnabled = hasFolder;
         VerifyBtn.IsEnabled = hasFolder;
         ScanBtn.IsEnabled = hasFolder;
-        BackupBtn.IsEnabled = hasFolder;
+        BackupBtn.IsEnabled = hasFolder && !offline && !_isCancelling;
         MoreBtn.IsEnabled = hasFolder;
-        if (!hasFolder)
+        if (FreePhoneMenuItem is not null) FreePhoneMenuItem.IsEnabled = hasFolder && !offline;
+        if (!hasFolder || offline)
         {
             BackupSelectedBtn.Visibility = Visibility.Collapsed;
             RetryFailedBtn.Visibility = Visibility.Collapsed;
@@ -286,19 +296,52 @@ public sealed partial class MainWindow : Window
     private async Task RefreshDevicesAsync()
     {
         var allowWifi = _allowWifi;
-        var list = await Task.Run(() => WorkerClient.ListDevices(_workerPath, allowWifi));
-        if (list.Select(d => d.udid + ":" + d.connection).SequenceEqual(_devices.Select(d => d.udid + ":" + d.connection))) return;
+        var liveList = await Task.Run(() => WorkerClient.ListDevices(_workerPath, allowWifi));
+        bool cfgDirty = false;
+        foreach (var d in liveList)
+        {
+            if (_configs.TryGetValue(d.udid, out var c) && (c.device_name != d.name || c.device_class != d.device_class))
+            {
+                c.device_name = d.name;
+                c.device_class = d.device_class;
+                cfgDirty = true;
+            }
+        }
+        if (cfgDirty) { try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { } }
 
-        _devices = list;
+        var liveIds = liveList.Select(d => d.udid).ToHashSet();
+        var merged = new List<ConnectedDevice>(liveList);
+        foreach (var kv in _configs)
+        {
+            if (!string.IsNullOrEmpty(kv.Value.backup_dir) && !liveIds.Contains(kv.Key))
+            {
+                merged.Add(new ConnectedDevice
+                {
+                    udid = kv.Key,
+                    device_id = 0,
+                    name = string.IsNullOrEmpty(kv.Value.device_name) ? Path.GetFileName(kv.Value.backup_dir) : kv.Value.device_name!,
+                    device_class = string.IsNullOrEmpty(kv.Value.device_class) ? "iPhone" : kv.Value.device_class!,
+                    connection = "offline",
+                });
+            }
+        }
+
+        if (merged.Select(d => d.udid + ":" + d.connection).SequenceEqual(_devices.Select(d => d.udid + ":" + d.connection))) return;
+
+        var wasOffline = IsOffline();
+        _devices = merged;
         NavView.MenuItems.Clear();
         foreach (var dev in _devices)
         {
             var glyph = string.Equals(dev.device_class, "iPad", StringComparison.OrdinalIgnoreCase)
                 ? "\uE70A"
                 : "\uE8EA";
-            var label = string.Equals(dev.connection, "wifi", StringComparison.OrdinalIgnoreCase)
-                ? $"{dev.name} (Wi-Fi)"
-                : dev.name;
+            var label = dev.connection switch
+            {
+                "wifi" => $"{dev.name} (Wi-Fi)",
+                "offline" => $"{dev.name} (Offline)",
+                _ => dev.name
+            };
             NavView.MenuItems.Add(new NavigationViewItem
             {
                 Content = label,
@@ -312,6 +355,11 @@ public sealed partial class MainWindow : Window
             Title = $"{_devices[0].name} - Universal PhotoBackup";
             ApplyConfig(_activeUdid);
         }
+        else if (_activeUdid is not null && wasOffline != IsOffline())
+        {
+            UpdateFolderGateUI();
+            if (!IsOffline() && _backupDir is not null) OnScanClick(this, new RoutedEventArgs());
+        }
         if (_activeUdid is not null && _worker is null)
         {
             _worker = new WorkerClient(_workerPath);
@@ -324,7 +372,7 @@ public sealed partial class MainWindow : Window
             if (_backupDir is not null)
             {
                 OnScanClick(this, new RoutedEventArgs());
-                if (_autoBackup) OnBackupClick(this, new RoutedEventArgs());
+                if (_autoBackup && !IsOffline()) OnBackupClick(this, new RoutedEventArgs());
             }
         }
     }
@@ -592,8 +640,8 @@ public sealed partial class MainWindow : Window
         {
             EmptyState.Visibility = Visibility.Visible;
             EmptyIcon.Glyph = "\uE8EA";
-            EmptyTitle.Text = "No Device Selected";
-            EmptyDesc.Text = "Plug in an iPhone or iPad via USB and tap Trust.";
+            EmptyTitle.Text = "No Device or Backup Selected";
+            EmptyDesc.Text = "Select a saved backup folder from the left sidebar to import folders/.zip archives offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)";
             EmptyActionBtn.Visibility = Visibility.Collapsed;
             return;
         }
@@ -613,17 +661,31 @@ public sealed partial class MainWindow : Window
             return;
         }
         EmptyState.Visibility = Visibility.Visible;
-        if (_isRunning && !_isVerifying)
+        if (_isRunning && _isImporting)
+        {
+            EmptyIcon.Glyph = "\uE8B7";
+            EmptyTitle.Text = "Importing Folders & .zip Archives...";
+            EmptyDesc.Text = "Scanning local files, recovering EXIF dates, checking BLAKE3 hashes for duplicates, and copying into your backup folder.";
+        }
+        else if (_isRunning && _isVerifying)
+        {
+            EmptyIcon.Glyph = "\uE73E";
+            EmptyTitle.Text = "Verifying BLAKE3 Hashes...";
+            EmptyDesc.Text = "Checking local backup files against index.db integrity hashes.";
+        }
+        else if (_isRunning)
         {
             EmptyIcon.Glyph = "\uE896";
             EmptyTitle.Text = "Backing Up Photos...";
-            EmptyDesc.Text = "Photos are being streamed over USB and hashed with BLAKE3.";
+            EmptyDesc.Text = "Originals are being transferred and hashed with BLAKE3.";
         }
         else if (_items.Count == 0)
         {
             EmptyIcon.Glyph = "\uE8EA";
             EmptyTitle.Text = "Ready to Scan";
-            EmptyDesc.Text = $"Click Scan to load photos from {ActiveDeviceName()}.";
+            EmptyDesc.Text = IsOffline()
+                ? $"Click Scan to load backed-up photos in {ActiveDeviceName()}, or use Import to add folders/.zip files."
+                : $"Click Scan to load photos from {ActiveDeviceName()}.";
         }
         else
         {
@@ -1025,9 +1087,26 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
+        StartImportPath(folder.Path);
+    }
+
+    private async void OnImportZipClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || _backupDir is null) return;
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add(".zip");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var zipFile = await picker.PickSingleFileAsync();
+        if (zipFile is null) return;
+        StartImportPath(zipFile.Path);
+    }
+
+    private void StartImportPath(string sourcePath)
+    {
+        if (_activeUdid is null || _backupDir is null) return;
         _isPaused = false;
         _transferWatch.Restart();
         SetRunning(true, verifying: false, importing: true);
-        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = folder.Path, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
+        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = sourcePath, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
     }
 }

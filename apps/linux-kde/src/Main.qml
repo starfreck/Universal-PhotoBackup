@@ -38,7 +38,8 @@ Kirigami.ApplicationWindow {
             model: bridge.devices
             delegate: Controls.ItemDelegate {
                 width: parent.width
-                text: modelData.connection === "wifi" ? (modelData.name + " (Wi-Fi)") : modelData.name
+                text: modelData.connection === "wifi" ? (modelData.name + " (Wi-Fi)")
+                    : (modelData.connection === "offline" ? (modelData.name + " (Offline)") : modelData.name)
                 icon.name: modelData.device_class === "iPad" ? "tablet" : "smartphone"
                 onClicked: bridge.selectDevice(modelData.udid)
             }
@@ -48,31 +49,32 @@ Kirigami.ApplicationWindow {
     pageStack.initialPage: Kirigami.Page {
         title: bridge.activeDeviceName
         actions: [
-            Kirigami.Action { text: "Import"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0; onTriggered: importDialog.open() },
+            Kirigami.Action { text: "Import Folder"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0; onTriggered: importDialog.open() },
+            Kirigami.Action { text: "Import .zip"; icon.name: "application-zip"; enabled: bridge.backupDir.length > 0; onTriggered: zipDialog.open() },
             Kirigami.Action { text: "Verify"; icon.name: "security-high"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.verify() },
             Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.scan() },
             Kirigami.Action {
                 text: "Retry Failed (" + bridge.failedCount + ")"
                 icon.name: "view-refresh"
-                visible: bridge.failedCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
+                visible: bridge.failedCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
                 onTriggered: bridge.retryFailed()
             },
             Kirigami.Action {
                 text: "Free Phone Space"
                 icon.name: "edit-delete"
-                visible: bridge.backedUpCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
+                visible: bridge.backedUpCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
                 onTriggered: freeSpaceDialog.open()
             },
             Kirigami.Action {
                 text: "Back Up Selected (" + root.selectedCount + ")"
                 icon.name: "emblem-ok"
-                visible: root.selectedCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
+                visible: root.selectedCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
                 onTriggered: bridge.startBackupSelected(Object.keys(root.selectedPaths))
             },
             Kirigami.Action {
                 text: bridge.isCancelling ? "Pausing..." : (bridge.isRunning ? "Pause" : (bridge.isPaused ? "Resume" : "Start Backup"))
                 icon.name: bridge.isRunning ? "media-playback-pause" : "media-playback-start"
-                enabled: bridge.backupDir.length > 0 && !bridge.isCancelling
+                enabled: bridge.backupDir.length > 0 && !bridge.isOffline && !bridge.isCancelling
                 onTriggered: bridge.isRunning ? bridge.cancel() : bridge.startBackup()
             },
             Kirigami.Action {
@@ -149,11 +151,16 @@ Kirigami.ApplicationWindow {
             Kirigami.PlaceholderMessage {
                 Layout.fillWidth: true
                 visible: bridge.items.length === 0 && (bridge.backupDir.length > 0 || bridge.devices.length === 0)
-                icon.name: bridge.isRunning ? "view-refresh" : "smartphone"
-                text: bridge.isRunning ? "Backing Up Photos..." : "No Device Photos Loaded"
-                explanation: bridge.isRunning
-                    ? "Photos are being streamed over USB and hashed with BLAKE3."
-                    : "Connect an iPhone or iPad via USB and click Scan."
+                icon.name: bridge.isImporting ? "folder-open" : (bridge.isVerifying ? "security-high" : (bridge.isRunning ? "view-refresh" : "smartphone"))
+                text: bridge.isImporting ? "Importing Folders & .zip Archives..."
+                    : (bridge.isVerifying ? "Verifying BLAKE3 Hashes..."
+                    : (bridge.isRunning ? "Backing Up Photos..."
+                    : (bridge.devices.length === 0 ? "No Device or Backup Selected" : "Ready to Scan")))
+                explanation: bridge.isImporting
+                    ? "Scanning local files, recovering EXIF dates, checking BLAKE3 hashes for duplicates, and copying into your backup folder."
+                    : (bridge.isVerifying ? "Checking local backup files against index.db."
+                    : (bridge.isRunning ? "Originals are being transferred and hashed with BLAKE3."
+                    : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone or iPad via USB and click Scan. (Android USB support is planned.)"))
             }
 
             GridView {
@@ -321,6 +328,12 @@ Kirigami.ApplicationWindow {
     FolderDialog {
         id: importDialog
         onAccepted: bridge.importFolder(selectedFolder)
+    }
+
+    FileDialog {
+        id: zipDialog
+        nameFilters: ["Zip archives (*.zip)"]
+        onAccepted: bridge.importFolder(selectedFile)
     }
 
     Controls.Dialog {

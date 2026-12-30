@@ -439,6 +439,29 @@ async fn import_skips_appledouble_and_recovers_exif_date_and_supports_clean_canc
 }
 
 #[tokio::test]
+async fn offline_folder_scan_works_without_connected_device() {
+    let src_dir = tempdir().unwrap();
+    let dst_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E00CC";
+    fs::write(src_dir.path().join("IMG_OFFLINE.JPG"), b"offline-photo").unwrap();
+
+    let source = LocalMockSource::new(src_dir.path());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: false,
+    };
+    run_backup(&source, udid, dst_dir.path(), filter, cancel, |_| {})
+        .await
+        .unwrap();
+
+    let (_, items) = backup_core::sync::scan_offline_folder(udid, dst_dir.path(), filter).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].file_name, "IMG_OFFLINE.JPG");
+    assert_eq!(items[0].status, backup_core::ipc::FileStatus::Archived);
+}
+
+#[tokio::test]
 async fn legacy_db_migrates_safely_and_coexists_with_year_month_layout() {
     let src_dir = tempdir().unwrap();
     let dst_dir = tempdir().unwrap();

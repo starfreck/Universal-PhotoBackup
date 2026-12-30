@@ -422,6 +422,44 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
     Ok((meta_dir, items))
 }
 
+/// Scans an already-locked backup folder offline (when no physical device is connected)
+/// using `.iphone-backup/index.db` and verifying which files exist on disk.
+pub fn scan_offline_folder(
+    udid: &str,
+    backup_dir: &Path,
+    filter: MediaFilter,
+) -> Result<(PathBuf, Vec<MediaItemInfo>), BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+    let mut items = Vec::with_capacity(known.len());
+
+    for (remote_path, entry) in known {
+        if !is_supported_media(&entry.dest_name, filter) {
+            continue;
+        }
+        if !backup_dir.join(&entry.dest_name).exists() {
+            continue;
+        }
+        let leaf = Path::new(&entry.dest_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&entry.dest_name)
+            .to_string();
+        items.push(MediaItemInfo {
+            remote_path,
+            file_name: leaf,
+            size: entry.file_size,
+            mtime_secs: entry.mtime_secs,
+            status: FileStatus::Archived,
+            dest_name: Some(entry.dest_name),
+        });
+    }
+
+    items.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    Ok((meta_dir, items))
+}
+
 /// Runs an incremental flat backup of all pending files from `source` to `backup_dir`.
 pub async fn run_backup<S, E>(
     source: &S,

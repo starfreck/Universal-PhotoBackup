@@ -12,7 +12,7 @@ use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
     MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
     import_existing_backup_with_layout, migrate_backup_layout, run_backup_with_layout,
-    scan_device, verify_backup_with_progress,
+    scan_device, scan_offline_folder, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_streaming,
@@ -140,49 +140,39 @@ async fn main() {
                     h.abort();
                 }
                 cancel.store(false, Ordering::Relaxed);
+                let filter = MediaFilter {
+                    include_videos,
+                    include_aae,
+                };
                 let res = if let Some(dir) = mock_source_dir {
                     let src = LocalMockSource::new(dir);
-                    scan_device(
-                        &src,
-                        &udid,
-                        &backup_dir,
-                        MediaFilter {
-                            include_videos,
-                            include_aae,
-                        },
-                    )
-                    .await
+                    scan_device(&src, &udid, &backup_dir, filter).await
                 } else {
-                    if !afc_cache.contains_key(&udid) {
-                        match AfcMediaSource::connect_by_udid(&udid).await {
-                            Ok(afc) => {
-                                afc_cache.insert(udid.clone(), Arc::new(afc));
-                            }
-                            Err(err) => {
-                                emit_event(&WorkerEvent::Error {
-                                    udid,
-                                    message: err.to_string(),
-                                });
-                                continue;
+                    if !afc_cache.contains_key(&udid)
+                        && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
+                    {
+                        afc_cache.insert(udid.clone(), Arc::new(afc));
+                    }
+                    if let Some(src) = afc_cache.get(&udid).cloned() {
+                        let mut first = scan_device(src.as_ref(), &udid, &backup_dir, filter).await;
+                        if first.is_err() {
+                            afc_cache.remove(&udid);
+                            if let Ok(fresh) = AfcMediaSource::connect_by_udid(&udid).await {
+                                afc_cache.insert(udid.clone(), Arc::new(fresh));
+                                first = scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter).await;
+                            } else if backup_dir.exists() {
+                                first = scan_offline_folder(&udid, &backup_dir, filter);
                             }
                         }
+                        first
+                    } else if backup_dir.exists() {
+                        // Offline fallback: browse & manage locked backup folder even when phone is unplugged.
+                        scan_offline_folder(&udid, &backup_dir, filter)
+                    } else {
+                        Err(backup_core::BackupError::Device(format!(
+                            "device {udid} not connected"
+                        )))
                     }
-                    let filter = MediaFilter {
-                        include_videos,
-                        include_aae,
-                    };
-                    let mut first =
-                        scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter).await;
-                    if first.is_err() {
-                        afc_cache.remove(&udid);
-                        if let Ok(fresh) = AfcMediaSource::connect_by_udid(&udid).await {
-                            afc_cache.insert(udid.clone(), Arc::new(fresh));
-                            first =
-                                scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter)
-                                    .await;
-                        }
-                    }
-                    first
                 };
 
                 match res {
@@ -341,6 +331,29 @@ async fn main() {
                             )
                             .await;
                         }));
+                    } else if let Some(bdir) = backup_dir {
+                        // Offline folder mode: decode thumbnails straight from backed-up files on disk.
+                        let local_only: Vec<_> = items.into_iter().filter(|(_, _, _, dn)| dn.is_some()).collect();
+                        if !local_only.is_empty() {
+                            active_thumb_task = Some(tokio::spawn(async move {
+                                let offline_src = LocalMockSource::new(&bdir);
+                                let udid_ev = udid.clone();
+                                let _ = generate_thumbnails_streaming(
+                                    &offline_src,
+                                    &cache_dir,
+                                    Some(&bdir),
+                                    &local_only,
+                                    move |remote_path, thumb_path| {
+                                        emit_event(&WorkerEvent::ThumbnailReady {
+                                            udid: udid_ev.clone(),
+                                            remote_path,
+                                            thumb_path,
+                                        });
+                                    },
+                                )
+                                .await;
+                            }));
+                        }
                     }
                 }
             }

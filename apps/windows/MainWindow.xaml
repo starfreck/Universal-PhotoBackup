@@ -89,11 +89,26 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                            <Button x:Name="ImportBtn" Click="OnImportClick">
+                            <Button x:Name="ImportBtn" ToolTipService.ToolTip="Import Folder or .zip Archive">
                                 <StackPanel Orientation="Horizontal" Spacing="6">
                                     <FontIcon Glyph="&#xE838;" FontSize="13" />
                                     <TextBlock Text="Import" />
+                                    <FontIcon Glyph="&#xE70D;" FontSize="10" />
                                 </StackPanel>
+                                <Button.Flyout>
+                                    <MenuFlyout>
+                                        <MenuFlyoutItem Text="Import Folder (includes nested .zip)..." Click="OnImportClick">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xE8B7;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                        <MenuFlyoutItem Text="Import .zip Archive..." Click="OnImportZipClick">
+                                            <MenuFlyoutItem.Icon>
+                                                <FontIcon Glyph="&#xF012;" />
+                                            </MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                    </MenuFlyout>
+                                </Button.Flyout>
                             </Button>
                             <Button x:Name="VerifyBtn" Click="OnVerifyClick">
                                 <StackPanel Orientation="Horizontal" Spacing="6">

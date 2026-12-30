@@ -95,6 +95,8 @@ struct DeviceConfig: Codable, Hashable {
     var pruneOrphanAae: Bool = true
     var datePrefix: Bool = false
     var organizeByMonth: Bool = false
+    var deviceName: String?
+    var deviceClass: String?
 
     init(
         backupDir: String,
@@ -103,7 +105,9 @@ struct DeviceConfig: Codable, Hashable {
         includeAae: Bool = false,
         pruneOrphanAae: Bool = true,
         datePrefix: Bool = false,
-        organizeByMonth: Bool = false
+        organizeByMonth: Bool = false,
+        deviceName: String? = nil,
+        deviceClass: String? = nil
     ) {
         self.backupDir = backupDir
         self.autoBackup = autoBackup
@@ -112,6 +116,8 @@ struct DeviceConfig: Codable, Hashable {
         self.pruneOrphanAae = pruneOrphanAae
         self.datePrefix = datePrefix
         self.organizeByMonth = organizeByMonth
+        self.deviceName = deviceName
+        self.deviceClass = deviceClass
     }
 
     init(from decoder: Decoder) throws {
@@ -123,6 +129,8 @@ struct DeviceConfig: Codable, Hashable {
         self.pruneOrphanAae = try c.decodeIfPresent(Bool.self, forKey: .pruneOrphanAae) ?? true
         self.datePrefix = try c.decodeIfPresent(Bool.self, forKey: .datePrefix) ?? false
         self.organizeByMonth = try c.decodeIfPresent(Bool.self, forKey: .organizeByMonth) ?? false
+        self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+        self.deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -133,6 +141,8 @@ struct DeviceConfig: Codable, Hashable {
         case pruneOrphanAae = "prune_orphan_aae"
         case datePrefix = "date_prefix"
         case organizeByMonth = "organize_by_month"
+        case deviceName = "device_name"
+        case deviceClass = "device_class"
     }
 }
 
@@ -746,6 +756,10 @@ final class AppStore: ObservableObject {
 
         var cfg = configs[udid] ?? DeviceConfig(backupDir: url.path)
         cfg.backupDir = url.path
+        if let dev = devices.first(where: { $0.udid == udid }) {
+            cfg.deviceName = dev.name
+            cfg.deviceClass = dev.deviceClass
+        }
         configs[udid] = cfg
         saveConfigs()
         return url.path
@@ -762,7 +776,7 @@ final class AppStore: ObservableObject {
     private func pollDevicesLoop() async {
         while true {
             let wifi = self.allowWifi
-            let list = await Task.detached(priority: .utility) { [workerURL] () -> [ConnectedDevice] in
+            let liveList = await Task.detached(priority: .utility) { [workerURL] () -> [ConnectedDevice] in
                 let proc = Process()
                 proc.executableURL = workerURL
                 proc.arguments = wifi ? ["--list-devices", "--allow-wifi"] : ["--list-devices"]
@@ -774,24 +788,61 @@ final class AppStore: ObservableObject {
                 return (try? JSONDecoder().decode([ConnectedDevice].self, from: data)) ?? []
             }.value
 
-            let connected = Set(list.map(\.udid))
-            let staleUdids = sessions.keys.filter { !connected.contains($0) && !(sessions[$0]?.isRunning ?? false) }
+            var configDirty = false
+            for dev in liveList {
+                if var cfg = configs[dev.udid],
+                   cfg.deviceName != dev.name || cfg.deviceClass != dev.deviceClass {
+                    cfg.deviceName = dev.name
+                    cfg.deviceClass = dev.deviceClass
+                    configs[dev.udid] = cfg
+                    configDirty = true
+                }
+            }
+            if configDirty { saveConfigs() }
+
+            let liveUdids = Set(liveList.map(\.udid))
+            var merged = liveList
+            for (udid, cfg) in configs where !cfg.backupDir.isEmpty && !liveUdids.contains(udid) {
+                let fallbackName = URL(fileURLWithPath: cfg.backupDir).lastPathComponent
+                merged.append(ConnectedDevice(
+                    udid: udid,
+                    deviceId: 0,
+                    name: cfg.deviceName ?? fallbackName,
+                    deviceClass: cfg.deviceClass ?? "iPhone",
+                    connection: "offline"
+                ))
+            }
+
+            let mergedUdids = Set(merged.map(\.udid))
+            let staleUdids = sessions.keys.filter { !mergedUdids.contains($0) && !(sessions[$0]?.isRunning ?? false) }
             for udid in staleUdids {
                 sessions.removeValue(forKey: udid)
             }
-            self.devices = list
-            for dev in list where sessions[dev.udid] == nil {
-                let s = DeviceSession(device: dev, workerURL: workerURL)
-                sessions[dev.udid] = s
-                if let cfg = configs[dev.udid] {
-                    s.scan(cfg: cfg)
-                    if cfg.autoBackup { s.startBackup(cfg: cfg) }
+            self.devices = merged
+            for dev in merged {
+                if let existing = sessions[dev.udid] {
+                    // Refresh session if connection state changed (e.g., offline -> plugged in).
+                    if existing.device.connection != dev.connection && !existing.isRunning {
+                        let s = DeviceSession(device: dev, workerURL: workerURL)
+                        sessions[dev.udid] = s
+                        if let cfg = configs[dev.udid] {
+                            s.scan(cfg: cfg)
+                            if dev.connection != "offline" && cfg.autoBackup { s.startBackup(cfg: cfg) }
+                        }
+                    }
+                } else {
+                    let s = DeviceSession(device: dev, workerURL: workerURL)
+                    sessions[dev.udid] = s
+                    if let cfg = configs[dev.udid] {
+                        s.scan(cfg: cfg)
+                        if dev.connection != "offline" && cfg.autoBackup { s.startBackup(cfg: cfg) }
+                    }
                 }
             }
-            if let sel = selectedDeviceId, !connected.contains(sel) {
-                selectedDeviceId = list.first?.udid
+            if let sel = selectedDeviceId, !mergedUdids.contains(sel) {
+                selectedDeviceId = merged.first?.udid
             } else if selectedDeviceId == nil {
-                selectedDeviceId = list.first?.udid
+                selectedDeviceId = merged.first?.udid
             }
             try? await Task.sleep(for: .seconds(2))
         }

@@ -35,6 +35,10 @@ struct DeviceConfig {
     date_prefix: bool,
     #[serde(default)]
     organize_by_month: bool,
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    device_class: Option<String>,
 }
 
 impl DeviceConfig {
@@ -47,6 +51,8 @@ impl DeviceConfig {
             prune_orphan_aae: true,
             date_prefix: false,
             organize_by_month: false,
+            device_name: None,
+            device_class: None,
         }
     }
 }
@@ -446,6 +452,33 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         sessions.insert(d1.udid.clone(), s1);
         devices = vec![d1.clone(), d2];
         selected_udid = Some(d1.udid);
+    } else {
+        // Seed offline configured backup folders so users can browse & import folders/.zips unplugged.
+        for (udid, cfg) in &configs {
+            if cfg.backup_dir.as_os_str().is_empty() {
+                continue;
+            }
+            let fallback_name = cfg
+                .backup_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Saved Backup")
+                .to_string();
+            let dev = ConnectedDevice {
+                udid: udid.clone(),
+                device_id: 0,
+                name: cfg.device_name.clone().unwrap_or(fallback_name),
+                device_class: cfg.device_class.clone().unwrap_or_else(|| "iPhone".into()),
+                connection: "offline".into(),
+            };
+            let mut s = DeviceSession::new(dev.clone(), None);
+            s.scan(cfg);
+            if selected_udid.is_none() {
+                selected_udid = Some(udid.clone());
+            }
+            devices.push(dev);
+            sessions.insert(udid.clone(), s);
+        }
     }
 
     let state = Rc::new(RefCell::new(AppState {
@@ -483,9 +516,29 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .build();
 
     // HeaderBar actions (matching macOS toolbar)
-    let import_btn = gtk4::Button::builder()
+    let import_pop_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let import_folder_item = gtk4::Button::builder()
+        .label("Import Folder (includes nested .zip)...")
+        .css_classes(["flat"])
+        .build();
+    let import_zip_item = gtk4::Button::builder()
+        .label("Import .zip Archive...")
+        .css_classes(["flat"])
+        .build();
+    import_pop_box.append(&import_folder_item);
+    import_pop_box.append(&import_zip_item);
+    let import_popover = gtk4::Popover::builder().child(&import_pop_box).build();
+    let import_btn = gtk4::MenuButton::builder()
         .icon_name("folder-new-symbolic")
-        .tooltip_text("Import Folder")
+        .tooltip_text("Import Folder or .zip Archive")
+        .popover(&import_popover)
         .build();
     let verify_btn = gtk4::Button::builder()
         .icon_name("security-high-symbolic")
@@ -623,8 +676,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
     let empty_page = adw::StatusPage::builder()
         .icon_name("phone-symbolic")
-        .title("No Device Selected")
-        .description("Plug in an iPhone or iPad via USB and tap Trust.")
+        .title("No Device or Backup Selected")
+        .description("Select a saved backup folder from the sidebar to browse or import folders/.zip files offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)")
         .build();
 
     let no_folder_choose_btn = gtk4::Button::builder()
@@ -795,10 +848,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 } else {
                     "phone-symbolic"
                 };
-                let title = if dev.connection.eq_ignore_ascii_case("wifi") {
-                    format!("{} (Wi-Fi)", dev.name)
-                } else {
-                    dev.name.clone()
+                let title = match dev.connection.as_str() {
+                    "wifi" => format!("{} (Wi-Fi)", dev.name),
+                    "offline" => format!("{} (Offline)", dev.name),
+                    _ => dev.name.clone(),
                 };
                 let row = adw::ActionRow::builder()
                     .title(&title)
@@ -830,16 +883,25 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             };
 
             let has_folder = st.configs.contains_key(udid);
+            let is_offline = sess.device.connection.eq_ignore_ascii_case("offline");
             import_btn.set_sensitive(has_folder);
             verify_btn.set_sensitive(has_folder);
             scan_btn.set_sensitive(has_folder);
-            free_phone_btn.set_sensitive(has_folder && !sess.is_running);
+            free_phone_btn.set_sensitive(has_folder && !is_offline && !sess.is_running);
             let failed_cnt = sess.items.iter().filter(|i| i.status == FileStatus::Failed).count();
-            retry_failed_btn.set_visible(has_folder && failed_cnt > 0 && !sess.is_running);
+            retry_failed_btn.set_visible(has_folder && !is_offline && failed_cnt > 0 && !sess.is_running);
             if failed_cnt > 0 {
                 retry_failed_btn.set_label(&format!("Retry Failed ({failed_cnt})"));
             }
-            backup_btn.set_sensitive(has_folder && !sess.is_cancelling);
+            backup_btn.set_sensitive(has_folder && !is_offline && !sess.is_cancelling);
+
+            if !has_folder {
+                title_widget.set_title(&sess.device.name);
+                title_widget.set_subtitle("No folder locked");
+                no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
+                stack.set_visible_child_name("no_folder");
+                return;
+            }
 
             let folder_name = st
                 .configs
@@ -1104,12 +1166,46 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     {
         let st = Rc::clone(&state);
         let win = window.clone();
-        import_btn.connect_clicked(move |_| {
+        let pop = import_popover.clone();
+        import_folder_item.connect_clicked(move |_| {
+            pop.popdown();
             let dialog = gtk4::FileDialog::builder()
                 .title("Import Existing Manual Backup Folder")
                 .build();
             let st_cb = Rc::clone(&st);
             dialog.select_folder(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(src) = file.path()
+                {
+                    let mut st = st_cb.borrow_mut();
+                    let udid = st.selected_udid.clone();
+                    if let Some(udid) = udid
+                        && let Some(cfg) = st.configs.get(&udid).cloned()
+                        && let Some(sess) = st.sessions.get_mut(&udid)
+                    {
+                        sess.import_folder(src, &cfg);
+                    }
+                }
+            });
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        let pop = import_popover.clone();
+        import_zip_item.connect_clicked(move |_| {
+            pop.popdown();
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Zip archives (*.zip)"));
+            filter.add_pattern("*.zip");
+            let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            let dialog = gtk4::FileDialog::builder()
+                .title("Import .zip Backup Archive")
+                .filters(&filters)
+                .build();
+            let st_cb = Rc::clone(&st);
+            dialog.open(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(src) = file.path()
                 {
@@ -1415,25 +1511,66 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         {
             let mut st = state.borrow_mut();
             allow_wifi_flag.store(st.allow_wifi, std::sync::atomic::Ordering::Relaxed);
-            while let Ok(devs) = usb_rx.try_recv() {
-                if !st.demo_mode && st.devices.is_empty() && !devs.is_empty() {
-                    st.devices = devs.clone();
-                    if st.selected_udid.is_none() {
-                        st.selected_udid = Some(devs[0].udid.clone());
-                    }
-                    for d in devs {
-                        if !st.sessions.contains_key(&d.udid) {
-                            let mut s = DeviceSession::new(d.clone(), None);
-                            if let Some(cfg) = st.configs.get(&d.udid) {
-                                s.scan(cfg);
-                                if cfg.auto_backup {
-                                    s.start_backup(cfg, None);
-                                }
-                            }
-                            st.sessions.insert(d.udid, s);
+            while let Ok(live_devs) = usb_rx.try_recv() {
+                if !st.demo_mode {
+                    let mut cfg_dirty = false;
+                    for d in &live_devs {
+                        if let Some(c) = st.configs.get_mut(&d.udid)
+                            && (c.device_name.as_deref() != Some(d.name.as_str())
+                                || c.device_class.as_deref() != Some(d.device_class.as_str()))
+                        {
+                            c.device_name = Some(d.name.clone());
+                            c.device_class = Some(d.device_class.clone());
+                            cfg_dirty = true;
                         }
                     }
-                    changed = true;
+                    if cfg_dirty {
+                        save_configs(&st.configs);
+                    }
+
+                    let live_ids: HashSet<String> = live_devs.iter().map(|d| d.udid.clone()).collect();
+                    let mut merged = live_devs;
+                    for (udid, cfg) in &st.configs {
+                        if !cfg.backup_dir.as_os_str().is_empty() && !live_ids.contains(udid) {
+                            let fallback_name = cfg
+                                .backup_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Saved Backup")
+                                .to_string();
+                            merged.push(ConnectedDevice {
+                                udid: udid.clone(),
+                                device_id: 0,
+                                name: cfg.device_name.clone().unwrap_or(fallback_name),
+                                device_class: cfg.device_class.clone().unwrap_or_else(|| "iPhone".into()),
+                                connection: "offline".into(),
+                            });
+                        }
+                    }
+
+                    if merged != st.devices {
+                        st.devices = merged.clone();
+                        if st.selected_udid.is_none() {
+                            st.selected_udid = merged.first().map(|d| d.udid.clone());
+                        }
+                        for d in merged {
+                            let needs_replace = st
+                                .sessions
+                                .get(&d.udid)
+                                .is_some_and(|s| s.device.connection != d.connection && !s.is_running);
+                            if !st.sessions.contains_key(&d.udid) || needs_replace {
+                                let mut s = DeviceSession::new(d.clone(), None);
+                                if let Some(cfg) = st.configs.get(&d.udid) {
+                                    s.scan(cfg);
+                                    if d.connection != "offline" && cfg.auto_backup {
+                                        s.start_backup(cfg, None);
+                                    }
+                                }
+                                st.sessions.insert(d.udid, s);
+                            }
+                        }
+                        changed = true;
+                    }
                 }
             }
 

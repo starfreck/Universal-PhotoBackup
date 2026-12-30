@@ -27,7 +27,7 @@ struct iPhoneRawBackupApp: App {
                         Text(line)
                             .font(.caption)
                     }
-                    if let cfg = store.configs[dev.udid], let sess, !sess.isRunning {
+                    if let cfg = store.configs[dev.udid], let sess, !sess.isRunning, dev.connection != "offline" {
                         Button("Backup \(dev.name)") {
                             sess.startBackup(cfg: cfg)
                         }

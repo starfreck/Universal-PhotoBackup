@@ -52,6 +52,10 @@ struct ContentView: View {
                                     Image(systemName: "wifi")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                } else if dev.connection == "offline" {
+                                    Text("Offline")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                             .tag(dev.udid)
@@ -95,9 +99,9 @@ struct ContentView: View {
                 }
             } else {
                 ContentUnavailableView(
-                    "No Device Selected",
+                    "No Device or Backup Selected",
                     systemImage: "iphone.and.ipad",
-                    description: Text("Plug in an iPhone or iPad via USB and tap Trust.")
+                    description: Text("Select a saved backup folder from the sidebar to import folders/.zip archives offline, or plug in an iPhone or iPad via USB and tap Trust. (Android USB support is planned.)")
                 )
             }
         }
@@ -154,10 +158,24 @@ struct DeviceDetailView: View {
             if filteredItems.isEmpty {
                 Group {
                     if session.isRunning && session.items.isEmpty {
-                        ContentUnavailableView {
-                            Label("Backing Up \(session.device.name)", systemImage: "arrow.down.circle")
-                        } description: {
-                            Text("Photos are being streamed over USB and hashed with BLAKE3.")
+                        if session.isImporting {
+                            ContentUnavailableView {
+                                Label("Importing Folders & .zip Archives", systemImage: "folder.badge.plus")
+                            } description: {
+                                Text("Scanning local files, recovering EXIF dates, checking BLAKE3 hashes for duplicates, and copying to your backup folder.")
+                            }
+                        } else if session.isVerifying {
+                            ContentUnavailableView {
+                                Label("Verifying BLAKE3 Hashes", systemImage: "checkmark.shield")
+                            } description: {
+                                Text("Checking local backup files against index.db.")
+                            }
+                        } else {
+                            ContentUnavailableView {
+                                Label("Backing Up \(session.device.name)", systemImage: "arrow.down.circle")
+                            } description: {
+                                Text("Originals are being transferred and hashed with BLAKE3.")
+                            }
                         }
                     } else if session.items.isEmpty {
                         ContentUnavailableView(
@@ -405,8 +423,9 @@ struct DeviceDetailView: View {
                         Button("Retry Failed (\(failedCount))", systemImage: "exclamationmark.arrow.circlepath") {
                             session.retryFailed(cfg: cfg)
                         }
+                        .disabled(session.device.connection == "offline")
                     }
-                    if !backedUpItemsOnDevice.isEmpty {
+                    if !backedUpItemsOnDevice.isEmpty && session.device.connection != "offline" {
                         Button("Free Phone Space", systemImage: "iphone.gen3.slash") {
                             session.showFreePhoneConfirm = true
                         }
@@ -424,7 +443,7 @@ struct DeviceDetailView: View {
                             Text("Verifies local BLAKE3 hashes first, then deletes backed-up copies from your device. Your local backup stays untouched.")
                         }
                     }
-                    if !session.selectedIds.isEmpty {
+                    if !session.selectedIds.isEmpty && session.device.connection != "offline" {
                         Button("Back Up Selected (\(session.selectedIds.count))") {
                             session.startBackup(cfg: cfg, onlyRemotePaths: Array(session.selectedIds))
                         }
@@ -434,6 +453,7 @@ struct DeviceDetailView: View {
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderedProminent)
+                    .disabled(session.device.connection == "offline")
                 }
             }
         }
