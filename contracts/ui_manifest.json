@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "worker_commands": [
+    "scan",
+    "start_backup",
+    "cancel",
+    "verify_backup",
+    "import_folder",
+    "delete_from_disk",
+    "generate_thumbnails"
+  ],
+  "settings": [
+    { "key": "backup_dir", "type": "path", "default": "", "description": "Dedicated locked folder per device UDID" },
+    { "key": "auto_backup", "type": "bool", "default": false, "description": "Start backup automatically on USB connect" },
+    { "key": "include_videos", "type": "bool", "default": true, "description": "Include .MOV and .MP4 videos" },
+    { "key": "include_aae", "type": "bool", "default": false, "description": "Include .AAE edit sidecars" },
+    { "key": "prune_orphan_aae", "type": "bool", "default": true, "description": "Remove orphan .AAE sidecars using canonical stem matching" },
+    { "key": "date_prefix", "type": "bool", "default": false, "description": "Prefix filenames with YYYY-MM-DD_" }
+  ],
+  "filter_tabs": [
+    { "id": "all", "label": "All", "excludes_aae": true },
+    { "id": "pending", "label": "Pending", "excludes_aae": true },
+    { "id": "backed_up", "label": "Backed Up", "excludes_aae": true },
+    { "id": "archived", "label": "On Disk Only", "excludes_aae": true },
+    { "id": "aae", "label": ".AAE", "only_aae": true }
+  ],
+  "ux_requirements": {
+    "folder_lock_gate": "Disable Import, Verify, Scan, and Backup until a backup folder is locked for the active device.",
+    "inspector_close": "Provide an explicit close button (and Esc on macOS/Windows/KDE) that clears selection.",
+    "live_local_thumbnails": "Load already backed-up local thumbnails during backup without competing for USB AFC bandwidth.",
+    "nested_zip_import": "Import recursively walks nested folders and extracts .zip archives with BLAKE3 deduplication."
+  },
+  "shortcuts": {
+    "search": { "macos": "Cmd+F", "windows": "Ctrl+F", "linux_gnome": "Ctrl+F", "linux_kde": "Ctrl+F" },
+    "scan": { "macos": "Cmd+R", "windows": "F5", "linux_gnome": "F5", "linux_kde": "F5" },
+    "settings": { "macos": "Cmd+,", "windows": "Ctrl+,", "linux_gnome": "Ctrl+,", "linux_kde": "Ctrl+," },
+    "close_inspector": { "macos": "Esc", "windows": "Esc", "linux_gnome": "Close button", "linux_kde": "Esc" }
+  },
+  "platform_notes": {
+    "direct_zip_picker": {
+      "macos": "NSOpenPanel allows selecting either a .zip file or a folder in one picker.",
+      "windows": "FolderPicker imports nested .zip files inside any selected folder.",
+      "linux_gnome": "FileDialog folder picker imports nested .zip files inside any selected folder.",
+      "linux_kde": "FolderDialog imports nested .zip files inside any selected folder."
+    }
+  }
+}
