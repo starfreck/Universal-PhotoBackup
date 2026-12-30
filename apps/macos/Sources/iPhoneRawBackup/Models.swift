@@ -231,6 +231,7 @@ final class DeviceSession: ObservableObject {
     private var thumbFlushTask: Task<Void, Never>?
     private var transferStartedAt: Date?
     private var completedBytes: UInt64 = 0
+    private var currentFileSize: UInt64 = 0
     private var totalPendingBytes: UInt64 = 0
 
     init(device: ConnectedDevice, workerURL: URL, mockSourceDir: String? = nil) {
@@ -411,6 +412,7 @@ final class DeviceSession: ObservableObject {
             let name = event["dest_name"] as? String ?? ""
             let written = (event["bytes_written"] as? NSNumber)?.uint64Value ?? 0
             let total = (event["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+            if total > 0 { currentFileSize = total }
             if isVerifying, total > 0 {
                 progressValue = min(1.0, Double(written) / Double(total))
                 statusLine = "Verifying \(name) (\(written)/\(total))..."
@@ -437,11 +439,15 @@ final class DeviceSession: ObservableObject {
             }
         case "file_completed":
             if let rp = event["remote_path"] as? String,
-               let dn = event["dest_name"] as? String,
-               let idx = items.firstIndex(where: { $0.remotePath == rp }) {
-                completedBytes += items[idx].size
-                items[idx].status = .backedUp
-                items[idx].destName = dn
+               let dn = event["dest_name"] as? String {
+                if let idx = items.firstIndex(where: { $0.remotePath == rp }) {
+                    completedBytes += items[idx].size
+                    items[idx].status = .backedUp
+                    items[idx].destName = dn
+                } else {
+                    completedBytes += currentFileSize
+                }
+                currentFileSize = 0
             }
         case "thumbnail_ready":
             if let rp = event["remote_path"] as? String,

@@ -130,11 +130,28 @@ struct DeviceDetailView: View {
     var body: some View {
         Group {
             if filteredItems.isEmpty {
-                ContentUnavailableView(
-                    "All Caught Up",
-                    systemImage: "checkmark.circle",
-                    description: Text("No items match this filter.")
-                )
+                Group {
+                    if session.isRunning && session.items.isEmpty {
+                        ContentUnavailableView {
+                            Label("Backing Up \(session.device.name)", systemImage: "arrow.down.circle")
+                        } description: {
+                            Text("Photos are being streamed over USB and hashed with BLAKE3.")
+                        }
+                    } else if session.items.isEmpty {
+                        ContentUnavailableView(
+                            "Ready to Scan",
+                            systemImage: session.device.symbolName,
+                            description: Text("Click Scan to load photos from \(session.device.name).")
+                        )
+                    } else {
+                        ContentUnavailableView(
+                            "All Caught Up",
+                            systemImage: "checkmark.circle",
+                            description: Text("No items match this filter.")
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if session.viewMode == .table {
                 Table(filteredItems, selection: $session.selectedIds) {
                     TableColumn("Name") { item in
@@ -218,6 +235,7 @@ struct DeviceDetailView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 6) {
                 GlassEffectContainer(spacing: 10) {
