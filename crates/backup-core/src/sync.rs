@@ -819,6 +819,46 @@ where
         .map(|k| (k.blake3_hex.clone(), k.dest_name.clone()))
         .collect();
 
+    let mut imported_count = 0usize;
+    let mut deduped_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
+
+    // Direct .zip file import.
+    if source_dir.is_file() {
+        let is_zip = source_dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if !is_zip {
+            return Ok((0, 0, 0));
+        }
+        import_zip_archive(
+            source_dir,
+            udid,
+            backup_dir,
+            &meta_dir,
+            filter,
+            date_prefix,
+            &cancel,
+            &mut index,
+            &mut known_hashes,
+            &mut pending_batch,
+            &mut imported_count,
+            &mut deduped_count,
+            &mut failed_count,
+            &mut emit,
+        )?;
+        if !pending_batch.is_empty() {
+            index.insert_batch(&pending_batch)?;
+        }
+        return Ok((imported_count, deduped_count, failed_count));
+    }
+
+    let mut zip_paths = Vec::new();
+    collect_zip_paths(source_dir, &mut zip_paths);
+    zip_paths.sort();
+
     let source = crate::device::LocalMockSource::new(source_dir);
     let files: Vec<RemoteMediaFile> = source
         .list_media(filter)
@@ -847,11 +887,6 @@ where
         })
         .await
         .map_err(|e| BackupError::Device(e.to_string()))?;
-
-    let mut imported_count = 0usize;
-    let mut deduped_count = 0usize;
-    let mut failed_count = 0usize;
-    let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
 
     for (rf, hash_res) in hashed_files {
         if cancel.load(Ordering::Relaxed) {
@@ -959,9 +994,253 @@ where
         }
     }
 
+    for zip_path in zip_paths {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(err) = import_zip_archive(
+            &zip_path,
+            udid,
+            backup_dir,
+            &meta_dir,
+            filter,
+            date_prefix,
+            &cancel,
+            &mut index,
+            &mut known_hashes,
+            &mut pending_batch,
+            &mut imported_count,
+            &mut deduped_count,
+            &mut failed_count,
+            &mut emit,
+        ) {
+            failed_count += 1;
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: format!("failed to import zip {}: {err}", zip_path.display()),
+            });
+        }
+    }
+
     if !pending_batch.is_empty() {
         index.insert_batch(&pending_batch)?;
     }
 
     Ok((imported_count, deduped_count, failed_count))
+}
+
+fn collect_zip_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".iphone-backup" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_zip_paths(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn civil_to_unix_secs(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
+    // Howard Hinnant's days_from_civil (UTC).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + hour as i64 * 3_600 + min as i64 * 60 + sec as i64
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_zip_archive<E>(
+    zip_path: &Path,
+    udid: &str,
+    backup_dir: &Path,
+    meta_dir: &Path,
+    filter: MediaFilter,
+    date_prefix: bool,
+    cancel: &AtomicBool,
+    index: &mut BackupIndex,
+    known_hashes: &mut HashMap<String, String>,
+    pending_batch: &mut Vec<BackedUpEntry>,
+    imported_count: &mut usize,
+    deduped_count: &mut usize,
+    failed_count: &mut usize,
+    emit: &mut E,
+) -> Result<(), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    use std::io::{Read, Write};
+
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| BackupError::Device(format!("invalid zip archive: {e}")))?;
+    let zip_label = zip_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive.zip".to_string());
+    let short_udid: String = udid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+
+    for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut entry = match archive.by_index(i) {
+            Ok(e) => e,
+            Err(err) => {
+                *failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to read entry {i} in {zip_label}: {err}"),
+                });
+                continue;
+            }
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().replace('\\', "/");
+        if entry_name
+            .split('/')
+            .any(|seg| seg == "__MACOSX" || seg == ".iphone-backup" || seg == "..")
+        {
+            continue;
+        }
+        let Some(base_name) = Path::new(&entry_name).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_supported_media(base_name, filter) {
+            continue;
+        }
+
+        let mtime_secs = entry
+            .last_modified()
+            .map(|dt| {
+                civil_to_unix_secs(
+                    dt.year() as i64,
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second(),
+                )
+            })
+            .filter(|t| *t > 0)
+            .unwrap_or(0);
+        let desired_name = if date_prefix {
+            format_date_prefix(mtime_secs, base_name)
+        } else {
+            base_name.to_string()
+        };
+        let remote_key = format!("imported-zip://{zip_label}!/{entry_name}");
+        let total_bytes = entry.size();
+        let tmp_path = meta_dir.join(format!("tmp_{short_udid}_zip_{i}_{desired_name}"));
+
+        let stream_res: Result<(String, u64), std::io::Error> = (|| {
+            let mut tmp_file = std::fs::File::create(&tmp_path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; COPY_CHUNK_BYTES];
+            let mut written = 0u64;
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                tmp_file.write_all(&buf[..n])?;
+                written += n as u64;
+                emit(WorkerEvent::FileProgress {
+                    udid: udid.to_string(),
+                    remote_path: remote_key.clone(),
+                    dest_name: desired_name.clone(),
+                    bytes_written: written,
+                    total_bytes,
+                });
+            }
+            tmp_file.sync_all()?;
+            if mtime_secs > 0 {
+                let captured = UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs as u64);
+                let _ = tmp_file.set_modified(captured);
+            }
+            Ok((hasher.finalize().to_hex().to_string(), written))
+        })();
+
+        let (blake3_hex, actual_size) = match stream_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                *failed_count += 1;
+                emit(WorkerEvent::Error {
+                    udid: udid.to_string(),
+                    message: format!("failed to extract {entry_name} from {zip_label}: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let existing = known_hashes
+            .get(&blake3_hex)
+            .cloned()
+            .or_else(|| index.find_by_hash(&blake3_hex).ok().flatten());
+        if let Some(existing_dest) = existing
+            && backup_dir.join(&existing_dest).exists()
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            *deduped_count += 1;
+            continue;
+        }
+
+        let dest_name = resolve_dest_filename(backup_dir, &desired_name, &blake3_hex, mtime_secs);
+        let dest_path = backup_dir.join(&dest_name);
+        if let Err(err) = std::fs::rename(&tmp_path, &dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            *failed_count += 1;
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: format!("failed to move {entry_name} from {zip_label}: {err}"),
+            });
+            continue;
+        }
+
+        *imported_count += 1;
+        known_hashes.insert(blake3_hex.clone(), dest_name.clone());
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        pending_batch.push(BackedUpEntry {
+            remote_path: remote_key,
+            file_size: actual_size,
+            mtime_secs,
+            blake3_hex,
+            dest_name,
+            backed_up_at: now_secs,
+        });
+
+        if pending_batch.len() >= DB_COMMIT_BATCH_SIZE {
+            index.insert_batch(pending_batch)?;
+            pending_batch.clear();
+        }
+    }
+
+    Ok(())
 }

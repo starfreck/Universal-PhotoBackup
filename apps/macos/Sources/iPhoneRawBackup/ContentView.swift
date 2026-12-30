@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 @preconcurrency import QuickLookUI
 
 private final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, @unchecked Sendable {
@@ -354,8 +355,9 @@ struct DeviceDetailView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button("Import", systemImage: "folder.badge.plus") {
                     let panel = NSOpenPanel()
-                    panel.canChooseFiles = false
+                    panel.canChooseFiles = true
                     panel.canChooseDirectories = true
+                    panel.allowedContentTypes = [.zip, .folder]
                     if panel.runModal() == .OK, let url = panel.url {
                         session.importFolder(sourceDir: url.path, cfg: cfg)
                     }

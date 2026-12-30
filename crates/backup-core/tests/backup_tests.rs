@@ -280,6 +280,83 @@ async fn prune_orphan_aae_respects_date_prefix_and_collision_suffixes() {
 }
 
 #[tokio::test]
+async fn import_zip_archive_direct_and_nested_deduplicates() {
+    use std::io::Write;
+    let src_dir = tempdir().unwrap();
+    let backup_dir = tempdir().unwrap();
+    let udid = "00008130-001A2B3C4D5E0088";
+    let filter = MediaFilter {
+        include_videos: true,
+        include_aae: false,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Seed an existing photo in backup_dir via nested folder import first.
+    let existing_folder = src_dir.path().join("existing");
+    fs::create_dir_all(&existing_folder).unwrap();
+    fs::write(existing_folder.join("IMG_0001.JPG"), b"same-photo-bytes").unwrap();
+    let (imp0, dup0, fail0) =
+        import_existing_backup(udid, backup_dir.path(), &existing_folder, filter, Arc::clone(&cancel), |_| {})
+            .await
+            .unwrap();
+    assert_eq!((imp0, dup0, fail0), (1, 0, 0));
+
+    // Build a nested .zip containing:
+    // - duplicate of IMG_0001.JPG (same bytes, different name)
+    // - new unique photo in nested folder
+    // - same-name collision with different bytes
+    // - __MACOSX junk (must be skipped)
+    // - .txt junk (must be skipped)
+    let nested_dir = src_dir.path().join("old_archives/2023");
+    fs::create_dir_all(&nested_dir).unwrap();
+    let zip_path = nested_dir.join("vacation.zip");
+    {
+        let zf = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(zf);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zw.start_file("nested/COPY_OF_0001.JPG", opts).unwrap();
+        zw.write_all(b"same-photo-bytes").unwrap();
+
+        zw.start_file("nested/IMG_0002.HEIC", opts).unwrap();
+        zw.write_all(b"unique-heic-bytes").unwrap();
+
+        zw.start_file("IMG_0001.JPG", opts).unwrap();
+        zw.write_all(b"different-photo-same-name").unwrap();
+
+        zw.start_file("__MACOSX/._IMG_0002.HEIC", opts).unwrap();
+        zw.write_all(b"junk").unwrap();
+
+        zw.start_file("notes.txt", opts).unwrap();
+        zw.write_all(b"ignore").unwrap();
+
+        zw.finish().unwrap();
+    }
+
+    // 1. Import parent folder containing nested .zip -> imports 2, dedupes 1, fails 0.
+    let (imp1, dup1, fail1) = import_existing_backup(
+        udid,
+        backup_dir.path(),
+        &src_dir.path().join("old_archives"),
+        filter,
+        Arc::clone(&cancel),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((imp1, dup1, fail1), (2, 1, 0));
+    assert!(backup_dir.path().join("IMG_0001.JPG").exists());
+    assert!(backup_dir.path().join("IMG_0002.HEIC").exists());
+
+    // 2. Import the .zip file directly again -> all 3 media entries deduped (0 imported).
+    let (imp2, dup2, fail2) =
+        import_existing_backup(udid, backup_dir.path(), &zip_path, filter, cancel, |_| {})
+            .await
+            .unwrap();
+    assert_eq!((imp2, dup2, fail2), (0, 3, 0));
+}
+
+#[tokio::test]
 async fn import_existing_backup_deduplicates_with_current_and_future_iphone_sync() {
     let manual_old_dir = tempdir().unwrap();
     let iphone_dir = tempdir().unwrap();
