@@ -269,11 +269,19 @@ struct DeviceDetailView: View {
                 }
 
                 if session.isRunning {
-                    ProgressView(value: session.progressValue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.regularMaterial, in: .capsule)
-                        .glassEffect(.regular, in: .capsule)
+                    HStack(spacing: 10) {
+                        ProgressView(value: session.progressValue)
+                            .tint(.accentColor)
+                        Text("\(Int((session.progressValue * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.90), in: .capsule)
+                    .background(.thickMaterial, in: .capsule)
+                    .overlay(Capsule().stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
                 }
             }
             .padding(.horizontal, 14)
@@ -283,7 +291,7 @@ struct DeviceDetailView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack(spacing: 10) {
                 Text(session.statusLine)
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -291,8 +299,10 @@ struct DeviceDetailView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(.regularMaterial, in: .capsule)
-            .glassEffect(.regular, in: .capsule)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.90), in: .capsule)
+            .background(.thickMaterial, in: .capsule)
+            .overlay(Capsule().stroke(.primary.opacity(0.15), lineWidth: 1))
+            .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
             .padding(.horizontal, 14)
             .padding(.bottom, 10)
         }
