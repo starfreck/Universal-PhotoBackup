@@ -115,6 +115,12 @@ public sealed partial class MainWindow : Window
         Title = "Universal PhotoBackup";
         try
         {
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(AppTitleBar);
+        }
+        catch { }
+        try
+        {
             if (Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported())
             {
                 SystemBackdrop = new MicaBackdrop();
@@ -126,6 +132,7 @@ public sealed partial class MainWindow : Window
         Directory.CreateDirectory(cfgDir);
         _configPath = Path.Combine(cfgDir, "devices.json");
         LoadConfigs();
+        UpdateFolderGateUI();
 
         _pollTimer = DispatcherQueue.CreateTimer();
         _pollTimer.Interval = TimeSpan.FromMilliseconds(2500);
@@ -183,6 +190,58 @@ public sealed partial class MainWindow : Window
             _pruneOrphanAae = true;
             _datePrefix = false;
         }
+        UpdateFolderGateUI();
+    }
+
+    private string ActiveDeviceName() =>
+        _devices.FirstOrDefault(d => d.udid == _activeUdid)?.name ?? "Universal PhotoBackup";
+
+    private void UpdateFolderGateUI()
+    {
+        if (ImportBtn is null || EmptyState is null) return;
+        var hasDevice = _activeUdid is not null;
+        var hasFolder = hasDevice && !string.IsNullOrEmpty(_backupDir);
+
+        DeviceHeaderTitle.Text = hasDevice ? ActiveDeviceName() : "Universal PhotoBackup";
+        DeviceHeaderSubtitle.Text = hasFolder
+            ? _backupDir!
+            : (hasDevice ? "Choose a locked backup folder to get started" : "Connect an iPhone or iPad via USB");
+        TitleSubtitle.Text = hasFolder ? $"— {Path.GetFileName(_backupDir)}" : "";
+
+        ImportBtn.IsEnabled = hasFolder;
+        VerifyBtn.IsEnabled = hasFolder;
+        ScanBtn.IsEnabled = hasFolder;
+        BackupBtn.IsEnabled = hasFolder;
+        if (!hasFolder) BackupSelectedBtn.Visibility = Visibility.Collapsed;
+        FilterBar.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
+        PhotoGrid.Visibility = hasFolder && LayoutToggle.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
+        PhotoTable.Visibility = hasFolder && LayoutToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        UpdateEmptyState();
+    }
+
+    private async void OnChooseFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null) return;
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var folder = await picker.PickSingleFolderAsync();
+        if (folder is null) return;
+        var (ok, err) = await TryLockFolderAsync(folder.Path, _activeUdid);
+        if (ok)
+        {
+            _backupDir = folder.Path;
+            SaveConfigs();
+            UpdateFolderGateUI();
+            OnScanClick(this, new RoutedEventArgs());
+        }
+        else
+        {
+            StatusBanner.Severity = InfoBarSeverity.Error;
+            StatusBanner.Title = "Folder Lock Error";
+            StatusBanner.Message = err ?? "Cannot lock folder";
+            StatusBanner.IsOpen = true;
+        }
     }
 
     private async Task RefreshDevicesAsync()
@@ -234,8 +293,8 @@ public sealed partial class MainWindow : Window
         ProgressRow.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         BackupProgress.Value = 0;
         ProgressText.Text = "0%";
-        BackupBtn.Label = running ? "Pause" : "Start Backup";
-        BackupBtn.Icon = new SymbolIcon(running ? Symbol.Pause : Symbol.Play);
+        BackupBtnLabel.Text = running ? "Pause" : "Backup";
+        BackupBtnIcon.Glyph = running ? "\uE769" : "\uE768";
         UpdateEmptyState();
     }
 
@@ -354,7 +413,7 @@ public sealed partial class MainWindow : Window
 
     private void RequestMissingThumbnails()
     {
-        if (_activeUdid is null) return;
+        if (_activeUdid is null || _isRunning) return;
         var batch = new List<object?[]>();
         foreach (var item in _filtered)
         {
@@ -400,6 +459,25 @@ public sealed partial class MainWindow : Window
     private void UpdateEmptyState()
     {
         if (EmptyState is null) return;
+        if (_activeUdid is null)
+        {
+            EmptyState.Visibility = Visibility.Visible;
+            EmptyIcon.Glyph = "\uE8EA";
+            EmptyTitle.Text = "No Device Selected";
+            EmptyDesc.Text = "Plug in an iPhone or iPad via USB and tap Trust.";
+            EmptyActionBtn.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (string.IsNullOrEmpty(_backupDir))
+        {
+            EmptyState.Visibility = Visibility.Visible;
+            EmptyIcon.Glyph = "\uE838";
+            EmptyTitle.Text = $"Choose Backup Folder for {ActiveDeviceName()}";
+            EmptyDesc.Text = "Each device is locked to its own folder with a portable SQLite index and BLAKE3 deduplication.";
+            EmptyActionBtn.Visibility = Visibility.Visible;
+            return;
+        }
+        EmptyActionBtn.Visibility = Visibility.Collapsed;
         if (_filtered.Count > 0)
         {
             EmptyState.Visibility = Visibility.Collapsed;
@@ -416,7 +494,7 @@ public sealed partial class MainWindow : Window
         {
             EmptyIcon.Glyph = "\uE8EA";
             EmptyTitle.Text = "Ready to Scan";
-            EmptyDesc.Text = "Click Scan to load photos from your connected device.";
+            EmptyDesc.Text = $"Click Scan to load photos from {ActiveDeviceName()}.";
         }
         else
         {
@@ -439,8 +517,8 @@ public sealed partial class MainWindow : Window
     {
         var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;
         var count = listControl.SelectedItems.Count;
-        BackupSelectedBtn.Visibility = count > 0 && !_isRunning ? Visibility.Visible : Visibility.Collapsed;
-        if (count > 0) BackupSelectedBtn.Label = $"Back Up Selected ({count})";
+        BackupSelectedBtn.Visibility = count > 0 && !_isRunning && !string.IsNullOrEmpty(_backupDir) ? Visibility.Visible : Visibility.Collapsed;
+        if (count > 0) BackupSelectedBtn.Content = $"Back Up Selected ({count})";
 
         var idx = listControl.SelectedIndex;
         if (idx >= 0 && idx < _filtered.Count)
@@ -481,9 +559,10 @@ public sealed partial class MainWindow : Window
     private void OnLayoutToggle(object sender, RoutedEventArgs e)
     {
         var isTable = LayoutToggle.IsChecked == true;
-        PhotoGrid.Visibility = isTable ? Visibility.Collapsed : Visibility.Visible;
-        PhotoTable.Visibility = isTable ? Visibility.Visible : Visibility.Collapsed;
-        LayoutToggle.Label = isTable ? "Grid View" : "Table View";
+        var hasFolder = !string.IsNullOrEmpty(_backupDir);
+        PhotoGrid.Visibility = hasFolder && !isTable ? Visibility.Visible : Visibility.Collapsed;
+        PhotoTable.Visibility = hasFolder && isTable ? Visibility.Visible : Visibility.Collapsed;
+        LayoutToggleIcon.Glyph = isTable ? "\uE80A" : "\uE8FD";
     }
 
     private void OnRevealClick(object sender, RoutedEventArgs e)

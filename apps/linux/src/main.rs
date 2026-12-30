@@ -538,8 +538,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .description("Plug in an iPhone or iPad via USB and tap Trust.")
         .build();
 
+    let no_folder_choose_btn = gtk4::Button::builder()
+        .label("Choose Folder...")
+        .halign(gtk4::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    let no_folder_page = adw::StatusPage::builder()
+        .icon_name("folder-symbolic")
+        .title("Choose Backup Folder")
+        .description("Each device is locked to its own folder with a portable SQLite index and BLAKE3 deduplication.")
+        .child(&no_folder_choose_btn)
+        .build();
+
     let stack = gtk4::Stack::builder().vexpand(true).build();
     stack.add_named(&empty_page, Some("empty"));
+    stack.add_named(&no_folder_page, Some("no_folder"));
     stack.add_named(&grid_scroll, Some("grid"));
     stack.add_named(&table_scroll, Some("table"));
 
@@ -610,6 +623,41 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .content(&split)
         .build();
 
+    // Wire Choose Folder button on the no-folder gate page
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        no_folder_choose_btn.connect_clicked(move |_| {
+            let udid_opt = st.borrow().selected_udid.clone();
+            let Some(udid) = udid_opt else {
+                return;
+            };
+            let file_dialog = gtk4::FileDialog::builder()
+                .title("Select Dedicated Backup Folder")
+                .build();
+            let st_cb = Rc::clone(&st);
+            file_dialog.select_folder(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(dir) = file.path()
+                    && lock_folder(&dir, &udid)
+                {
+                    let mut st = st_cb.borrow_mut();
+                    let mut c = st
+                        .configs
+                        .get(&udid)
+                        .cloned()
+                        .unwrap_or_else(|| DeviceConfig::with_dir(dir.clone()));
+                    c.backup_dir = dir;
+                    st.configs.insert(udid.clone(), c.clone());
+                    save_configs(&st.configs);
+                    if let Some(s) = st.sessions.get_mut(&udid) {
+                        s.scan(&c);
+                    }
+                }
+            });
+        });
+    }
+
     // Refresh UI helper
     let refresh_ui = {
         let state = Rc::clone(&state);
@@ -617,7 +665,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let title_widget = title_widget.clone();
         let status_label = status_label.clone();
         let progress_bar = progress_bar.clone();
+        let import_btn = import_btn.clone();
+        let verify_btn = verify_btn.clone();
+        let scan_btn = scan_btn.clone();
         let backup_btn = backup_btn.clone();
+        let no_folder_page = no_folder_page.clone();
         let stack = stack.clone();
         let flow_grid = flow_grid.clone();
         let table_list = table_list.clone();
@@ -646,13 +698,35 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
 
             let Some(udid) = &st.selected_udid else {
+                import_btn.set_sensitive(false);
+                verify_btn.set_sensitive(false);
+                scan_btn.set_sensitive(false);
+                backup_btn.set_sensitive(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
             let Some(sess) = st.sessions.get(udid) else {
+                import_btn.set_sensitive(false);
+                verify_btn.set_sensitive(false);
+                scan_btn.set_sensitive(false);
+                backup_btn.set_sensitive(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
+
+            let has_folder = st.configs.contains_key(udid);
+            import_btn.set_sensitive(has_folder);
+            verify_btn.set_sensitive(has_folder);
+            scan_btn.set_sensitive(has_folder);
+            backup_btn.set_sensitive(has_folder);
+
+            if !has_folder {
+                title_widget.set_title(&sess.device.name);
+                title_widget.set_subtitle("No folder locked");
+                no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
+                stack.set_visible_child_name("no_folder");
+                return;
+            }
 
             let folder_name = st
                 .configs
@@ -669,17 +743,19 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
 
             let mut thumbs_to_fetch = Vec::new();
-            for item in &sess.items {
-                if item_matches_filter(item, sess.filter, &sess.search_query)
-                    && !sess.thumbnails.contains_key(&item.remote_path)
-                    && !sess.requested_thumbs.contains(&item.remote_path)
-                {
-                    thumbs_to_fetch.push((
-                        item.remote_path.clone(),
-                        item.size,
-                        item.mtime_secs,
-                        item.dest_name.clone(),
-                    ));
+            if !sess.is_running {
+                for item in &sess.items {
+                    if item_matches_filter(item, sess.filter, &sess.search_query)
+                        && !sess.thumbnails.contains_key(&item.remote_path)
+                        && !sess.requested_thumbs.contains(&item.remote_path)
+                    {
+                        thumbs_to_fetch.push((
+                            item.remote_path.clone(),
+                            item.size,
+                            item.mtime_secs,
+                            item.dest_name.clone(),
+                        ));
+                    }
                 }
             }
             let thumb_cfg = st.configs.get(udid).cloned();

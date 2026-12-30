@@ -106,13 +106,22 @@ async fn main() {
         }
     });
 
-    let mut afc_cache: std::collections::HashMap<String, AfcMediaSource> =
+    let mut afc_cache: std::collections::HashMap<String, Arc<AfcMediaSource>> =
         std::collections::HashMap::new();
+    let mut active_thumb_task: Option<tokio::task::JoinHandle<()>> = None;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
-            WorkerCommand::Shutdown => break,
+            WorkerCommand::Shutdown => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
+                break;
+            }
             WorkerCommand::Cancel => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 cancel.store(true, Ordering::Relaxed);
             }
             WorkerCommand::Scan {
@@ -122,6 +131,9 @@ async fn main() {
                 include_aae,
                 mock_source_dir,
             } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 cancel.store(false, Ordering::Relaxed);
                 let res = if let Some(dir) = mock_source_dir {
                     let src = LocalMockSource::new(dir);
@@ -139,7 +151,7 @@ async fn main() {
                     if !afc_cache.contains_key(&udid) {
                         match AfcMediaSource::connect_by_udid(&udid).await {
                             Ok(afc) => {
-                                afc_cache.insert(udid.clone(), afc);
+                                afc_cache.insert(udid.clone(), Arc::new(afc));
                             }
                             Err(err) => {
                                 emit_event(&WorkerEvent::Error {
@@ -154,12 +166,15 @@ async fn main() {
                         include_videos,
                         include_aae,
                     };
-                    let mut first = scan_device(&afc_cache[&udid], &udid, &backup_dir, filter).await;
+                    let mut first =
+                        scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter).await;
                     if first.is_err() {
                         afc_cache.remove(&udid);
                         if let Ok(fresh) = AfcMediaSource::connect_by_udid(&udid).await {
-                            afc_cache.insert(udid.clone(), fresh);
-                            first = scan_device(&afc_cache[&udid], &udid, &backup_dir, filter).await;
+                            afc_cache.insert(udid.clone(), Arc::new(fresh));
+                            first =
+                                scan_device(afc_cache[&udid].as_ref(), &udid, &backup_dir, filter)
+                                    .await;
                         }
                     }
                     first
@@ -213,6 +228,9 @@ async fn main() {
                 only_remote_paths,
                 date_prefix,
             } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 cancel.store(false, Ordering::Relaxed);
                 let source = match connect_source(&udid, mock_source_dir).await {
                     Ok(s) => s,
@@ -261,41 +279,54 @@ async fn main() {
                 items,
                 mock_source_dir,
             } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 let cache_dir = device_thumb_cache_dir(&udid);
                 let _ = prune_thumb_cache(&cache_dir, DEFAULT_THUMB_CACHE_MAX_BYTES);
-                let udid_ev = udid.clone();
-                let emit_ready = move |remote_path: String, thumb_path: PathBuf| {
-                    emit_event(&WorkerEvent::ThumbnailReady {
-                        udid: udid_ev.clone(),
-                        remote_path,
-                        thumb_path,
-                    });
-                };
                 if let Some(dir) = mock_source_dir {
-                    let src = LocalMockSource::new(dir);
-                    let _ = generate_thumbnails_streaming(
-                        &src,
-                        &cache_dir,
-                        backup_dir.as_deref(),
-                        &items,
-                        emit_ready,
-                    )
-                    .await;
+                    active_thumb_task = Some(tokio::spawn(async move {
+                        let src = LocalMockSource::new(dir);
+                        let udid_ev = udid.clone();
+                        let _ = generate_thumbnails_streaming(
+                            &src,
+                            &cache_dir,
+                            backup_dir.as_deref(),
+                            &items,
+                            move |remote_path, thumb_path| {
+                                emit_event(&WorkerEvent::ThumbnailReady {
+                                    udid: udid_ev.clone(),
+                                    remote_path,
+                                    thumb_path,
+                                });
+                            },
+                        )
+                        .await;
+                    }));
                 } else {
                     if !afc_cache.contains_key(&udid)
                         && let Ok(afc) = AfcMediaSource::connect_by_udid(&udid).await
                     {
-                        afc_cache.insert(udid.clone(), afc);
+                        afc_cache.insert(udid.clone(), Arc::new(afc));
                     }
-                    if let Some(src) = afc_cache.get(&udid) {
-                        let _ = generate_thumbnails_streaming(
-                            src,
-                            &cache_dir,
-                            backup_dir.as_deref(),
-                            &items,
-                            emit_ready,
-                        )
-                        .await;
+                    if let Some(src) = afc_cache.get(&udid).cloned() {
+                        active_thumb_task = Some(tokio::spawn(async move {
+                            let udid_ev = udid.clone();
+                            let _ = generate_thumbnails_streaming(
+                                src.as_ref(),
+                                &cache_dir,
+                                backup_dir.as_deref(),
+                                &items,
+                                move |remote_path, thumb_path| {
+                                    emit_event(&WorkerEvent::ThumbnailReady {
+                                        udid: udid_ev.clone(),
+                                        remote_path,
+                                        thumb_path,
+                                    });
+                                },
+                            )
+                            .await;
+                        }));
                     }
                 }
             }
@@ -304,6 +335,9 @@ async fn main() {
                 backup_dir,
                 prune_orphan_aae,
             } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 cancel.store(false, Ordering::Relaxed);
                 match verify_backup_with_progress(
                     &udid,
@@ -369,6 +403,9 @@ async fn main() {
                 include_aae,
                 date_prefix,
             } => {
+                if let Some(h) = active_thumb_task.take() {
+                    h.abort();
+                }
                 cancel.store(false, Ordering::Relaxed);
                 let filter = MediaFilter {
                     include_videos,

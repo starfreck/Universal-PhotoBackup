@@ -4,133 +4,214 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:iPhoneRawBackup">
 
-    <NavigationView x:Name="NavView"
-                    PaneDisplayMode="Left"
-                    IsSettingsVisible="True"
-                    ItemInvoked="OnNavItemInvoked">
-        <SplitView x:Name="InspectorSplit"
-                   PanePlacement="Right"
-                   DisplayMode="Inline"
-                   OpenPaneLength="280"
-                   IsPaneOpen="False">
-            <SplitView.Pane>
-                <Border BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
-                        BorderThickness="1,0,0,0"
-                        Padding="16">
-                    <StackPanel Spacing="12">
-                        <TextBlock Text="Inspector" Style="{StaticResource SubtitleTextBlockStyle}" />
-                        <Image x:Name="InspImage" MaxHeight="420" HorizontalAlignment="Stretch" Stretch="Uniform" Visibility="Collapsed" />
-                        <TextBlock x:Name="InspName" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
-                        <TextBlock x:Name="InspMeta" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                        <Button Content="Reveal in Explorer" HorizontalAlignment="Stretch" Click="OnRevealClick" />
-                        <Button Content="Delete from Disk" HorizontalAlignment="Stretch" Click="OnDeleteClick" />
-                    </StackPanel>
-                </Border>
-            </SplitView.Pane>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="36" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
 
-            <Grid Padding="16" RowSpacing="10">
-                <Grid.KeyboardAccelerators>
-                    <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearch" />
-                </Grid.KeyboardAccelerators>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                </Grid.RowDefinitions>
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="14,0" ColumnSpacing="8" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <FontIcon Glyph="&#xE8EA;" FontSize="14" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1" Text="Universal PhotoBackup" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center" FontWeight="SemiBold" />
+            <TextBlock x:Name="TitleSubtitle" Grid.Column="2" Text="" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        </Grid>
 
-                <CommandBar DefaultLabelPosition="Right" Background="Transparent">
-                    <AppBarButton Icon="Folder" Label="Import" Click="OnImportClick" />
-                    <AppBarButton Icon="ProtectedDocument" Label="Verify" Click="OnVerifyClick" />
-                    <AppBarButton x:Name="ScanBtn" Icon="Refresh" Label="Scan" Click="OnScanClick">
-                        <AppBarButton.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="F5" />
-                        </AppBarButton.KeyboardAccelerators>
-                    </AppBarButton>
-                    <AppBarButton x:Name="BackupSelectedBtn" Icon="Accept" Label="Back Up Selected" Visibility="Collapsed" Click="OnBackupSelectedClick" />
-                    <AppBarButton x:Name="BackupBtn" Icon="Play" Label="Start Backup" Click="OnBackupClick" />
-                    <CommandBar.SecondaryCommands>
-                        <AppBarToggleButton x:Name="LayoutToggle" Icon="List" Label="Table View" Click="OnLayoutToggle" />
-                    </CommandBar.SecondaryCommands>
-                    <CommandBar.Content>
-                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                            <TextBox x:Name="SearchBox" PlaceholderText="Search... (Ctrl+F)" Width="170" TextChanged="OnSearchChanged" />
-                            <ComboBox x:Name="FilterBox" SelectedIndex="0" SelectionChanged="OnFilterChanged" Width="136">
-                                <ComboBoxItem Content="All" />
-                                <ComboBoxItem Content="Pending" />
-                                <ComboBoxItem Content="Backed Up" />
-                                <ComboBoxItem Content="On Disk Only" />
-                                <ComboBoxItem Content=".AAE" />
-                            </ComboBox>
-                            <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="Ready" Style="{StaticResource CaptionTextBlockStyle}" />
-                        </StackPanel>
-                    </CommandBar.Content>
-                </CommandBar>
-
-                <InfoBar x:Name="StatusBanner" Grid.Row="1" IsOpen="False" IsClosable="True" />
-                <Grid x:Name="ProgressRow" Grid.Row="2" ColumnSpacing="10" Visibility="Collapsed">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <ProgressBar x:Name="BackupProgress" Minimum="0" Maximum="1" Value="0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="ProgressText" Grid.Column="1" Text="0%" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" />
-                </Grid>
-
-                <StackPanel x:Name="EmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" Visibility="Collapsed">
-                    <FontIcon x:Name="EmptyIcon" Glyph="&#xE8EA;" FontSize="36" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
-                    <TextBlock x:Name="EmptyTitle" Text="Ready to Scan" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" />
-                    <TextBlock x:Name="EmptyDesc" Text="Click Scan to load photos from your connected device." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
-                </StackPanel>
-
-                <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
-                    <GridView.ItemTemplate>
-                        <DataTemplate x:DataType="local:MediaItemView">
-                            <Border Width="148" Height="156" CornerRadius="6" Padding="6"
-                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+        <NavigationView x:Name="NavView"
+                        Grid.Row="1"
+                        PaneDisplayMode="Left"
+                        OpenPaneLength="236"
+                        PaneTitle="Devices"
+                        IsBackButtonVisible="Collapsed"
+                        IsSettingsVisible="True"
+                        ItemInvoked="OnNavItemInvoked">
+            <SplitView x:Name="InspectorSplit"
+                       PanePlacement="Right"
+                       DisplayMode="Inline"
+                       OpenPaneLength="296"
+                       IsPaneOpen="False">
+                <SplitView.Pane>
+                    <Border Background="{ThemeResource LayerFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
+                            BorderThickness="1,0,0,0"
+                            Padding="16">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="Details" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <Border CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
-                                <Grid RowSpacing="4">
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="*" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-                                    <Grid>
-                                        <FontIcon Glyph="&#xEB9F;" FontSize="28" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        <Image Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
-                                    </Grid>
-                                    <TextBlock Grid.Row="1" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" />
-                                    <TextBlock Grid.Row="2" Text="{x:Bind StatusLabel, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Grid>
+                                <Image x:Name="InspImage" MaxHeight="380" HorizontalAlignment="Stretch" Stretch="Uniform" Visibility="Collapsed" />
                             </Border>
-                        </DataTemplate>
-                    </GridView.ItemTemplate>
-                </GridView>
+                            <TextBlock x:Name="InspName" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="InspMeta" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                            <Button Content="Reveal in Explorer" HorizontalAlignment="Stretch" Click="OnRevealClick" />
+                            <Button Content="Delete from Disk" HorizontalAlignment="Stretch" Click="OnDeleteClick" />
+                        </StackPanel>
+                    </Border>
+                </SplitView.Pane>
 
-                <ListView x:Name="PhotoTable" Grid.Row="3" Visibility="Collapsed" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
-                    <ListView.ItemTemplate>
-                        <DataTemplate x:DataType="local:MediaItemView">
-                            <Grid ColumnSpacing="12" Padding="4,6">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="36" />
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="64" />
-                                    <ColumnDefinition Width="100" />
-                                    <ColumnDefinition Width="100" />
-                                </Grid.ColumnDefinitions>
-                                <Grid Width="32" Height="32">
-                                    <FontIcon Glyph="&#xEB9F;" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    <Image Width="32" Height="32" Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                <Grid Padding="16,12,16,14" RowSpacing="12">
+                    <Grid.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearch" />
+                    </Grid.KeyboardAccelerators>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Header + Primary Action Bar -->
+                    <Grid Grid.Row="0" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="DeviceHeaderTitle" Text="Universal PhotoBackup" Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="DeviceHeaderSubtitle" Text="Connect an iPhone or iPad via USB" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <Button x:Name="ImportBtn" Click="OnImportClick">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE838;" FontSize="13" />
+                                    <TextBlock Text="Import" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="VerifyBtn" Click="OnVerifyClick">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE73E;" FontSize="13" />
+                                    <TextBlock Text="Verify" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="ScanBtn" Click="OnScanClick">
+                                <Button.KeyboardAccelerators>
+                                    <KeyboardAccelerator Key="F5" />
+                                </Button.KeyboardAccelerators>
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon Glyph="&#xE72C;" FontSize="13" />
+                                    <TextBlock Text="Scan" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="BackupSelectedBtn" Visibility="Collapsed" Click="OnBackupSelectedClick" Content="Back Up Selected" />
+                            <Button x:Name="BackupBtn" Style="{StaticResource AccentButtonStyle}" Click="OnBackupClick">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <FontIcon x:Name="BackupBtnIcon" Glyph="&#xE768;" FontSize="13" />
+                                    <TextBlock x:Name="BackupBtnLabel" Text="Backup" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Filter & Search Bar -->
+                    <Grid x:Name="FilterBar" Grid.Row="1" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <ComboBox x:Name="FilterBox" SelectedIndex="0" SelectionChanged="OnFilterChanged" MinWidth="136">
+                            <ComboBoxItem Content="All" />
+                            <ComboBoxItem Content="Pending" />
+                            <ComboBoxItem Content="Backed Up" />
+                            <ComboBoxItem Content="On Disk Only" />
+                            <ComboBoxItem Content=".AAE" />
+                        </ComboBox>
+
+                        <TextBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
+                        <ToggleButton x:Name="LayoutToggle" Grid.Column="3" Click="OnLayoutToggle" ToolTipService.ToolTip="Switch Grid / Table View">
+                            <FontIcon x:Name="LayoutToggleIcon" Glyph="&#xE8FD;" FontSize="14" />
+                        </ToggleButton>
+                    </Grid>
+
+                    <InfoBar x:Name="StatusBanner" Grid.Row="2" IsOpen="False" IsClosable="True" />
+
+                    <Border x:Name="EmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Visibility="Collapsed">
+                        <StackPanel Spacing="10" HorizontalAlignment="Center" MaxWidth="420">
+                            <FontIcon x:Name="EmptyIcon" Glyph="&#xE8EA;" FontSize="40" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" />
+                            <TextBlock x:Name="EmptyTitle" Text="No Device Selected" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" TextAlignment="Center" />
+                            <TextBlock x:Name="EmptyDesc" Text="Plug in an iPhone or iPad via USB and tap Trust." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
+                            <Button x:Name="EmptyActionBtn" Content="Choose Folder..." Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed" Click="OnChooseFolderClick" />
+                        </StackPanel>
+                    </Border>
+
+                    <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
+                        <GridView.ItemTemplate>
+                            <DataTemplate x:DataType="local:MediaItemView">
+                                <Border Width="156" Height="168" CornerRadius="8"
+                                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid CornerRadius="7,7,0,0" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                            <FontIcon Glyph="&#xEB9F;" FontSize="26" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            <Image Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                        </Grid>
+                                        <StackPanel Grid.Row="1" Padding="8,6" Spacing="1">
+                                            <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
+                                            <TextBlock Text="{x:Bind StatusLabel, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </GridView.ItemTemplate>
+                    </GridView>
+
+                    <ListView x:Name="PhotoTable" Grid.Row="3" Visibility="Collapsed" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="local:MediaItemView">
+                                <Grid ColumnSpacing="12" Padding="6,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="36" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="64" />
+                                        <ColumnDefinition Width="108" />
+                                        <ColumnDefinition Width="104" />
+                                    </Grid.ColumnDefinitions>
+                                    <Border Width="32" Height="32" CornerRadius="4" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                        <Grid>
+                                            <FontIcon Glyph="&#xEB9F;" FontSize="14" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            <Image Width="32" Height="32" Source="{x:Bind ThumbImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                        </Grid>
+                                    </Border>
+                                    <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                                    <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{x:Bind Type}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind SizeLabel}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind StatusLabel, Mode=OneWay}" />
                                 </Grid>
-                                <TextBlock Grid.Column="1" VerticalAlignment="Center" Text="{x:Bind Name}" />
-                                <TextBlock Grid.Column="2" VerticalAlignment="Center" Text="{x:Bind Type}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind SizeLabel}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind StatusLabel, Mode=OneWay}" />
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <!-- High-contrast Bottom Status & Progress Bar -->
+                    <Border Grid.Row="4" CornerRadius="8" Padding="12,8"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                        <StackPanel Spacing="6">
+                            <Grid x:Name="ProgressRow" ColumnSpacing="10" Visibility="Collapsed">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <ProgressBar x:Name="BackupProgress" Minimum="0" Maximum="1" Value="0" VerticalAlignment="Center" />
+                                <TextBlock x:Name="ProgressText" Grid.Column="1" Text="0%" FontWeight="SemiBold" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" />
                             </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-            </Grid>
-        </SplitView>
-    </NavigationView>
+                            <TextBlock x:Name="StatusText" Text="Ready" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </SplitView>
+        </NavigationView>
+    </Grid>
 </Window>

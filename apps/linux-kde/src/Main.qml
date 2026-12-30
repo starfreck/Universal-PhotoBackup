@@ -48,18 +48,19 @@ Kirigami.ApplicationWindow {
     pageStack.initialPage: Kirigami.Page {
         title: bridge.activeDeviceName
         actions: [
-            Kirigami.Action { text: "Import"; icon.name: "folder-open"; onTriggered: importDialog.open() },
-            Kirigami.Action { text: "Verify"; icon.name: "security-high"; onTriggered: bridge.verify() },
-            Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; onTriggered: bridge.scan() },
+            Kirigami.Action { text: "Import"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0; onTriggered: importDialog.open() },
+            Kirigami.Action { text: "Verify"; icon.name: "security-high"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.verify() },
+            Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.scan() },
             Kirigami.Action {
                 text: "Back Up Selected (" + root.selectedCount + ")"
                 icon.name: "emblem-ok"
-                visible: root.selectedCount > 0 && !bridge.isRunning
+                visible: root.selectedCount > 0 && !bridge.isRunning && bridge.backupDir.length > 0
                 onTriggered: bridge.startBackupSelected(Object.keys(root.selectedPaths))
             },
             Kirigami.Action {
                 text: bridge.isRunning ? "Pause" : "Start Backup"
                 icon.name: bridge.isRunning ? "media-playback-pause" : "media-playback-start"
+                enabled: bridge.backupDir.length > 0
                 onTriggered: bridge.isRunning ? bridge.cancel() : bridge.startBackup()
             },
             Kirigami.Action {
@@ -121,12 +122,25 @@ Kirigami.ApplicationWindow {
 
             Kirigami.PlaceholderMessage {
                 Layout.fillWidth: true
-                visible: bridge.items.length === 0
+                visible: bridge.backupDir.length === 0 && bridge.devices.length > 0
+                icon.name: "folder-open"
+                text: "Choose Backup Folder for " + bridge.activeDeviceName
+                explanation: "Each device is locked to its own folder with a portable SQLite index and BLAKE3 deduplication."
+                helpfulAction: Kirigami.Action {
+                    text: "Choose Folder..."
+                    icon.name: "folder-new"
+                    onTriggered: folderDialog.open()
+                }
+            }
+
+            Kirigami.PlaceholderMessage {
+                Layout.fillWidth: true
+                visible: bridge.items.length === 0 && (bridge.backupDir.length > 0 || bridge.devices.length === 0)
                 icon.name: bridge.isRunning ? "view-refresh" : "smartphone"
                 text: bridge.isRunning ? "Backing Up Photos..." : "No Device Photos Loaded"
                 explanation: bridge.isRunning
                     ? "Photos are being streamed over USB and hashed with BLAKE3."
-                    : "Connect an iPhone or iPad via USB, choose a locked folder in Settings, and click Scan."
+                    : "Connect an iPhone or iPad via USB and click Scan."
             }
 
             GridView {
