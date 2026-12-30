@@ -586,6 +586,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .label("Delete from Disk")
         .css_classes(["destructive-action"])
         .build();
+    let insp_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let insp_title = gtk4::Label::builder()
+        .label("Details")
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .css_classes(["heading"])
+        .build();
+    let insp_close = gtk4::Button::builder()
+        .icon_name("window-close-symbolic")
+        .tooltip_text("Close Details")
+        .css_classes(["flat", "circular"])
+        .build();
+    insp_header.append(&insp_title);
+    insp_header.append(&insp_close);
+    inspector_box.append(&insp_header);
     inspector_box.append(&insp_image);
     inspector_box.append(&insp_name);
     inspector_box.append(&insp_meta);
@@ -1126,7 +1141,26 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         });
     }
 
-    // Wire Inspector Reveal + Delete confirmation
+    // Wire Inspector Close + Reveal + Delete confirmation
+    {
+        let st = Rc::clone(&state);
+        let fg = flow_grid.clone();
+        let tl = table_list.clone();
+        let ref_ui = Rc::clone(&refresh_ui);
+        insp_close.connect_clicked(move |_| {
+            fg.unselect_all();
+            tl.unselect_all();
+            {
+                let mut st = st.borrow_mut();
+                if let Some(udid) = st.selected_udid.clone()
+                    && let Some(sess) = st.sessions.get_mut(&udid)
+                {
+                    sess.selected_item = None;
+                }
+            }
+            ref_ui();
+        });
+    }
     {
         let st = Rc::clone(&state);
         insp_reveal.connect_clicked(move |_| {

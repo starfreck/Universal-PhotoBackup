@@ -40,7 +40,17 @@
                             BorderThickness="1,0,0,0"
                             Padding="16">
                         <StackPanel Spacing="12">
-                            <TextBlock Text="Details" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Details" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" />
+                                <Button Grid.Column="1" Click="OnCloseInspectorClick" ToolTipService.ToolTip="Close Details (Esc)"
+                                        Background="Transparent" BorderThickness="0" Padding="6,4">
+                                    <FontIcon Glyph="&#xE711;" FontSize="12" />
+                                </Button>
+                            </Grid>
                             <Border CornerRadius="8" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                                 <Image x:Name="InspImage" MaxHeight="380" HorizontalAlignment="Stretch" Stretch="Uniform" Visibility="Collapsed" />
@@ -56,6 +66,7 @@
                 <Grid Padding="16,12,16,14" RowSpacing="12">
                     <Grid.KeyboardAccelerators>
                         <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnFocusSearch" />
+                        <KeyboardAccelerator Key="Escape" Invoked="OnEscapePressed" />
                     </Grid.KeyboardAccelerators>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />

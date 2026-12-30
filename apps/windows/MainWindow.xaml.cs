@@ -549,6 +549,28 @@ public sealed partial class MainWindow : Window
         args.Handled = true;
     }
 
+    private void OnEscapePressed(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (InspectorSplit.IsPaneOpen)
+        {
+            ClearSelectionAndCloseInspector();
+            args.Handled = true;
+        }
+    }
+
+    private void OnCloseInspectorClick(object sender, RoutedEventArgs e) => ClearSelectionAndCloseInspector();
+
+    private void ClearSelectionAndCloseInspector()
+    {
+        PhotoGrid.SelectedItem = null;
+        PhotoGrid.SelectedItems.Clear();
+        PhotoTable.SelectedItem = null;
+        PhotoTable.SelectedItems.Clear();
+        _selectedItem = null;
+        BackupSelectedBtn.Visibility = Visibility.Collapsed;
+        InspectorSplit.IsPaneOpen = false;
+    }
+
     private void OnPhotoSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;

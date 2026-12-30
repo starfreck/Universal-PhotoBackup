@@ -227,6 +227,9 @@ struct DeviceDetailView: View {
                                     session.selectedItem = session.selectedIds.first.flatMap { id in
                                         filteredItems.first { $0.id == id }
                                     }
+                                } else if session.selectedIds == [item.id] {
+                                    session.selectedIds.removeAll()
+                                    session.selectedItem = nil
                                 } else {
                                     session.selectedIds = [item.id]
                                     session.selectedItem = item
@@ -390,10 +393,32 @@ struct DeviceDetailView: View {
         }
         .inspector(isPresented: Binding(
             get: { session.selectedItem != nil },
-            set: { if !$0 { session.selectedItem = nil } }
+            set: {
+                if !$0 {
+                    session.selectedItem = nil
+                    session.selectedIds.removeAll()
+                }
+            }
         )) {
             if let item = session.selectedItem {
                 VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Details")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            session.selectedItem = nil
+                            session.selectedIds.removeAll()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.escape, modifiers: [])
+                        .help("Close Details (Esc)")
+                    }
                     if let nsImg = session.inspectorImage {
                         Image(nsImage: nsImg)
                             .resizable()
