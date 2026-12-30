@@ -113,6 +113,14 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         Title = "Universal PhotoBackup";
+        try
+        {
+            if (Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported())
+            {
+                SystemBackdrop = new MicaBackdrop();
+            }
+        }
+        catch { }
         _workerPath = Path.Combine(AppContext.BaseDirectory, "backup-worker.exe");
         var cfgDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "iphone-backup");
         Directory.CreateDirectory(cfgDir);
@@ -349,7 +357,7 @@ public sealed partial class MainWindow : Window
             if (batch.Count >= 40)
             {
                 _worker?.Send(new { type = "generate_thumbnails", udid = _activeUdid, backup_dir = _backupDir, items = batch });
-                batch = new List<object[]>();
+                batch = new List<object?[]>();
             }
         }
         if (batch.Count > 0)
@@ -360,6 +368,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshViews()
     {
+        if (FilterBox is null || PhotoGrid is null || PhotoTable is null) return;
         var filterIdx = FilterBox.SelectedIndex;
         var query = (SearchBox?.Text ?? "").Trim();
         _filtered = _items.Where(i =>
@@ -528,7 +537,7 @@ public sealed partial class MainWindow : Window
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.3 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.5 • Rust + idevice AFC + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
