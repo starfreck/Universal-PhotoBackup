@@ -167,7 +167,7 @@ impl DeviceSession {
             view_mode: ViewMode::Grid,
             is_running: false,
             is_verifying: false,
-            status_line: "Ready — click Scan to load photos".into(),
+            status_line: "Ready. Click Scan to load photos".into(),
             progress_fraction: 0.0,
             completed_bytes: 0,
             total_pending_bytes: 0,
@@ -743,19 +743,18 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             backup_btn.set_label(if sess.is_running { "Pause" } else { "Start Backup" });
 
             let mut thumbs_to_fetch = Vec::new();
-            if !sess.is_running {
-                for item in &sess.items {
-                    if item_matches_filter(item, sess.filter, &sess.search_query)
-                        && !sess.thumbnails.contains_key(&item.remote_path)
-                        && !sess.requested_thumbs.contains(&item.remote_path)
-                    {
-                        thumbs_to_fetch.push((
-                            item.remote_path.clone(),
-                            item.size,
-                            item.mtime_secs,
-                            item.dest_name.clone(),
-                        ));
-                    }
+            for item in &sess.items {
+                if item_matches_filter(item, sess.filter, &sess.search_query)
+                    && !sess.thumbnails.contains_key(&item.remote_path)
+                    && !sess.requested_thumbs.contains(&item.remote_path)
+                    && (!sess.is_running || item.dest_name.is_some())
+                {
+                    thumbs_to_fetch.push((
+                        item.remote_path.clone(),
+                        item.size,
+                        item.mtime_secs,
+                        item.dest_name.clone(),
+                    ));
                 }
             }
             let thumb_cfg = st.configs.get(udid).cloned();

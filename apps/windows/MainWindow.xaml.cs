@@ -215,7 +215,7 @@ public sealed partial class MainWindow : Window
         DeviceHeaderSubtitle.Text = hasFolder
             ? _backupDir!
             : (hasDevice ? "Choose a locked backup folder to get started" : "Connect an iPhone or iPad via USB");
-        TitleSubtitle.Text = hasFolder ? $"— {Path.GetFileName(_backupDir)}" : "";
+        TitleSubtitle.Text = hasFolder ? $"- {Path.GetFileName(_backupDir)}" : "";
 
         ImportBtn.IsEnabled = hasFolder;
         VerifyBtn.IsEnabled = hasFolder;
@@ -275,7 +275,7 @@ public sealed partial class MainWindow : Window
         if (_activeUdid is null && _devices.Count > 0)
         {
             _activeUdid = _devices[0].udid;
-            Title = $"{_devices[0].name} — Universal PhotoBackup";
+            Title = $"{_devices[0].name} - Universal PhotoBackup";
             ApplyConfig(_activeUdid);
         }
         if (_activeUdid is not null && _worker is null)
@@ -390,6 +390,7 @@ public sealed partial class MainWindow : Window
                 _completedBytes += item.Size;
                 item.Status = "backed_up";
                 item.DestName = dn;
+                TryLoadLocalThumbnail(item);
             }
         }
         else if (type == "deleted_from_disk")
@@ -420,13 +421,35 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void TryLoadLocalThumbnail(MediaItemView item)
+    {
+        if (item.ThumbImage is not null || string.IsNullOrEmpty(_backupDir) || string.IsNullOrEmpty(item.DestName)) return;
+        if (item.Name.EndsWith(".aae", StringComparison.OrdinalIgnoreCase)) return;
+        var ext = Path.GetExtension(item.DestName).ToLowerInvariant();
+        if (ext is ".mov" or ".mp4") return;
+        var fullPath = Path.Combine(_backupDir, item.DestName);
+        if (!File.Exists(fullPath)) return;
+        try
+        {
+            var bmp = new BitmapImage { DecodePixelWidth = 256 };
+            bmp.UriSource = new Uri(fullPath);
+            item.ThumbImage = bmp;
+        }
+        catch { }
+    }
+
     private void RequestMissingThumbnails()
     {
-        if (_activeUdid is null || _isRunning) return;
+        if (_activeUdid is null) return;
         var batch = new List<object?[]>();
         foreach (var item in _filtered)
         {
-            if (item.ThumbImage is not null || !_requestedThumbs.Add(item.RemotePath)) continue;
+            if (item.ThumbImage is not null) continue;
+            // Load already backed-up local images directly without waiting on the worker loop.
+            TryLoadLocalThumbnail(item);
+            if (item.ThumbImage is not null) continue;
+            if (_isRunning) continue;
+            if (!_requestedThumbs.Add(item.RemotePath)) continue;
             batch.Add(new object?[] { item.RemotePath, item.Size, item.MtimeSecs, item.DestName });
             if (batch.Count >= 40)
             {
@@ -513,7 +536,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnFilterChanged(object sender, SelectionChangedEventArgs e) => RefreshViews();
+    private void OnFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        RefreshViews();
+        RequestMissingThumbnails();
+    }
     private void OnSearchChanged(object sender, TextChangedEventArgs e) => RefreshViews();
 
     private void OnFocusSearch(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -720,7 +747,7 @@ public sealed partial class MainWindow : Window
         {
             _activeUdid = udid;
             var dev = _devices.FirstOrDefault(d => d.udid == udid);
-            if (dev is not null) Title = $"{dev.name} — Universal PhotoBackup";
+            if (dev is not null) Title = $"{dev.name} - Universal PhotoBackup";
             ApplyConfig(udid);
             OnScanClick(this, new RoutedEventArgs());
         }

@@ -218,7 +218,7 @@ final class DeviceSession: ObservableObject {
     @Published var searchText: String = ""
     @Published var isRunning = false
     @Published var isVerifying = false
-    @Published var statusLine = "Ready — click Scan to load photos"
+    @Published var statusLine = "Ready. Click Scan to load photos"
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
     @Published var selectedIds: Set<String> = []
