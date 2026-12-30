@@ -119,10 +119,11 @@ struct DeviceDetailView: View {
         let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return session.items.filter { item in
             let matchesFilter: Bool = switch session.filter {
-            case .all: true
-            case .pending: item.status == .pending
-            case .backedUp: item.status == .backedUp
-            case .archived: item.status == .archived
+            case .all: !item.isAae
+            case .pending: !item.isAae && item.status == .pending
+            case .backedUp: !item.isAae && item.status == .backedUp
+            case .archived: !item.isAae && item.status == .archived
+            case .aae: item.isAae
             }
             guard matchesFilter else { return false }
             if query.isEmpty { return true }
@@ -499,7 +500,7 @@ struct PhotoTileView: View {
                             .scaledToFill()
                     } else {
                         VStack(spacing: 4) {
-                            Image(systemName: isVideo ? "video.fill" : "photo")
+                            Image(systemName: fileExt == "AAE" ? "slider.horizontal.3" : (isVideo ? "video.fill" : "photo"))
                                 .font(.title2)
                                 .foregroundStyle(.secondary)
                             Text(fileExt)

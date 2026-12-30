@@ -54,6 +54,7 @@ enum FilterMode {
     Pending,
     BackedUp,
     Archived,
+    Aae,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,11 +131,16 @@ struct DeviceSession {
 }
 
 fn item_matches_filter(item: &MediaItemInfo, filter: FilterMode, query: &str) -> bool {
+    let is_aae = item
+        .file_name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("aae"));
     let status_ok = match filter {
-        FilterMode::All => true,
-        FilterMode::Pending => item.status == FileStatus::Pending,
-        FilterMode::BackedUp => item.status == FileStatus::BackedUp,
-        FilterMode::Archived => item.status == FileStatus::Archived,
+        FilterMode::All => !is_aae,
+        FilterMode::Pending => !is_aae && item.status == FileStatus::Pending,
+        FilterMode::BackedUp => !is_aae && item.status == FileStatus::BackedUp,
+        FilterMode::Archived => !is_aae && item.status == FileStatus::Archived,
+        FilterMode::Aae => is_aae,
     };
     if !status_ok {
         return false;
@@ -450,10 +456,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     f_done.set_group(Some(&f_all));
     let f_arch = gtk4::ToggleButton::with_label("On Disk Only");
     f_arch.set_group(Some(&f_all));
+    let f_aae = gtk4::ToggleButton::with_label(".AAE");
+    f_aae.set_group(Some(&f_all));
     filter_box.append(&f_all);
     filter_box.append(&f_pend);
     filter_box.append(&f_done);
     filter_box.append(&f_arch);
+    filter_box.append(&f_aae);
 
     let layout_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
@@ -927,6 +936,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         (&f_pend, FilterMode::Pending),
         (&f_done, FilterMode::BackedUp),
         (&f_arch, FilterMode::Archived),
+        (&f_aae, FilterMode::Aae),
     ] {
         let st = Rc::clone(&state);
         let ref_ui = Rc::clone(&refresh_ui);

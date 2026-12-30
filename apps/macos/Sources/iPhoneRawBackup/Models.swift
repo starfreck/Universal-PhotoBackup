@@ -65,6 +65,7 @@ struct MediaItemInfo: Codable, Identifiable, Hashable {
     var destName: String?
 
     var id: String { remotePath }
+    var isAae: Bool { fileName.lowercased().hasSuffix(".aae") }
 
     enum CodingKeys: String, CodingKey {
         case remotePath = "remote_path"
@@ -125,6 +126,7 @@ enum FilterMode: String, CaseIterable, Identifiable {
     case pending = "Pending"
     case backedUp = "Backed Up"
     case archived = "On Disk Only"
+    case aae = ".AAE"
 
     var id: String { rawValue }
 }

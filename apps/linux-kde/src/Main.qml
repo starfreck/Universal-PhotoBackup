@@ -95,7 +95,8 @@ Kirigami.ApplicationWindow {
                         { text: "All", val: "all" },
                         { text: "Pending", val: "pending" },
                         { text: "Backed Up", val: "backed_up" },
-                        { text: "On Disk Only", val: "archived" }
+                        { text: "On Disk Only", val: "archived" },
+                        { text: ".AAE", val: "aae" }
                     ]
                     textRole: "text"
                     onActivated: bridge.filterMode = model[currentIndex].val

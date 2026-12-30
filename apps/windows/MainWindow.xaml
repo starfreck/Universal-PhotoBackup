@@ -60,6 +60,7 @@
                                 <ComboBoxItem Content="Pending" />
                                 <ComboBoxItem Content="Backed Up" />
                                 <ComboBoxItem Content="On Disk Only" />
+                                <ComboBoxItem Content=".AAE" />
                             </ComboBox>
                             <TextBlock x:Name="StatusText" VerticalAlignment="Center" Text="Ready" Style="{StaticResource CaptionTextBlockStyle}" />
                         </StackPanel>

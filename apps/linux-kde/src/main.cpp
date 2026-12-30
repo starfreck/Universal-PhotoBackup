@@ -335,7 +335,13 @@ private:
         for (const auto& v : items_) {
             QVariantMap m = v.toMap();
             const QString status = m["status"].toString();
-            if (filterMode_ != "all" && status != filterMode_) continue;
+            const bool isAae = m["file_name"].toString().endsWith(QStringLiteral(".aae"), Qt::CaseInsensitive);
+            if (filterMode_ == "aae") {
+                if (!isAae) continue;
+            } else {
+                if (isAae) continue;
+                if (filterMode_ != "all" && status != filterMode_) continue;
+            }
             if (!q.isEmpty() && !m["file_name"].toString().toLower().contains(q)) continue;
             m["thumb_path"] = thumbs_.value(m["remote_path"].toString());
             filteredItems_.append(m);

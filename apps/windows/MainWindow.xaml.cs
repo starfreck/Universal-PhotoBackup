@@ -379,12 +379,14 @@ public sealed partial class MainWindow : Window
         var query = (SearchBox?.Text ?? "").Trim();
         _filtered = _items.Where(i =>
         {
+            var isAae = i.Name.EndsWith(".aae", StringComparison.OrdinalIgnoreCase);
             var statusOk = filterIdx switch
             {
-                1 => i.Status == "pending",
-                2 => i.Status == "backed_up",
-                3 => i.Status == "archived",
-                _ => true
+                1 => !isAae && i.Status == "pending",
+                2 => !isAae && i.Status == "backed_up",
+                3 => !isAae && i.Status == "archived",
+                4 => isAae,
+                _ => !isAae
             };
             if (!statusOk) return false;
             return string.IsNullOrEmpty(query) || i.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
