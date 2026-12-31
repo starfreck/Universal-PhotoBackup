@@ -568,3 +568,45 @@ fn resize_and_save_jpeg_oriented(
     let mut out = fs::File::create(out_path)?;
     thumb.write_to(&mut out, ImageFormat::Jpeg)
 }
+
+/// Decodes a backed-up local image into an EXIF-oriented `DynamicImage` for AI indexing.
+///
+/// Reuses `os_thumbnail_for_media` for HEIC/HEIF so every OS stays dependency-light.
+pub fn decode_local_image_for_ai(local_path: &Path, scratch_dir: &Path) -> Option<image::DynamicImage> {
+    let ext = local_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp") {
+        if let Ok(bytes) = fs::read(local_path) {
+            let head = &bytes[..bytes.len().min(PREFIX_READ_BYTES)];
+            let orient = read_exif_orientation(head);
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                return Some(apply_exif_orientation(img, orient));
+            }
+        }
+    }
+
+    if matches!(ext.as_str(), "heic" | "heif") {
+        let _ = fs::create_dir_all(scratch_dir);
+        let tmp_out = scratch_dir.join(format!("ai_heic_{:?}.jpg", std::thread::current().id()));
+        let ok = os_thumbnail_for_media(local_path, &tmp_out, &ext);
+        let decoded = if ok {
+            fs::read(&tmp_out).ok().and_then(|bytes| {
+                let head = &bytes[..bytes.len().min(PREFIX_READ_BYTES)];
+                let orient = read_exif_orientation(head);
+                image::load_from_memory(&bytes)
+                    .ok()
+                    .map(|img| apply_exif_orientation(img, orient))
+            })
+        } else {
+            None
+        };
+        let _ = fs::remove_file(&tmp_out);
+        return decoded;
+    }
+
+    None
+}

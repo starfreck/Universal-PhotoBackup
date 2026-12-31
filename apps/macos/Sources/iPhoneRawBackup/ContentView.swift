@@ -196,7 +196,8 @@ struct DeviceDetailView: View {
 
     private var filteredItems: [MediaItemInfo] {
         let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return session.items.filter { item in
+        let useAi = store.aiEnabled && query.count >= 2 && session.aiSearchQuery == query && !session.aiSearchScores.isEmpty
+        let matches = session.items.filter { item in
             let matchesFilter: Bool = switch session.filter {
             case .all: !item.isAae
             case .pending: !item.isAae && item.status == .pending
@@ -207,8 +208,19 @@ struct DeviceDetailView: View {
             }
             guard matchesFilter else { return false }
             if query.isEmpty { return true }
-            return item.fileName.localizedCaseInsensitiveContains(query)
+            if item.fileName.localizedCaseInsensitiveContains(query) { return true }
+            return useAi && session.aiSearchScores[item.remotePath] != nil
         }
+        if useAi {
+            return matches.sorted { a, b in
+                let aName = a.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
+                let bName = b.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
+                let aScore = aName + (session.aiSearchScores[a.remotePath] ?? 0)
+                let bScore = bName + (session.aiSearchScores[b.remotePath] ?? 0)
+                return aScore > bScore
+            }
+        }
+        return matches
     }
 
     var body: some View {
@@ -453,7 +465,19 @@ struct DeviceDetailView: View {
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
-        .searchable(text: $session.searchText, prompt: "Search photos & videos")
+        .searchable(
+            text: $session.searchText,
+            prompt: store.aiEnabled && session.aiIndexedCount > 0
+                ? "Search photos or describe scene..."
+                : "Search photos & videos"
+        )
+        .onChange(of: session.searchText) { _, newQuery in
+            if store.aiEnabled {
+                session.scheduleAiSearch(query: newQuery, cfg: cfg)
+            } else {
+                session.clearAiSearch()
+            }
+        }
         .alert(session.importAlertTitle ?? "Import Notice", isPresented: Binding(
             get: { session.importAlertMessage != nil },
             set: { if !$0 { session.importAlertMessage = nil; session.importAlertTitle = nil } }

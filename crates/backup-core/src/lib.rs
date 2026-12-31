@@ -1,3 +1,5 @@
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod android;
 pub mod device;
 pub mod index;

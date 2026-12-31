@@ -290,6 +290,20 @@ final class DeviceSession: ObservableObject {
     @Published var importAlertTitle: String?
     @Published var importAlertMessage: String?
 
+    // Local On-Device AI (Opt-In semantic search via MobileCLIP2-S0)
+    @Published var aiReady: Bool = false
+    @Published var aiModelsBytes: UInt64 = 0
+    @Published var aiDownloading: Bool = false
+    @Published var aiDownloadProgress: Double = 0
+    @Published var aiDownloadDetail: String = ""
+    @Published var aiIndexedCount: Int = 0
+    @Published var aiTotalCount: Int = 0
+    @Published var aiDbBytes: UInt64 = 0
+    @Published var aiIndexing: Bool = false
+    @Published var aiSearchScores: [String: Double] = [:]
+    @Published var aiSearchQuery: String = ""
+    var onAiGlobalEvent: (([String: Any]) -> Void)?
+
     var mockSourceDir: String?
     private var worker: WorkerClient?
     private var lastConfig: DeviceConfig?
@@ -300,6 +314,7 @@ final class DeviceSession: ObservableObject {
     private var lastRunFailedPaths: Set<String> = []
     private var pendingThumbBatch: [MediaItemInfo] = []
     private var thumbFlushTask: Task<Void, Never>?
+    private var aiSearchTask: Task<Void, Never>?
     private var transferStartedAt: Date?
     private var completedBytes: UInt64 = 0
     private var currentFileSize: UInt64 = 0
@@ -329,6 +344,90 @@ final class DeviceSession: ObservableObject {
         ]
         if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
         worker?.send(cmd)
+        refreshAiStatus(cfg: cfg)
+    }
+
+    func refreshAiStatus(cfg: DeviceConfig) {
+        lastConfig = cfg
+        var cmd: [String: Any] = ["type": "ai_status", "udid": device.udid]
+        if !cfg.backupDir.isEmpty { cmd["backup_dir"] = cfg.backupDir }
+        worker?.send(cmd)
+    }
+
+    func downloadAiModels(cfg: DeviceConfig?) {
+        aiDownloading = true
+        aiDownloadProgress = 0
+        aiDownloadDetail = "Starting download..."
+        var cmd: [String: Any] = ["type": "ai_download_models", "udid": device.udid]
+        if let dir = cfg?.backupDir, !dir.isEmpty { cmd["backup_dir"] = dir }
+        worker?.send(cmd)
+    }
+
+    func deleteAiModels(cfg: DeviceConfig?) {
+        var cmd: [String: Any] = ["type": "ai_delete_models", "udid": device.udid]
+        if let dir = cfg?.backupDir, !dir.isEmpty { cmd["backup_dir"] = dir }
+        worker?.send(cmd)
+        aiReady = false
+        aiModelsBytes = 0
+        aiIndexing = false
+        aiDownloading = false
+        clearAiSearch()
+    }
+
+    func startAiIndex(cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        lastConfig = cfg
+        aiIndexing = true
+        worker?.send([
+            "type": "ai_start_index",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+        ])
+    }
+
+    func pauseAiIndex() {
+        worker?.send(["type": "ai_pause_index", "udid": device.udid])
+        aiIndexing = false
+    }
+
+    func clearAiIndex(cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        worker?.send([
+            "type": "ai_clear_index",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+        ])
+        aiIndexedCount = 0
+        aiDbBytes = 0
+        clearAiSearch()
+    }
+
+    func clearAiSearch() {
+        aiSearchTask?.cancel()
+        aiSearchTask = nil
+        aiSearchQuery = ""
+        aiSearchScores = [:]
+    }
+
+    func scheduleAiSearch(query: String, cfg: DeviceConfig) {
+        aiSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !cfg.backupDir.isEmpty, aiReady, aiIndexedCount > 0 else {
+            aiSearchQuery = ""
+            aiSearchScores = [:]
+            return
+        }
+        aiSearchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, let self else { return }
+            self.worker?.send([
+                "type": "ai_search",
+                "udid": self.device.udid,
+                "backup_dir": cfg.backupDir,
+                "query": trimmed,
+                "limit": 200,
+            ])
+        }
     }
 
     func startBackup(cfg: DeviceConfig, onlyRemotePaths: [String]? = nil) {
@@ -748,7 +847,58 @@ final class DeviceSession: ObservableObject {
             let moved = event["moved_count"] as? Int ?? 0
             statusLine = "Migrated \(moved) files safely"
             if let cfg = lastConfig { scan(cfg: cfg) }
+        case "ai_status":
+            self.aiReady = event["ready"] as? Bool ?? false
+            self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.aiIndexedCount = event["indexed_count"] as? Int ?? 0
+            self.aiTotalCount = event["total_count"] as? Int ?? 0
+            self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.aiIndexing = event["indexing"] as? Bool ?? false
+            self.aiDownloading = false
+            onAiGlobalEvent?(event)
+        case "ai_download_progress":
+            let dl = (event["downloaded_bytes"] as? NSNumber)?.doubleValue ?? 0
+            let tot = (event["total_bytes"] as? NSNumber)?.doubleValue ?? 0
+            let file = event["file"] as? String ?? ""
+            self.aiDownloading = true
+            self.aiDownloadProgress = tot > 0 ? min(1.0, dl / tot) : 0
+            let dlStr = ByteCountFormatter.string(fromByteCount: Int64(dl), countStyle: .file)
+            let totStr = ByteCountFormatter.string(fromByteCount: Int64(tot), countStyle: .file)
+            self.aiDownloadDetail = tot > 0 ? "Downloading \(file): \(dlStr) / \(totStr)" : "Downloading \(file)..."
+            onAiGlobalEvent?(event)
+        case "ai_download_complete":
+            self.aiDownloading = false
+            self.aiDownloadProgress = 1.0
+            self.aiDownloadDetail = ""
+            self.aiReady = event["ready"] as? Bool ?? false
+            self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            onAiGlobalEvent?(event)
+        case "ai_index_progress":
+            self.aiIndexing = true
+            self.aiIndexedCount = event["indexed"] as? Int ?? 0
+            self.aiTotalCount = event["total"] as? Int ?? 0
+        case "ai_index_complete":
+            self.aiIndexing = false
+            self.aiIndexedCount = event["indexed"] as? Int ?? 0
+            self.aiTotalCount = event["total"] as? Int ?? 0
+            self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
+        case "ai_search_results":
+            let q = event["query"] as? String ?? ""
+            var map: [String: Double] = [:]
+            if let arr = event["matches"] as? [[String: Any]] {
+                for m in arr {
+                    if let rp = m["remote_path"] as? String,
+                       let score = (m["score"] as? NSNumber)?.doubleValue {
+                        map[rp] = score
+                    }
+                }
+            }
+            self.aiSearchQuery = q
+            self.aiSearchScores = map
         case "error":
+            self.aiDownloading = false
+            self.aiIndexing = false
+            onAiGlobalEvent?(event)
             let msg = event["message"] as? String ?? "unknown"
             if isImporting {
                 statusLine = "Warning: \(msg)"
@@ -777,8 +927,116 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(allowWifi, forKey: "allow_wifi")
         }
     }
+    @Published var aiEnabled: Bool = UserDefaults.standard.bool(forKey: "ai_search_enabled") {
+        didSet {
+            UserDefaults.standard.set(aiEnabled, forKey: "ai_search_enabled")
+        }
+    }
+    @Published var aiReady: Bool = false
+    @Published var aiModelsBytes: UInt64 = 0
+    @Published var aiDownloading: Bool = false
+    @Published var aiDownloadProgress: Double = 0
+    @Published var aiDownloadDetail: String = ""
     @Published var pendingRemoveUdid: String?
     @Published var pendingSettingsRemoveUdid: String?
+
+    private var aiControlWorker: WorkerClient?
+
+    private func ensureAiControlWorker() -> WorkerClient? {
+        if let w = aiControlWorker { return w }
+        aiControlWorker = WorkerClient(workerURL: workerURL) { [weak self] lineData in
+            Task { @MainActor in
+                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                    self?.applyGlobalAiEvent(obj)
+                }
+            }
+        }
+        return aiControlWorker
+    }
+
+    func applyGlobalAiEvent(_ event: [String: Any]) {
+        guard let type = event["type"] as? String else { return }
+        switch type {
+        case "ai_status":
+            aiReady = event["ready"] as? Bool ?? false
+            aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            aiDownloading = false
+        case "ai_download_progress":
+            let dl = (event["downloaded_bytes"] as? NSNumber)?.doubleValue ?? 0
+            let tot = (event["total_bytes"] as? NSNumber)?.doubleValue ?? 0
+            let file = event["file"] as? String ?? ""
+            aiDownloading = true
+            aiDownloadProgress = tot > 0 ? min(1.0, dl / tot) : 0
+            let dlStr = ByteCountFormatter.string(fromByteCount: Int64(dl), countStyle: .file)
+            let totStr = ByteCountFormatter.string(fromByteCount: Int64(tot), countStyle: .file)
+            aiDownloadDetail = tot > 0 ? "Downloading \(file): \(dlStr) / \(totStr)" : "Downloading \(file)..."
+        case "ai_download_complete":
+            aiDownloading = false
+            aiDownloadProgress = 1.0
+            aiDownloadDetail = ""
+            aiReady = event["ready"] as? Bool ?? false
+            aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            for sess in sessions.values {
+                sess.aiReady = aiReady
+                sess.aiModelsBytes = aiModelsBytes
+            }
+        case "error":
+            aiDownloading = false
+            if let msg = event["message"] as? String, !msg.isEmpty {
+                alertMessage = msg
+            }
+        default:
+            break
+        }
+    }
+
+    func refreshAiStatus(udid: String?) {
+        if let udid, let sess = sessions[udid], let cfg = configs[udid] {
+            sess.refreshAiStatus(cfg: cfg)
+        } else {
+            ensureAiControlWorker()?.send(["type": "ai_status", "udid": "global"])
+        }
+    }
+
+    func setAiEnabled(_ enabled: Bool, activeUdid: String?) {
+        aiEnabled = enabled
+        if enabled {
+            if let udid = activeUdid, let sess = sessions[udid] {
+                if !aiReady && !sess.aiReady {
+                    sess.downloadAiModels(cfg: configs[udid])
+                } else {
+                    sess.refreshAiStatus(cfg: configs[udid] ?? DeviceConfig(backupDir: ""))
+                }
+            } else if !aiReady {
+                aiDownloading = true
+                aiDownloadProgress = 0
+                aiDownloadDetail = "Starting download..."
+                ensureAiControlWorker()?.send(["type": "ai_download_models", "udid": "global"])
+            }
+        } else {
+            for sess in sessions.values {
+                sess.pauseAiIndex()
+                sess.clearAiSearch()
+            }
+        }
+    }
+
+    func deleteAiModels(activeUdid: String?) {
+        aiEnabled = false
+        for sess in sessions.values {
+            sess.pauseAiIndex()
+            sess.clearAiSearch()
+        }
+        if let udid = activeUdid, let sess = sessions[udid] {
+            sess.deleteAiModels(cfg: configs[udid])
+        } else {
+            ensureAiControlWorker()?.send(["type": "ai_delete_models", "udid": "global"])
+        }
+        aiReady = false
+        aiModelsBytes = 0
+        aiDownloading = false
+        aiDownloadDetail = ""
+    }
 
     let demoMode: Bool
     let workerURL: URL
@@ -973,6 +1231,7 @@ final class AppStore: ObservableObject {
                     // Refresh session if connection state changed (e.g., offline -> plugged in).
                     if existing.device.connection != dev.connection && !existing.isRunning {
                         let s = DeviceSession(device: dev, workerURL: workerURL)
+                        s.onAiGlobalEvent = { [weak self] ev in self?.applyGlobalAiEvent(ev) }
                         sessions[dev.udid] = s
                         if let cfg = configs[dev.udid] {
                             s.scan(cfg: cfg)
@@ -981,6 +1240,7 @@ final class AppStore: ObservableObject {
                     }
                 } else {
                     let s = DeviceSession(device: dev, workerURL: workerURL)
+                    s.onAiGlobalEvent = { [weak self] ev in self?.applyGlobalAiEvent(ev) }
                     sessions[dev.udid] = s
                     if let cfg = configs[dev.udid] {
                         s.scan(cfg: cfg)

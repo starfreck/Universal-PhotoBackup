@@ -170,6 +170,68 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section("On-Device AI Search (Opt-In)") {
+                Toggle("Enable On-Device AI Search", isOn: Binding(
+                    get: { store.aiEnabled },
+                    set: { store.setAiEnabled($0, activeUdid: activeSettingsUdid) }
+                ))
+                Text("100% offline semantic photo search using MobileCLIP2-S0 (~150 MB download). Turn off anytime or remove models below to reclaim all space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if store.aiDownloading {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: store.aiDownloadProgress)
+                        Text(store.aiDownloadDetail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if store.aiReady {
+                    let modelSize = ByteCountFormatter.string(fromByteCount: Int64(store.aiModelsBytes), countStyle: .file)
+                    LabeledContent("Downloaded Models & Runtime", value: modelSize)
+                } else {
+                    LabeledContent("Models & Runtime", value: "Not downloaded")
+                }
+
+                if let udid = activeSettingsUdid,
+                   let sess = store.sessions[udid],
+                   let cfg = store.configs[udid],
+                   !cfg.backupDir.isEmpty {
+                    let dbStr = sess.aiDbBytes > 0
+                        ? " (\(ByteCountFormatter.string(fromByteCount: Int64(sess.aiDbBytes), countStyle: .file)))"
+                        : ""
+                    LabeledContent("Folder AI Index", value: "\(sess.aiIndexedCount) / \(sess.aiTotalCount) photos\(dbStr)")
+
+                    HStack(spacing: 8) {
+                        if store.aiEnabled && (store.aiReady || sess.aiReady) {
+                            if sess.aiIndexing {
+                                Button("Pause Indexing") {
+                                    sess.pauseAiIndex()
+                                }
+                            } else {
+                                Button("Index Photos Now") {
+                                    sess.startAiIndex(cfg: cfg)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+                        if sess.aiDbBytes > 0 || sess.aiIndexedCount > 0 {
+                            Button("Remove Folder AI Index", role: .destructive) {
+                                sess.clearAiIndex(cfg: cfg)
+                            }
+                        }
+                    }
+                }
+
+                if store.aiReady || store.aiModelsBytes > 0 {
+                    Button("Delete AI Models & Runtime", role: .destructive) {
+                        store.deleteAiModels(activeUdid: activeSettingsUdid)
+                    }
+                }
+            }
+            .onAppear {
+                store.refreshAiStatus(udid: activeSettingsUdid)
+            }
             Section("Safety & Deduplication") {
                 LabeledContent("Folder Lock", value: "1 Device = 1 Folder")
                 LabeledContent("Duplicate Handling", value: "Automatic (BLAKE3)")

@@ -148,9 +148,22 @@ struct DeviceSession {
     transfer_started_at: Option<std::time::Instant>,
     selected_item: Option<MediaItemInfo>,
     mock_source_dir: Option<PathBuf>,
+    ai_indexed_count: usize,
+    ai_total_count: usize,
+    ai_db_bytes: u64,
+    ai_indexing: bool,
+    ai_search_query: String,
+    ai_search_scores: HashMap<String, f32>,
+    ai_search_gen: u64,
 }
 
-fn item_matches_filter(item: &MediaItemInfo, filter: FilterMode, query: &str) -> bool {
+fn item_matches_filter(
+    item: &MediaItemInfo,
+    filter: FilterMode,
+    query: &str,
+    ai_active: bool,
+    ai_scores: &HashMap<String, f32>,
+) -> bool {
     let is_aae = item
         .file_name
         .rsplit_once('.')
@@ -170,9 +183,48 @@ fn item_matches_filter(item: &MediaItemInfo, filter: FilterMode, query: &str) ->
     if q.is_empty() {
         return true;
     }
-    item.file_name
+    if item
+        .file_name
         .to_ascii_lowercase()
         .contains(&q.to_ascii_lowercase())
+    {
+        return true;
+    }
+    ai_active && ai_scores.contains_key(&item.remote_path)
+}
+
+fn filtered_items<'a>(sess: &'a DeviceSession, ai_enabled: bool) -> Vec<&'a MediaItemInfo> {
+    let q = sess.search_query.trim();
+    let ai_active = ai_enabled
+        && q.len() >= 2
+        && sess.ai_search_query == q
+        && !sess.ai_search_scores.is_empty();
+    let mut list: Vec<&MediaItemInfo> = sess
+        .items
+        .iter()
+        .filter(|item| item_matches_filter(item, sess.filter, q, ai_active, &sess.ai_search_scores))
+        .collect();
+    if ai_active {
+        let q_lower = q.to_ascii_lowercase();
+        list.sort_by(|a, b| {
+            let a_name = if a.file_name.to_ascii_lowercase().contains(&q_lower) {
+                10.0f32
+            } else {
+                0.0f32
+            };
+            let b_name = if b.file_name.to_ascii_lowercase().contains(&q_lower) {
+                10.0f32
+            } else {
+                0.0f32
+            };
+            let a_score = a_name + sess.ai_search_scores.get(&a.remote_path).copied().unwrap_or(0.0);
+            let b_score = b_name + sess.ai_search_scores.get(&b.remote_path).copied().unwrap_or(0.0);
+            b_score
+                .partial_cmp(&a_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    list
 }
 
 impl DeviceSession {
@@ -202,18 +254,31 @@ impl DeviceSession {
             transfer_started_at: None,
             selected_item: None,
             mock_source_dir,
+            ai_indexed_count: 0,
+            ai_total_count: 0,
+            ai_db_bytes: 0,
+            ai_indexing: false,
+            ai_search_query: String::new(),
+            ai_search_scores: HashMap::new(),
+            ai_search_gen: 0,
         }
     }
 
     fn scan(&mut self, cfg: &DeviceConfig) {
         self.status_line = "Scanning iPhone DCIM...".into();
+        let udid = self.device.udid.clone();
+        let bdir = cfg.backup_dir.clone();
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::Scan {
-                udid: self.device.udid.clone(),
-                backup_dir: cfg.backup_dir.clone(),
+                udid: udid.clone(),
+                backup_dir: bdir.clone(),
                 include_videos: cfg.include_videos,
                 include_aae: cfg.include_aae,
                 mock_source_dir: self.mock_source_dir.clone(),
+            });
+            w.send(&WorkerCommand::AiStatus {
+                udid,
+                backup_dir: Some(bdir),
             });
         }
     }
@@ -359,6 +424,33 @@ struct AppState {
     selected_udid: Option<String>,
     allow_wifi: bool,
     demo_mode: bool,
+    ai_enabled: bool,
+    ai_ready: bool,
+    ai_models_bytes: u64,
+    ai_downloading: bool,
+    ai_download_detail: String,
+    ai_control_worker: Option<WorkerHandle>,
+}
+
+fn ai_pref_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("iphone-backup")
+        .join("ai_enabled")
+}
+
+fn load_ai_enabled() -> bool {
+    fs::read_to_string(ai_pref_path())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn save_ai_enabled(val: bool) {
+    let p = ai_pref_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(p, if val { "1" } else { "0" });
 }
 
 fn worker_binary() -> PathBuf {
@@ -507,6 +599,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         selected_udid,
         allow_wifi: false,
         demo_mode,
+        ai_enabled: load_ai_enabled(),
+        ai_ready: false,
+        ai_models_bytes: 0,
+        ai_downloading: false,
+        ai_download_detail: String::new(),
+        ai_control_worker: None,
     }));
 
     // Sidebar widgets
@@ -980,10 +1078,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 "Start Backup"
             });
 
+            let ai_enabled_now = st.ai_enabled;
+            let filtered_for_thumbs = filtered_items(sess, ai_enabled_now);
             let mut thumbs_to_fetch = Vec::new();
-            for item in &sess.items {
-                if item_matches_filter(item, sess.filter, &sess.search_query)
-                    && !sess.thumbnails.contains_key(&item.remote_path)
+            for item in &filtered_for_thumbs {
+                if !sess.thumbnails.contains_key(&item.remote_path)
                     && !sess.requested_thumbs.contains(&item.remote_path)
                     && (!sess.is_running || item.dest_name.is_some())
                 {
@@ -1018,11 +1117,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let Some(sess) = st.sessions.get(&thumb_udid) else {
                 return;
             };
-            let filtered: Vec<&MediaItemInfo> = sess
-                .items
-                .iter()
-                .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
+            let filtered_owned: Vec<MediaItemInfo> = filtered_items(sess, st.ai_enabled)
+                .into_iter()
+                .cloned()
                 .collect();
+            let filtered: Vec<&MediaItemInfo> = filtered_owned.iter().collect();
 
             while let Some(c) = flow_grid.first_child() {
                 flow_grid.remove(&c);
@@ -1328,15 +1427,53 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let st = Rc::clone(&state);
         let ref_ui = Rc::clone(&refresh_ui);
         search_entry.connect_search_changed(move |entry| {
+            let text = entry.text().to_string();
+            let mut schedule_args: Option<(String, u64)> = None;
             {
                 let mut st = st.borrow_mut();
+                let ai_on = st.ai_enabled && st.ai_ready;
                 if let Some(udid) = st.selected_udid.clone()
                     && let Some(s) = st.sessions.get_mut(&udid)
                 {
-                    s.search_query = entry.text().to_string();
+                    s.search_query = text.clone();
+                    s.ai_search_gen = s.ai_search_gen.wrapping_add(1);
+                    let trimmed = text.trim();
+                    if !ai_on || trimmed.len() < 2 || s.ai_indexed_count == 0 {
+                        s.ai_search_query.clear();
+                        s.ai_search_scores.clear();
+                    } else {
+                        schedule_args = Some((udid, s.ai_search_gen));
+                    }
                 }
             }
             ref_ui();
+            if let Some((udid, gen)) = schedule_args {
+                let st_deb = Rc::clone(&st);
+                glib::timeout_add_local_once(Duration::from_millis(220), move || {
+                    let mut st = st_deb.borrow_mut();
+                    if !st.ai_enabled || !st.ai_ready {
+                        return;
+                    }
+                    let Some(cfg) = st.configs.get(&udid).cloned() else {
+                        return;
+                    };
+                    if let Some(s) = st.sessions.get_mut(&udid)
+                        && s.ai_search_gen == gen
+                    {
+                        let q = s.search_query.trim().to_string();
+                        if q.len() >= 2 && s.ai_indexed_count > 0 {
+                            if let Some(w) = &mut s.worker {
+                                w.send(&WorkerCommand::AiSearch {
+                                    udid: udid.clone(),
+                                    backup_dir: cfg.backup_dir,
+                                    query: q,
+                                    limit: Some(200),
+                                });
+                            }
+                        }
+                    }
+                });
+            }
         });
     }
     for (btn, mode) in [(&v_grid, ViewMode::Grid), (&v_table, ViewMode::Table)] {
@@ -1383,16 +1520,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let idx = child.index() as usize;
             {
                 let mut st = st.borrow_mut();
+                let ai_on = st.ai_enabled;
                 if let Some(udid) = st.selected_udid.clone()
                     && let Some(sess) = st.sessions.get_mut(&udid)
                 {
-                    let filtered: Vec<MediaItemInfo> = sess
-                        .items
-                        .iter()
-                        .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
-                        .cloned()
-                        .collect();
-                    sess.selected_item = filtered.get(idx).cloned();
+                    sess.selected_item = filtered_items(sess, ai_on).get(idx).copied().cloned();
                 }
             }
             ref_ui();
@@ -1405,16 +1537,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let idx = row.index() as usize;
             {
                 let mut st = st.borrow_mut();
+                let ai_on = st.ai_enabled;
                 if let Some(udid) = st.selected_udid.clone()
                     && let Some(sess) = st.sessions.get_mut(&udid)
                 {
-                    let filtered: Vec<MediaItemInfo> = sess
-                        .items
-                        .iter()
-                        .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
-                        .cloned()
-                        .collect();
-                    sess.selected_item = filtered.get(idx).cloned();
+                    sess.selected_item = filtered_items(sess, ai_on).get(idx).copied().cloned();
                 }
             }
             ref_ui();
@@ -1684,11 +1811,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let udids: Vec<String> = st.sessions.keys().cloned().collect();
             for udid in udids {
                 let cfg_opt = st.configs.get(&udid).cloned();
-                let Some(sess) = st.sessions.get_mut(&udid) else {
-                    continue;
-                };
                 let mut drained = Vec::new();
-                if let Some(w) = &sess.worker {
+                if let Some(sess) = st.sessions.get(&udid)
+                    && let Some(w) = &sess.worker
+                {
                     while let Ok(ev) = w.events.try_recv() {
                         drained.push(ev);
                     }
@@ -1697,6 +1823,87 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     changed = true;
                 }
                 for ev in drained {
+                    match &ev {
+                        WorkerEvent::AiStatus {
+                            ready,
+                            models_bytes,
+                            indexed_count,
+                            total_count,
+                            ai_db_bytes,
+                            indexing,
+                            ..
+                        } => {
+                            st.ai_ready = *ready;
+                            st.ai_models_bytes = *models_bytes;
+                            st.ai_downloading = false;
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.ai_indexed_count = *indexed_count;
+                                s.ai_total_count = *total_count;
+                                s.ai_db_bytes = *ai_db_bytes;
+                                s.ai_indexing = *indexing;
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiDownloadProgress {
+                            downloaded_bytes,
+                            total_bytes,
+                            file,
+                            ..
+                        } => {
+                            st.ai_downloading = true;
+                            let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+                            let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                            st.ai_download_detail = format!("Downloading {file}: {dl_mb:.1} / {tot_mb:.1} MB");
+                            continue;
+                        }
+                        WorkerEvent::AiDownloadComplete {
+                            ready,
+                            models_bytes,
+                            ..
+                        } => {
+                            st.ai_downloading = false;
+                            st.ai_download_detail.clear();
+                            st.ai_ready = *ready;
+                            st.ai_models_bytes = *models_bytes;
+                            continue;
+                        }
+                        WorkerEvent::AiIndexProgress { indexed, total, .. } => {
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.ai_indexing = true;
+                                s.ai_indexed_count = *indexed;
+                                s.ai_total_count = *total;
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiIndexComplete {
+                            indexed,
+                            total,
+                            ai_db_bytes,
+                            ..
+                        } => {
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.ai_indexing = false;
+                                s.ai_indexed_count = *indexed;
+                                s.ai_total_count = *total;
+                                s.ai_db_bytes = *ai_db_bytes;
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiSearchResults { query, matches, .. } => {
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.ai_search_query = query.clone();
+                                s.ai_search_scores = matches
+                                    .iter()
+                                    .map(|m| (m.remote_path.clone(), m.score))
+                                    .collect();
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let Some(sess) = st.sessions.get_mut(&udid) else {
+                        continue;
+                    };
                     match ev {
                         WorkerEvent::ScanComplete {
                             total_files,
@@ -1946,17 +2153,51 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             }
                         }
                         WorkerEvent::Error { message, .. } => {
-                            if sess.is_importing {
-                                sess.status_line = format!("Warning: {message}");
-                            } else {
-                                sess.is_running = false;
-                                sess.is_cancelling = false;
-                                sess.is_importing = false;
-                                sess.status_line = format!("Error: {message}");
+                            st.ai_downloading = false;
+                            if let Some(sess) = st.sessions.get_mut(&udid) {
+                                sess.ai_indexing = false;
+                                if sess.is_importing {
+                                    sess.status_line = format!("Warning: {message}");
+                                } else {
+                                    sess.is_running = false;
+                                    sess.is_cancelling = false;
+                                    sess.is_importing = false;
+                                    sess.status_line = format!("Error: {message}");
+                                }
                             }
                         }
                         _ => {}
                     }
+                }
+            }
+
+            let mut ctrl_events = Vec::new();
+            if let Some(w) = &st.ai_control_worker {
+                while let Ok(ev) = w.events.try_recv() {
+                    ctrl_events.push(ev);
+                }
+            }
+            for ev in ctrl_events {
+                changed = true;
+                match ev {
+                    WorkerEvent::AiStatus { ready, models_bytes, .. } => {
+                        st.ai_ready = ready;
+                        st.ai_models_bytes = models_bytes;
+                        st.ai_downloading = false;
+                    }
+                    WorkerEvent::AiDownloadProgress { downloaded_bytes, total_bytes, file, .. } => {
+                        st.ai_downloading = true;
+                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        st.ai_download_detail = format!("Downloading {file}: {dl_mb:.1} / {tot_mb:.1} MB");
+                    }
+                    WorkerEvent::AiDownloadComplete { ready, models_bytes, .. } => {
+                        st.ai_downloading = false;
+                        st.ai_download_detail.clear();
+                        st.ai_ready = ready;
+                        st.ai_models_bytes = models_bytes;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2375,6 +2616,248 @@ fn open_settings_dialog(
     }
     conn_group.add(&sw_wifi);
     general_page.add(&conn_group);
+
+    let ai_group = adw::PreferencesGroup::builder()
+        .title("On-Device AI Search (Opt-In)")
+        .description("100% offline semantic photo search using MobileCLIP2-S0 (~150 MB download). Disable or remove models anytime to reclaim space.")
+        .build();
+    let sw_ai = adw::SwitchRow::builder()
+        .title("Enable On-Device AI Search")
+        .active(state.borrow().ai_enabled)
+        .build();
+    let ai_models_row = adw::ActionRow::builder()
+        .title("Models & Runtime")
+        .subtitle("Checking status...")
+        .build();
+    let ai_delete_models_btn = gtk4::Button::builder()
+        .label("Delete Models")
+        .css_classes(["destructive-action"])
+        .valign(gtk4::Align::Center)
+        .build();
+    ai_models_row.add_suffix(&ai_delete_models_btn);
+
+    let ai_folder_row = adw::ActionRow::builder()
+        .title("Folder AI Index")
+        .subtitle("No folder selected")
+        .build();
+    let ai_index_btn = gtk4::Button::builder()
+        .label("Index Photos Now")
+        .css_classes(["suggested-action"])
+        .valign(gtk4::Align::Center)
+        .build();
+    let ai_clear_btn = gtk4::Button::builder()
+        .label("Remove Index")
+        .css_classes(["destructive-action"])
+        .valign(gtk4::Align::Center)
+        .build();
+    ai_folder_row.add_suffix(&ai_index_btn);
+    ai_folder_row.add_suffix(&ai_clear_btn);
+
+    {
+        let mut st = state.borrow_mut();
+        let active_u = st.selected_udid.clone();
+        if let Some(u) = active_u.as_ref()
+            && let Some(sess) = st.sessions.get_mut(u)
+            && let Some(w) = &mut sess.worker
+        {
+            let bdir = st.configs.get(u).map(|c| c.backup_dir.clone());
+            w.send(&WorkerCommand::AiStatus { udid: u.clone(), backup_dir: bdir });
+        } else {
+            if st.ai_control_worker.is_none() {
+                st.ai_control_worker = WorkerHandle::spawn().ok();
+            }
+            if let Some(w) = &mut st.ai_control_worker {
+                w.send(&WorkerCommand::AiStatus { udid: "global".into(), backup_dir: None });
+            }
+        }
+    }
+
+    {
+        let st_ai = Rc::clone(&state);
+        let ref_ai = Rc::clone(&refresh_ui);
+        sw_ai.connect_active_notify(move |row| {
+            let val = row.is_active();
+            let mut st = st_ai.borrow_mut();
+            st.ai_enabled = val;
+            save_ai_enabled(val);
+            let active_u = st.selected_udid.clone();
+            if val {
+                if !st.ai_ready {
+                    st.ai_downloading = true;
+                    st.ai_download_detail = "Starting download...".into();
+                    let bdir = active_u.as_ref().and_then(|u| st.configs.get(u)).map(|c| c.backup_dir.clone());
+                    if let Some(u) = active_u.as_ref()
+                        && let Some(s) = st.sessions.get_mut(u)
+                        && let Some(w) = &mut s.worker
+                    {
+                        w.send(&WorkerCommand::AiDownloadModels { udid: u.clone(), backup_dir: bdir });
+                    } else {
+                        if st.ai_control_worker.is_none() {
+                            st.ai_control_worker = WorkerHandle::spawn().ok();
+                        }
+                        if let Some(w) = &mut st.ai_control_worker {
+                            w.send(&WorkerCommand::AiDownloadModels { udid: "global".into(), backup_dir: None });
+                        }
+                    }
+                }
+            } else {
+                for (u, s) in st.sessions.iter_mut() {
+                    s.ai_indexing = false;
+                    s.ai_search_query.clear();
+                    s.ai_search_scores.clear();
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiPauseIndex { udid: u.clone() });
+                    }
+                }
+            }
+            drop(st);
+            ref_ai();
+        });
+    }
+    {
+        let st_del = Rc::clone(&state);
+        let sw_ref = sw_ai.clone();
+        let ref_del = Rc::clone(&refresh_ui);
+        ai_delete_models_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_del.borrow_mut();
+                st.ai_enabled = false;
+                save_ai_enabled(false);
+                st.ai_ready = false;
+                st.ai_models_bytes = 0;
+                st.ai_downloading = false;
+                st.ai_download_detail.clear();
+                let active_u = st.selected_udid.clone();
+                let bdir = active_u.as_ref().and_then(|u| st.configs.get(u)).map(|c| c.backup_dir.clone());
+                if let Some(u) = active_u.as_ref()
+                    && let Some(s) = st.sessions.get_mut(u)
+                    && let Some(w) = &mut s.worker
+                {
+                    s.ai_indexing = false;
+                    s.ai_search_query.clear();
+                    s.ai_search_scores.clear();
+                    w.send(&WorkerCommand::AiDeleteModels { udid: u.clone(), backup_dir: bdir });
+                } else {
+                    if st.ai_control_worker.is_none() {
+                        st.ai_control_worker = WorkerHandle::spawn().ok();
+                    }
+                    if let Some(w) = &mut st.ai_control_worker {
+                        w.send(&WorkerCommand::AiDeleteModels { udid: "global".into(), backup_dir: None });
+                    }
+                }
+            }
+            sw_ref.set_active(false);
+            ref_del();
+        });
+    }
+    {
+        let st_idx = Rc::clone(&state);
+        ai_index_btn.connect_clicked(move |_| {
+            let mut st = st_idx.borrow_mut();
+            let Some(u) = st.selected_udid.clone() else { return; };
+            let Some(cfg) = st.configs.get(&u).cloned() else { return; };
+            if cfg.backup_dir.as_os_str().is_empty() {
+                return;
+            }
+            if let Some(s) = st.sessions.get_mut(&u) {
+                if s.ai_indexing {
+                    s.ai_indexing = false;
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiPauseIndex { udid: u });
+                    }
+                } else {
+                    s.ai_indexing = true;
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiStartIndex {
+                            udid: u,
+                            backup_dir: cfg.backup_dir,
+                        });
+                    }
+                }
+            }
+        });
+    }
+    {
+        let st_cl = Rc::clone(&state);
+        let ref_cl = Rc::clone(&refresh_ui);
+        ai_clear_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_cl.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(cfg) = st.configs.get(&u).cloned()
+                    && !cfg.backup_dir.as_os_str().is_empty()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.ai_indexed_count = 0;
+                    s.ai_db_bytes = 0;
+                    s.ai_search_query.clear();
+                    s.ai_search_scores.clear();
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiClearIndex {
+                            udid: u,
+                            backup_dir: cfg.backup_dir,
+                        });
+                    }
+                }
+            }
+            ref_cl();
+        });
+    }
+
+    ai_group.add(&sw_ai);
+    ai_group.add(&ai_models_row);
+    ai_group.add(&ai_folder_row);
+    general_page.add(&ai_group);
+
+    {
+        let st_poll = Rc::clone(&state);
+        let m_row = ai_models_row.clone();
+        let f_row = ai_folder_row.clone();
+        let del_btn = ai_delete_models_btn.clone();
+        let idx_btn = ai_index_btn.clone();
+        let clr_btn = ai_clear_btn.clone();
+        let dlg_ref = dialog.clone();
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            if !dlg_ref.is_visible() {
+                return glib::ControlFlow::Break;
+            }
+            let st = st_poll.borrow();
+            let mb = st.ai_models_bytes as f64 / (1024.0 * 1024.0);
+            if st.ai_downloading {
+                m_row.set_subtitle(&st.ai_download_detail);
+            } else if st.ai_ready {
+                m_row.set_subtitle(&format!("Downloaded ({mb:.1} MB)"));
+            } else {
+                m_row.set_subtitle("Not downloaded");
+            }
+            del_btn.set_sensitive(st.ai_ready || st.ai_models_bytes > 0);
+
+            if let Some(u) = st.selected_udid.as_ref()
+                && let Some(cfg) = st.configs.get(u)
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get(u)
+            {
+                let db_mb = s.ai_db_bytes as f64 / (1024.0 * 1024.0);
+                let db_info = if s.ai_db_bytes > 0 {
+                    format!(" ({db_mb:.1} MB index)")
+                } else {
+                    String::new()
+                };
+                f_row.set_subtitle(&format!(
+                    "{} / {} photos indexed{}",
+                    s.ai_indexed_count, s.ai_total_count, db_info
+                ));
+                idx_btn.set_sensitive(st.ai_enabled && st.ai_ready);
+                idx_btn.set_label(if s.ai_indexing { "Pause Indexing" } else { "Index Photos Now" });
+                clr_btn.set_sensitive(s.ai_db_bytes > 0 || s.ai_indexed_count > 0);
+            } else {
+                f_row.set_subtitle("Select or add a locked backup folder first");
+                idx_btn.set_sensitive(false);
+                clr_btn.set_sensitive(false);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     let safety_group = adw::PreferencesGroup::builder()
         .title("Safety & Deduplication")
         .build();

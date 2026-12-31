@@ -114,6 +114,19 @@ public sealed partial class MainWindow : Window
     private bool _datePrefix;
     private bool _organizeByMonth;
     private bool _allowWifi;
+    private bool _aiEnabled;
+    private bool _aiReady;
+    private ulong _aiModelsBytes;
+    private bool _aiDownloading;
+    private string _aiDownloadDetail = "";
+    private int _aiIndexedCount;
+    private int _aiTotalCount;
+    private ulong _aiDbBytes;
+    private bool _aiIndexing;
+    private string _aiSearchQuery = "";
+    private readonly Dictionary<string, double> _aiSearchScores = new();
+    private DispatcherQueueTimer? _aiSearchTimer;
+    private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
     private ulong _dedupSavedCount;
     private long? _lastBackupAt;
@@ -181,9 +194,22 @@ public sealed partial class MainWindow : Window
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(_prefsPath));
                 if (doc.RootElement.TryGetProperty("allow_wifi", out var w)) _allowWifi = w.GetBoolean();
+                if (doc.RootElement.TryGetProperty("ai_enabled", out var ai)) _aiEnabled = ai.GetBoolean();
             }
         }
         catch { }
+    }
+
+    private void EnsureWorkerStarted()
+    {
+        if (_worker is not null) return;
+        _worker = new WorkerClient(_workerPath);
+        _worker.OnEvent += doc =>
+        {
+            var root = doc.RootElement.Clone();
+            var type = root.GetProperty("type").GetString();
+            DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
+        };
     }
 
     private void SaveConfigs()
@@ -206,7 +232,7 @@ public sealed partial class MainWindow : Window
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
-        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi })); } catch { }
+        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi, ai_enabled = _aiEnabled })); } catch { }
     }
 
     private void ApplyConfig(string udid)
@@ -349,13 +375,7 @@ public sealed partial class MainWindow : Window
         ApplyDeviceListToNav(merged);
         if (_activeUdid is not null && _worker is null)
         {
-            _worker = new WorkerClient(_workerPath);
-            _worker.OnEvent += doc =>
-            {
-                var root = doc.RootElement.Clone();
-                var type = root.GetProperty("type").GetString();
-                DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
-            };
+            EnsureWorkerStarted();
             if (_backupDir is not null)
             {
                 OnScanClick(this, new RoutedEventArgs());
@@ -686,8 +706,77 @@ public sealed partial class MainWindow : Window
             }
             OnScanClick(this, new RoutedEventArgs());
         }
+        else if (type == "ai_status")
+        {
+            _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
+            _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
+            _aiIndexedCount = root.TryGetProperty("indexed_count", out var ic) ? ic.GetInt32() : 0;
+            _aiTotalCount = root.TryGetProperty("total_count", out var tc) ? tc.GetInt32() : 0;
+            _aiDbBytes = root.TryGetProperty("ai_db_bytes", out var db) ? db.GetUInt64() : 0;
+            _aiIndexing = root.TryGetProperty("indexing", out var ix) && ix.GetBoolean();
+            _aiDownloading = false;
+            if (SearchBox is not null)
+            {
+                SearchBox.PlaceholderText = (_aiEnabled && _aiIndexedCount > 0)
+                    ? "Search photos or describe scene... (Ctrl+F)"
+                    : "Search photos (Ctrl+F)";
+            }
+            _aiSettingsRefreshUi?.Invoke();
+        }
+        else if (type == "ai_download_progress")
+        {
+            var dl = root.TryGetProperty("downloaded_bytes", out var d) ? d.GetDouble() : 0;
+            var tot = root.TryGetProperty("total_bytes", out var t) ? t.GetDouble() : 0;
+            var file = root.TryGetProperty("file", out var f) ? (f.GetString() ?? "") : "";
+            _aiDownloading = true;
+            _aiDownloadDetail = $"Downloading {file}: {dl / (1024 * 1024):F1} / {tot / (1024 * 1024):F1} MB";
+            _aiSettingsRefreshUi?.Invoke();
+        }
+        else if (type == "ai_download_complete")
+        {
+            _aiDownloading = false;
+            _aiDownloadDetail = "";
+            _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
+            _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
+            _aiSettingsRefreshUi?.Invoke();
+        }
+        else if (type == "ai_index_progress")
+        {
+            _aiIndexing = true;
+            _aiIndexedCount = root.TryGetProperty("indexed", out var ic) ? ic.GetInt32() : 0;
+            _aiTotalCount = root.TryGetProperty("total", out var tc) ? tc.GetInt32() : 0;
+            _aiSettingsRefreshUi?.Invoke();
+        }
+        else if (type == "ai_index_complete")
+        {
+            _aiIndexing = false;
+            _aiIndexedCount = root.TryGetProperty("indexed", out var ic) ? ic.GetInt32() : 0;
+            _aiTotalCount = root.TryGetProperty("total", out var tc) ? tc.GetInt32() : 0;
+            _aiDbBytes = root.TryGetProperty("ai_db_bytes", out var db) ? db.GetUInt64() : 0;
+            _aiSettingsRefreshUi?.Invoke();
+        }
+        else if (type == "ai_search_results")
+        {
+            _aiSearchScores.Clear();
+            _aiSearchQuery = root.TryGetProperty("query", out var q) ? (q.GetString() ?? "") : "";
+            if (root.TryGetProperty("matches", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var m in arr.EnumerateArray())
+                {
+                    if (m.TryGetProperty("remote_path", out var rp) && m.TryGetProperty("score", out var sc))
+                    {
+                        var key = rp.GetString();
+                        if (!string.IsNullOrEmpty(key)) _aiSearchScores[key] = sc.GetDouble();
+                    }
+                }
+            }
+            RefreshViews();
+        }
         else if (type == "error")
         {
+            _aiDownloading = false;
+            _aiIndexing = false;
+            _aiSettingsRefreshUi?.Invoke();
             var msg = root.GetProperty("message").GetString() ?? "Unknown error";
             if (_isImporting)
             {
@@ -751,7 +840,9 @@ public sealed partial class MainWindow : Window
         if (FilterBox is null || PhotoGrid is null || PhotoTable is null) return;
         var filterIdx = FilterBox.SelectedIndex;
         var query = (SearchBox?.Text ?? "").Trim();
-        _filtered = _items.Where(i =>
+        var useAi = _aiEnabled && _aiReady && _aiIndexedCount > 0 && query.Length >= 2
+            && _aiSearchQuery == query && _aiSearchScores.Count > 0;
+        var matches = _items.Where(i =>
         {
             var isAae = i.Name.EndsWith(".aae", StringComparison.OrdinalIgnoreCase);
             var statusOk = filterIdx switch
@@ -764,8 +855,15 @@ public sealed partial class MainWindow : Window
                 _ => !isAae
             };
             if (!statusOk) return false;
-            return string.IsNullOrEmpty(query) || i.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
-        }).ToList();
+            if (string.IsNullOrEmpty(query)) return true;
+            if (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+            return useAi && _aiSearchScores.ContainsKey(i.RemotePath);
+        });
+        _filtered = useAi
+            ? matches.OrderByDescending(i =>
+                (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ? 10.0 : 0.0)
+                + (_aiSearchScores.TryGetValue(i.RemotePath, out var sc) ? sc : 0.0)).ToList()
+            : matches.ToList();
 
         PhotoGrid.ItemsSource = _filtered;
         PhotoTable.ItemsSource = _filtered;
@@ -842,7 +940,38 @@ public sealed partial class MainWindow : Window
         RefreshViews();
         RequestMissingThumbnails();
     }
-    private void OnSearchChanged(object sender, TextChangedEventArgs e) => RefreshViews();
+    private void OnSearchChanged(object sender, TextChangedEventArgs e)
+    {
+        var query = (SearchBox?.Text ?? "").Trim();
+        if (!_aiEnabled || !_aiReady || _aiIndexedCount == 0 || query.Length < 2)
+        {
+            _aiSearchQuery = "";
+            _aiSearchScores.Clear();
+            _aiSearchTimer?.Stop();
+        }
+        else if (_activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
+        {
+            if (_aiSearchTimer is null)
+            {
+                _aiSearchTimer = DispatcherQueue.CreateTimer();
+                _aiSearchTimer.Interval = TimeSpan.FromMilliseconds(220);
+                _aiSearchTimer.IsRepeating = false;
+                _aiSearchTimer.Tick += (_, _) =>
+                {
+                    var qNow = (SearchBox?.Text ?? "").Trim();
+                    if (_aiEnabled && _aiReady && _aiIndexedCount > 0 && qNow.Length >= 2
+                        && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
+                    {
+                        EnsureWorkerStarted();
+                        _worker?.Send(new { type = "ai_search", udid = _activeUdid, backup_dir = _backupDir, query = qNow, limit = 200 });
+                    }
+                };
+            }
+            _aiSearchTimer.Stop();
+            _aiSearchTimer.Start();
+        }
+        RefreshViews();
+    }
 
     private void OnFocusSearch(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
@@ -1003,6 +1132,121 @@ public sealed partial class MainWindow : Window
             var dateSw = new ToggleSwitch { Header = "Prefix Filenames with Date (YYYY-MM-DD_)", IsOn = _datePrefix };
             var monthSw = new ToggleSwitch { Header = "Organize New Backups by Month (YYYY/MM/)", IsOn = _organizeByMonth };
             var wifiSw = new ToggleSwitch { Header = "Allow Wi-Fi Sync (Experimental)", IsOn = _allowWifi };
+            EnsureWorkerStarted();
+            _worker?.Send(new { type = "ai_status", udid = _activeUdid ?? "global", backup_dir = _backupDir });
+            var aiSw = new ToggleSwitch { Header = "Enable On-Device AI Search (Opt-In)", IsOn = _aiEnabled };
+            var aiStatusText = new TextBlock
+            {
+                Text = "100% offline semantic search (MobileCLIP2-S0, ~150 MB download). Turn off or delete models anytime.",
+                TextWrapping = TextWrapping.Wrap,
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style
+            };
+            var aiFolderText = new TextBlock
+            {
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style
+            };
+            var aiBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var aiIndexBtn = new Button { Content = "Index Photos Now" };
+            var aiClearIdxBtn = new Button { Content = "Remove Folder AI Index" };
+            var aiDeleteModelsBtn = new Button { Content = "Delete AI Models & Runtime" };
+            aiBtnRow.Children.Add(aiIndexBtn);
+            aiBtnRow.Children.Add(aiClearIdxBtn);
+            aiBtnRow.Children.Add(aiDeleteModelsBtn);
+
+            void RefreshAiUi()
+            {
+                aiSw.IsOn = _aiEnabled;
+                if (_aiDownloading)
+                {
+                    aiStatusText.Text = _aiDownloadDetail;
+                }
+                else if (_aiReady)
+                {
+                    aiStatusText.Text = $"Models ready ({_aiModelsBytes / (1024.0 * 1024.0):F1} MB). Turn off or delete models anytime.";
+                }
+                else
+                {
+                    aiStatusText.Text = "Models not downloaded yet (~150 MB download when enabled).";
+                }
+                var hasFolder = !string.IsNullOrEmpty(_backupDir) && _activeUdid is not null;
+                aiFolderText.Text = hasFolder
+                    ? $"Folder AI Index: {_aiIndexedCount} / {_aiTotalCount} photos ({_aiDbBytes / (1024.0 * 1024.0):F1} MB)"
+                    : "Select or add a locked backup folder to index photos.";
+                aiIndexBtn.Content = _aiIndexing ? "Pause Indexing" : "Index Photos Now";
+                aiIndexBtn.IsEnabled = hasFolder && _aiEnabled && _aiReady;
+                aiClearIdxBtn.IsEnabled = hasFolder && (_aiDbBytes > 0 || _aiIndexedCount > 0);
+                aiDeleteModelsBtn.IsEnabled = _aiReady || _aiModelsBytes > 0;
+            }
+            _aiSettingsRefreshUi = RefreshAiUi;
+            RefreshAiUi();
+
+            aiSw.Toggled += (_, _) =>
+            {
+                _aiEnabled = aiSw.IsOn;
+                SaveConfigs();
+                if (_aiEnabled)
+                {
+                    if (!_aiReady)
+                    {
+                        _aiDownloading = true;
+                        _aiDownloadDetail = "Starting download...";
+                        EnsureWorkerStarted();
+                        _worker?.Send(new { type = "ai_download_models", udid = _activeUdid ?? "global", backup_dir = _backupDir });
+                    }
+                }
+                else
+                {
+                    _worker?.Send(new { type = "ai_pause_index", udid = _activeUdid ?? "global" });
+                    _aiIndexing = false;
+                    _aiSearchQuery = "";
+                    _aiSearchScores.Clear();
+                    RefreshViews();
+                }
+                RefreshAiUi();
+            };
+            aiIndexBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                EnsureWorkerStarted();
+                if (_aiIndexing)
+                {
+                    _aiIndexing = false;
+                    _worker?.Send(new { type = "ai_pause_index", udid = _activeUdid });
+                }
+                else
+                {
+                    _aiIndexing = true;
+                    _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir });
+                }
+                RefreshAiUi();
+            };
+            aiClearIdxBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                EnsureWorkerStarted();
+                _aiIndexedCount = 0;
+                _aiDbBytes = 0;
+                _aiSearchQuery = "";
+                _aiSearchScores.Clear();
+                _worker?.Send(new { type = "ai_clear_index", udid = _activeUdid, backup_dir = _backupDir });
+                RefreshViews();
+                RefreshAiUi();
+            };
+            aiDeleteModelsBtn.Click += (_, _) =>
+            {
+                _aiEnabled = false;
+                _aiReady = false;
+                _aiModelsBytes = 0;
+                _aiDownloading = false;
+                _aiIndexing = false;
+                _aiSearchQuery = "";
+                _aiSearchScores.Clear();
+                SaveConfigs();
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "ai_delete_models", udid = _activeUdid ?? "global", backup_dir = _backupDir });
+                RefreshViews();
+                RefreshAiUi();
+            };
             var migrateBtn = new Button
             {
                 Content = "Reorganize Existing Files to Match Layout",
@@ -1108,6 +1352,10 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(monthSw);
             panel.Children.Add(migrateBtn);
             panel.Children.Add(wifiSw);
+            panel.Children.Add(aiSw);
+            panel.Children.Add(aiStatusText);
+            panel.Children.Add(aiFolderText);
+            panel.Children.Add(aiBtnRow);
             panel.Children.Add(summaryText);
             panel.Children.Add(tipBanner);
             panel.Children.Add(androidTipBanner);
@@ -1116,6 +1364,7 @@ public sealed partial class MainWindow : Window
             var dlg = new ContentDialog { Title = "Settings", Content = new ScrollViewer { Content = panel, MaxHeight = 460 }, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
             activeDlg = dlg;
             await dlg.ShowAsync();
+            _aiSettingsRefreshUi = null;
             if (removeRequested && _activeUdid is not null)
             {
                 await ConfirmAndRemoveBackupFolderAsync(_activeUdid);
@@ -1144,7 +1393,9 @@ public sealed partial class MainWindow : Window
     private void OnScanClick(object sender, RoutedEventArgs e)
     {
         if (_activeUdid is null || _backupDir is null) return;
+        EnsureWorkerStarted();
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
+        _worker?.Send(new { type = "ai_status", udid = _activeUdid, backup_dir = _backupDir });
     }
 
     private void UpdateRetryFailedButton()

@@ -88,6 +88,46 @@ pub enum WorkerCommand {
         #[serde(default)]
         date_prefix: bool,
     },
+    /// Query downloaded AI models, runtime size, and per-folder embedding index counts.
+    AiStatus {
+        udid: String,
+        #[serde(default)]
+        backup_dir: Option<PathBuf>,
+    },
+    /// Opt-In: download MobileCLIP2-S0 ONNX models and ONNX Runtime on demand.
+    AiDownloadModels {
+        udid: String,
+        #[serde(default)]
+        backup_dir: Option<PathBuf>,
+    },
+    /// Opt-Out: cancel indexing, unload ONNX sessions, and delete downloaded models & runtime.
+    AiDeleteModels {
+        udid: String,
+        #[serde(default)]
+        backup_dir: Option<PathBuf>,
+    },
+    /// Incrementally index unindexed backed-up photos into `.uphotobackup/ai.db`.
+    AiStartIndex {
+        udid: String,
+        backup_dir: PathBuf,
+    },
+    /// Pause active AI indexing and unload ONNX sessions from RAM.
+    AiPauseIndex {
+        udid: String,
+    },
+    /// Per-folder Opt-Out: delete `.uphotobackup/ai.db` for `backup_dir`.
+    AiClearIndex {
+        udid: String,
+        backup_dir: PathBuf,
+    },
+    /// Run semantic natural-language search against `.uphotobackup/ai.db`.
+    AiSearch {
+        udid: String,
+        backup_dir: PathBuf,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
     /// Terminate the worker process.
@@ -113,6 +153,14 @@ pub struct MediaItemInfo {
     pub mtime_secs: i64,
     pub status: FileStatus,
     pub dest_name: Option<String>,
+}
+
+/// Semantic match from local MobileCLIP2 search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSearchMatchDto {
+    pub remote_path: String,
+    pub dest_name: String,
+    pub score: f32,
 }
 
 /// Events streamed from a per-device worker process to the GPUI supervisor over stdout.
@@ -215,6 +263,44 @@ pub enum WorkerEvent {
     LayoutMigrated {
         udid: String,
         moved_count: usize,
+    },
+    AiStatus {
+        udid: String,
+        ready: bool,
+        models_bytes: u64,
+        indexed_count: usize,
+        total_count: usize,
+        ai_db_bytes: u64,
+        indexing: bool,
+    },
+    AiDownloadProgress {
+        udid: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        file: String,
+    },
+    AiDownloadComplete {
+        udid: String,
+        ready: bool,
+        models_bytes: u64,
+    },
+    AiIndexProgress {
+        udid: String,
+        indexed: usize,
+        total: usize,
+    },
+    AiIndexComplete {
+        udid: String,
+        indexed: usize,
+        total: usize,
+        failed: usize,
+        cancelled: bool,
+        ai_db_bytes: u64,
+    },
+    AiSearchResults {
+        udid: String,
+        query: String,
+        matches: Vec<AiSearchMatchDto>,
     },
     Error {
         udid: String,

@@ -128,7 +128,7 @@ Kirigami.ApplicationWindow {
 
                 Controls.TextField {
                     id: searchField
-                    placeholderText: "Search photos..."
+                    placeholderText: bridge.aiEnabled && bridge.aiIndexedCount > 0 ? "Search photos or describe scene..." : "Search photos..."
                     Layout.preferredWidth: 190
                     onTextChanged: bridge.searchText = text
                 }
@@ -355,6 +355,36 @@ Kirigami.ApplicationWindow {
                 onClicked: bridge.migrateLayout()
             }
             Controls.Switch { Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
+            Controls.Switch { Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
+            Controls.Label {
+                Kirigami.FormData.label: "AI Models:"
+                text: bridge.aiModelsText
+                opacity: 0.75
+            }
+            Controls.Label {
+                Kirigami.FormData.label: "Folder AI Index:"
+                text: bridge.aiFolderText
+                opacity: 0.75
+            }
+            RowLayout {
+                Kirigami.FormData.label: "AI Controls:"
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Button {
+                    text: bridge.aiIndexing ? "Pause Indexing" : "Index Photos Now"
+                    enabled: bridge.backupDir.length > 0 && bridge.aiEnabled && bridge.aiReady
+                    onClicked: bridge.toggleAiIndex()
+                }
+                Controls.Button {
+                    text: "Remove Index"
+                    enabled: bridge.backupDir.length > 0 && bridge.aiHasIndex
+                    onClicked: bridge.clearAiIndex()
+                }
+                Controls.Button {
+                    text: "Delete Models"
+                    enabled: bridge.aiHasModels
+                    onClicked: bridge.deleteAiModels()
+                }
+            }
             Controls.Label {
                 Kirigami.FormData.label: "Summary:"
                 text: bridge.summaryLine.length ? bridge.summaryLine : "No duplicate savings recorded yet"

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-backup-core = { path = "../backup-core" }
+backup-core = { path = "../backup-core", features = ["ai"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }

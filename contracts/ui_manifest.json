@@ -9,7 +9,14 @@
     "delete_from_disk",
     "delete_from_device",
     "migrate_layout",
-    "generate_thumbnails"
+    "generate_thumbnails",
+    "ai_status",
+    "ai_download_models",
+    "ai_delete_models",
+    "ai_start_index",
+    "ai_pause_index",
+    "ai_clear_index",
+    "ai_search"
   ],
   "settings": [
     { "key": "backup_dir", "type": "path", "default": "", "description": "Dedicated locked folder per device UDID" },
@@ -19,7 +26,8 @@
     { "key": "prune_orphan_aae", "type": "bool", "default": true, "description": "Remove orphan .AAE sidecars using canonical stem matching" },
     { "key": "date_prefix", "type": "bool", "default": false, "description": "Prefix filenames with YYYY-MM-DD_" },
     { "key": "organize_by_month", "type": "bool", "default": false, "description": "Organize newly backed-up files into YYYY/MM/ subfolders" },
-    { "key": "allow_wifi", "type": "bool", "default": false, "description": "Discover paired iOS devices over local Wi-Fi via usbmuxd" }
+    { "key": "allow_wifi", "type": "bool", "default": false, "description": "Discover paired iOS devices over local Wi-Fi via usbmuxd" },
+    { "key": "ai_enabled", "type": "bool", "default": false, "description": "Opt-in on-device MobileCLIP2-S0 semantic search stored in .uphotobackup/ai.db (full opt-out deletes index and downloaded models/runtime)" }
   ],
   "filter_tabs": [
     { "id": "all", "label": "All", "excludes_aae": true },
