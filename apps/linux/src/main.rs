@@ -432,6 +432,29 @@ struct AppState {
     ai_control_worker: Option<WorkerHandle>,
 }
 
+impl AppState {
+    fn send_ai_cmd(&mut self, make_cmd: impl FnOnce(String, Option<PathBuf>) -> WorkerCommand) {
+        let active_u = self.selected_udid.clone();
+        let bdir = active_u
+            .as_ref()
+            .and_then(|u| self.configs.get(u))
+            .map(|c| c.backup_dir.clone());
+        if let Some(u) = active_u
+            && let Some(sess) = self.sessions.get_mut(&u)
+            && let Some(w) = &mut sess.worker
+        {
+            w.send(&make_cmd(u, bdir));
+            return;
+        }
+        if self.ai_control_worker.is_none() {
+            self.ai_control_worker = WorkerHandle::spawn().ok();
+        }
+        if let Some(w) = &mut self.ai_control_worker {
+            w.send(&make_cmd("global".into(), None));
+        }
+    }
+}
+
 fn ai_pref_path() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -1899,6 +1922,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             }
                             continue;
                         }
+                        WorkerEvent::Error { .. } => {
+                            st.ai_downloading = false;
+                        }
                         _ => {}
                     }
                     let Some(sess) = st.sessions.get_mut(&udid) else {
@@ -2153,17 +2179,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             }
                         }
                         WorkerEvent::Error { message, .. } => {
-                            st.ai_downloading = false;
-                            if let Some(sess) = st.sessions.get_mut(&udid) {
-                                sess.ai_indexing = false;
-                                if sess.is_importing {
-                                    sess.status_line = format!("Warning: {message}");
-                                } else {
-                                    sess.is_running = false;
-                                    sess.is_cancelling = false;
-                                    sess.is_importing = false;
-                                    sess.status_line = format!("Error: {message}");
-                                }
+                            sess.ai_indexing = false;
+                            if sess.is_importing {
+                                sess.status_line = format!("Warning: {message}");
+                            } else {
+                                sess.is_running = false;
+                                sess.is_cancelling = false;
+                                sess.is_importing = false;
+                                sess.status_line = format!("Error: {message}");
                             }
                         }
                         _ => {}
@@ -2653,64 +2676,34 @@ fn open_settings_dialog(
     ai_folder_row.add_suffix(&ai_index_btn);
     ai_folder_row.add_suffix(&ai_clear_btn);
 
-    {
-        let mut st = state.borrow_mut();
-        let active_u = st.selected_udid.clone();
-        if let Some(u) = active_u.as_ref()
-            && let Some(sess) = st.sessions.get_mut(u)
-            && let Some(w) = &mut sess.worker
-        {
-            let bdir = st.configs.get(u).map(|c| c.backup_dir.clone());
-            w.send(&WorkerCommand::AiStatus { udid: u.clone(), backup_dir: bdir });
-        } else {
-            if st.ai_control_worker.is_none() {
-                st.ai_control_worker = WorkerHandle::spawn().ok();
-            }
-            if let Some(w) = &mut st.ai_control_worker {
-                w.send(&WorkerCommand::AiStatus { udid: "global".into(), backup_dir: None });
-            }
-        }
-    }
+    state.borrow_mut().send_ai_cmd(|udid, backup_dir| WorkerCommand::AiStatus { udid, backup_dir });
 
     {
         let st_ai = Rc::clone(&state);
         let ref_ai = Rc::clone(&refresh_ui);
         sw_ai.connect_active_notify(move |row| {
             let val = row.is_active();
-            let mut st = st_ai.borrow_mut();
-            st.ai_enabled = val;
-            save_ai_enabled(val);
-            let active_u = st.selected_udid.clone();
-            if val {
-                if !st.ai_ready {
-                    st.ai_downloading = true;
-                    st.ai_download_detail = "Starting download...".into();
-                    let bdir = active_u.as_ref().and_then(|u| st.configs.get(u)).map(|c| c.backup_dir.clone());
-                    if let Some(u) = active_u.as_ref()
-                        && let Some(s) = st.sessions.get_mut(u)
-                        && let Some(w) = &mut s.worker
-                    {
-                        w.send(&WorkerCommand::AiDownloadModels { udid: u.clone(), backup_dir: bdir });
-                    } else {
-                        if st.ai_control_worker.is_none() {
-                            st.ai_control_worker = WorkerHandle::spawn().ok();
-                        }
-                        if let Some(w) = &mut st.ai_control_worker {
-                            w.send(&WorkerCommand::AiDownloadModels { udid: "global".into(), backup_dir: None });
-                        }
+            {
+                let mut st = st_ai.borrow_mut();
+                st.ai_enabled = val;
+                save_ai_enabled(val);
+                if val {
+                    if !st.ai_ready {
+                        st.ai_downloading = true;
+                        st.ai_download_detail = "Starting download...".into();
+                        st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDownloadModels { udid, backup_dir });
                     }
-                }
-            } else {
-                for (u, s) in st.sessions.iter_mut() {
-                    s.ai_indexing = false;
-                    s.ai_search_query.clear();
-                    s.ai_search_scores.clear();
-                    if let Some(w) = &mut s.worker {
-                        w.send(&WorkerCommand::AiPauseIndex { udid: u.clone() });
+                } else {
+                    for (u, s) in st.sessions.iter_mut() {
+                        s.ai_indexing = false;
+                        s.ai_search_query.clear();
+                        s.ai_search_scores.clear();
+                        if let Some(w) = &mut s.worker {
+                            w.send(&WorkerCommand::AiPauseIndex { udid: u.clone() });
+                        }
                     }
                 }
             }
-            drop(st);
             ref_ai();
         });
     }
@@ -2727,24 +2720,12 @@ fn open_settings_dialog(
                 st.ai_models_bytes = 0;
                 st.ai_downloading = false;
                 st.ai_download_detail.clear();
-                let active_u = st.selected_udid.clone();
-                let bdir = active_u.as_ref().and_then(|u| st.configs.get(u)).map(|c| c.backup_dir.clone());
-                if let Some(u) = active_u.as_ref()
-                    && let Some(s) = st.sessions.get_mut(u)
-                    && let Some(w) = &mut s.worker
-                {
+                for s in st.sessions.values_mut() {
                     s.ai_indexing = false;
                     s.ai_search_query.clear();
                     s.ai_search_scores.clear();
-                    w.send(&WorkerCommand::AiDeleteModels { udid: u.clone(), backup_dir: bdir });
-                } else {
-                    if st.ai_control_worker.is_none() {
-                        st.ai_control_worker = WorkerHandle::spawn().ok();
-                    }
-                    if let Some(w) = &mut st.ai_control_worker {
-                        w.send(&WorkerCommand::AiDeleteModels { udid: "global".into(), backup_dir: None });
-                    }
                 }
+                st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDeleteModels { udid, backup_dir });
             }
             sw_ref.set_active(false);
             ref_del();
@@ -2809,6 +2790,11 @@ fn open_settings_dialog(
     ai_group.add(&ai_folder_row);
     general_page.add(&ai_group);
 
+    let dialog_alive = Rc::new(std::cell::Cell::new(true));
+    {
+        let alive_c = Rc::clone(&dialog_alive);
+        dialog.connect_closed(move |_| alive_c.set(false));
+    }
     {
         let st_poll = Rc::clone(&state);
         let m_row = ai_models_row.clone();
@@ -2816,9 +2802,9 @@ fn open_settings_dialog(
         let del_btn = ai_delete_models_btn.clone();
         let idx_btn = ai_index_btn.clone();
         let clr_btn = ai_clear_btn.clone();
-        let dlg_ref = dialog.clone();
+        let alive_p = Rc::clone(&dialog_alive);
         glib::timeout_add_local(Duration::from_millis(250), move || {
-            if !dlg_ref.is_visible() {
+            if !alive_p.get() {
                 return glib::ControlFlow::Break;
             }
             let st = st_poll.borrow();
