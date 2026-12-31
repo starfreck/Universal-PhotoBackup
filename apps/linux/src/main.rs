@@ -2115,7 +2115,7 @@ fn confirm_remove_backup_folder(
 ) {
     let alert = adw::AlertDialog::builder()
         .heading("Remove Backup Folder from List?")
-        .body("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
+        .body("Removes this folder from the list only. Your files stay on disk and you can add it back anytime.")
         .default_response("cancel")
         .close_response("cancel")
         .build();

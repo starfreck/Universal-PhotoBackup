@@ -35,7 +35,7 @@ struct SettingsView: View {
                 store.pendingSettingsRemoveUdid = nil
             }
         } message: {
-            Text("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
+            Text("Removes this folder from the list only. Your files stay on disk and you can add it back anytime.")
         }
     }
 

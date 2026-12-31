@@ -402,7 +402,7 @@ Kirigami.ApplicationWindow {
         anchors.centerIn: parent
         Controls.Label {
             Layout.maximumWidth: 360
-            text: "Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime."
+            text: "Removes this folder from the list only. Your files stay on disk and you can add it back anytime."
             wrapMode: Text.WordWrap
         }
         onAccepted: {

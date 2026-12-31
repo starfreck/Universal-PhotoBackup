@@ -1370,7 +1370,7 @@ public sealed partial class MainWindow : Window
         var confirm = new ContentDialog
         {
             Title = "Remove Backup Folder from List?",
-            Content = "Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime with Add Backup Folder.",
+            Content = "Removes this folder from the list only. Your files stay on disk and you can add it back anytime.",
             PrimaryButtonText = "Remove from List",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
