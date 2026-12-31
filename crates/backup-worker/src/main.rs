@@ -12,7 +12,7 @@ use backup_core::ipc::{FileStatus, WorkerCommand, WorkerEvent};
 use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
     MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
-    import_existing_backup_with_layout, migrate_backup_layout, run_backup_with_layout,
+    import_existing_backup_with_delete, migrate_backup_layout, run_backup_with_layout,
     scan_device, scan_offline_folder, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
@@ -499,6 +499,7 @@ async fn main() {
                 include_aae,
                 date_prefix,
                 organize_by_month,
+                delete_source,
             } => {
                 if let Some(h) = active_thumb_task.take() {
                     h.abort();
@@ -509,24 +510,26 @@ async fn main() {
                     include_aae,
                 };
                 let udid_clone = udid.clone();
-                match import_existing_backup_with_layout(
+                match import_existing_backup_with_delete(
                     &udid,
                     &backup_dir,
                     &source_dir,
                     filter,
                     date_prefix,
                     organize_by_month,
+                    delete_source,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )
                 .await
                 {
-                    Ok((imported_count, deduped_count, failed_count)) => {
+                    Ok((imported_count, deduped_count, failed_count, deleted_source_count)) => {
                         emit_event(&WorkerEvent::ImportComplete {
                             udid: udid_clone,
                             imported_count,
                             deduped_count,
                             failed_count,
+                            deleted_source_count,
                             cancelled: cancel.load(Ordering::Relaxed),
                         });
                     }

@@ -564,13 +564,34 @@ public sealed partial class MainWindow : Window
             SetRunning(false);
             if (cancelled)
             {
-                StatusText.Text = "Paused";
+                if (type == "import_complete")
+                {
+                    var imp = root.TryGetProperty("imported_count", out var ie) ? ie.GetInt32() : 0;
+                    var del = root.TryGetProperty("deleted_source_count", out var de) ? de.GetInt32() : 0;
+                    StatusText.Text = del > 0 ? $"Import paused ({imp} imported, {del} deleted from source)" : $"Import paused ({imp} imported)";
+                }
+                else
+                {
+                    StatusText.Text = "Paused";
+                }
             }
             else
             {
                 StatusBanner.Severity = InfoBarSeverity.Success;
                 StatusBanner.Title = "Complete";
-                StatusBanner.Message = $"Finished: {type}";
+                if (type == "import_complete")
+                {
+                    var imp = root.TryGetProperty("imported_count", out var ie) ? ie.GetInt32() : 0;
+                    var dup = root.TryGetProperty("deduped_count", out var dupe) ? dupe.GetInt32() : 0;
+                    var del = root.TryGetProperty("deleted_source_count", out var de) ? de.GetInt32() : 0;
+                    StatusBanner.Message = del > 0
+                        ? $"Imported {imp} files ({dup} duplicates skipped, {del} deleted from source)"
+                        : $"Imported {imp} files ({dup} duplicates skipped)";
+                }
+                else
+                {
+                    StatusBanner.Message = $"Finished: {type}";
+                }
                 StatusBanner.IsOpen = true;
             }
             OnScanClick(this, new RoutedEventArgs());
@@ -1119,7 +1140,19 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
-        StartImportPath(folder.Path);
+        var confirm = new ContentDialog
+        {
+            Title = "Keep or delete imported photos from source?",
+            Content = $"If you choose Delete Verified Originals, loose media files are removed from \"{folder.Name}\" only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept.",
+            PrimaryButtonText = "Keep Source Files",
+            SecondaryButtonText = "Delete Verified Originals",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot,
+        };
+        var res = await confirm.ShowAsync();
+        if (res == ContentDialogResult.None) return;
+        StartImportPath(folder.Path, deleteSource: res == ContentDialogResult.Secondary);
     }
 
     private async void OnImportZipClick(object sender, RoutedEventArgs e)
@@ -1130,15 +1163,15 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var zipFile = await picker.PickSingleFileAsync();
         if (zipFile is null) return;
-        StartImportPath(zipFile.Path);
+        StartImportPath(zipFile.Path, deleteSource: false);
     }
 
-    private void StartImportPath(string sourcePath)
+    private void StartImportPath(string sourcePath, bool deleteSource = false)
     {
         if (_activeUdid is null || _backupDir is null) return;
         _isPaused = false;
         _transferWatch.Restart();
         SetRunning(true, verifying: false, importing: true);
-        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = sourcePath, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth });
+        _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = sourcePath, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth, delete_source = deleteSource });
     }
 }

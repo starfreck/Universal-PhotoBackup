@@ -76,6 +76,9 @@ pub enum WorkerCommand {
         /// Organize imported files into `YYYY/MM/` subfolders.
         #[serde(default)]
         organize_by_month: bool,
+        /// Delete imported loose media files from `source_dir` only after BLAKE3 verification.
+        #[serde(default)]
+        delete_source: bool,
     },
     /// Safely migrate existing backed-up files on disk to `Flat` or `YYYY/MM/` layout.
     MigrateLayout {
@@ -184,6 +187,8 @@ pub enum WorkerEvent {
         imported_count: usize,
         deduped_count: usize,
         failed_count: usize,
+        #[serde(default)]
+        deleted_source_count: usize,
         #[serde(default)]
         cancelled: bool,
     },

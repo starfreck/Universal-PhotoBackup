@@ -351,7 +351,7 @@ public:
         send({{"type", "verify_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"prune_orphan_aae", pruneAae_}});
     }
 
-    Q_INVOKABLE void importFolder(const QUrl& folderUrl) {
+    Q_INVOKABLE void importFolder(const QUrl& folderUrl, bool deleteSource = false) {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         isRunning_ = true;
         isVerifying_ = false;
@@ -362,7 +362,7 @@ public:
         transferTimer_.restart();
         emit runningChanged();
         emit progressChanged();
-        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}});
+        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}, {"delete_source", deleteSource}});
     }
 
     Q_INVOKABLE void deleteSelected() {
@@ -633,10 +633,27 @@ private:
             isCancelling_ = false;
             isPaused_ = cancelled && type == "backup_complete";
             if (cancelled) {
-                statusLine_ = QString("Paused");
+                if (type == "import_complete") {
+                    const int imp = ev["imported_count"].toInt(0);
+                    const int del = ev["deleted_source_count"].toInt(0);
+                    statusLine_ = del > 0
+                        ? QString("Import paused (%1 imported, %2 deleted from source)").arg(imp).arg(del)
+                        : QString("Import paused (%1 imported)").arg(imp);
+                } else {
+                    statusLine_ = QString("Paused");
+                }
             } else {
                 progressValue_ = 1.0;
-                statusLine_ = QString("Finished: %1").arg(type);
+                if (type == "import_complete") {
+                    const int imp = ev["imported_count"].toInt(0);
+                    const int dup = ev["deduped_count"].toInt(0);
+                    const int del = ev["deleted_source_count"].toInt(0);
+                    statusLine_ = del > 0
+                        ? QString("Imported %1 files (%2 duplicates skipped, %3 deleted from source)").arg(imp).arg(dup).arg(del)
+                        : QString("Imported %1 files (%2 duplicates skipped)").arg(imp).arg(dup);
+                } else {
+                    statusLine_ = QString("Finished: %1").arg(type);
+                }
             }
             emit runningChanged();
             emit progressChanged();

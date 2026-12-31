@@ -402,7 +402,24 @@ struct DeviceDetailView: View {
                     panel.canChooseDirectories = true
                     panel.allowedContentTypes = [.zip, .folder]
                     if panel.runModal() == .OK, let url = panel.url {
-                        session.importFolder(sourceDir: url.path, cfg: cfg)
+                        var isDir: ObjCBool = false
+                        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                        if isDir.boolValue {
+                            let alert = NSAlert()
+                            alert.messageText = "Keep or delete imported photos from source?"
+                            alert.informativeText = "If you choose Delete Verified Originals, loose media files are removed from \"\(url.lastPathComponent)\" only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept."
+                            alert.addButton(withTitle: "Keep Source Files")
+                            alert.addButton(withTitle: "Delete Verified Originals")
+                            alert.addButton(withTitle: "Cancel")
+                            let resp = alert.runModal()
+                            if resp == .alertFirstButtonReturn {
+                                session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: false)
+                            } else if resp == .alertSecondButtonReturn {
+                                session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: true)
+                            }
+                        } else {
+                            session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: false)
+                        }
                     }
                 }
                 Button("Verify", systemImage: "checkmark.shield") {

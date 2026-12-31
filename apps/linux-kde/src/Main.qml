@@ -338,13 +338,50 @@ Kirigami.ApplicationWindow {
 
     FolderDialog {
         id: importDialog
-        onAccepted: bridge.importFolder(selectedFolder)
+        onAccepted: {
+            importSourceDialog.pendingUrl = selectedFolder
+            importSourceDialog.open()
+        }
+    }
+
+    Controls.Dialog {
+        id: importSourceDialog
+        property url pendingUrl
+        title: "Keep or delete imported photos from source?"
+        modal: true
+        anchors.centerIn: parent
+        standardButtons: Controls.Dialog.Cancel
+        ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+            Controls.Label {
+                Layout.maximumWidth: 380
+                text: "If you choose Delete Verified Originals, loose media files are removed from the source folder only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept."
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Controls.Button {
+                    text: "Keep Source Files"
+                    highlighted: true
+                    onClicked: {
+                        importSourceDialog.close()
+                        bridge.importFolder(importSourceDialog.pendingUrl, false)
+                    }
+                }
+                Controls.Button {
+                    text: "Delete Verified Originals"
+                    onClicked: {
+                        importSourceDialog.close()
+                        bridge.importFolder(importSourceDialog.pendingUrl, true)
+                    }
+                }
+            }
+        }
     }
 
     FileDialog {
         id: zipDialog
         nameFilters: ["Zip archives (*.zip)"]
-        onAccepted: bridge.importFolder(selectedFile)
+        onAccepted: bridge.importFolder(selectedFile, false)
     }
 
     Controls.Dialog {

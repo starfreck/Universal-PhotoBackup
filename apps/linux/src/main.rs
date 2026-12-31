@@ -310,7 +310,7 @@ impl DeviceSession {
         }
     }
 
-    fn import_folder(&mut self, source_dir: PathBuf, cfg: &DeviceConfig) {
+    fn import_folder(&mut self, source_dir: PathBuf, cfg: &DeviceConfig, delete_source: bool) {
         self.is_running = true;
         self.is_verifying = false;
         self.is_importing = true;
@@ -328,6 +328,7 @@ impl DeviceSession {
                 include_aae: cfg.include_aae,
                 date_prefix: cfg.date_prefix,
                 organize_by_month: cfg.organize_by_month,
+                delete_source,
             });
         }
     }
@@ -1196,18 +1197,39 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 .title("Import Existing Manual Backup Folder")
                 .build();
             let st_cb = Rc::clone(&st);
+            let win_dlg = win.clone();
             dialog.select_folder(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(src) = file.path()
                 {
-                    let mut st = st_cb.borrow_mut();
-                    let udid = st.selected_udid.clone();
-                    if let Some(udid) = udid
-                        && let Some(cfg) = st.configs.get(&udid).cloned()
-                        && let Some(sess) = st.sessions.get_mut(&udid)
-                    {
-                        sess.import_folder(src, &cfg);
-                    }
+                    let alert = adw::AlertDialog::builder()
+                        .heading("Keep or delete imported photos from source?")
+                        .body("If you choose Delete Verified Originals, loose media files are removed from the source folder only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept.")
+                        .default_response("keep")
+                        .close_response("cancel")
+                        .build();
+                    alert.add_response("cancel", "Cancel");
+                    alert.add_response("keep", "Keep Source Files");
+                    alert.add_response("delete", "Delete Verified Originals");
+                    alert.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+                    alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+                    let st_resp = Rc::clone(&st_cb);
+                    alert.connect_response(None, move |_, resp| {
+                        let delete_source = match resp {
+                            "keep" => false,
+                            "delete" => true,
+                            _ => return,
+                        };
+                        let mut st = st_resp.borrow_mut();
+                        let udid = st.selected_udid.clone();
+                        if let Some(udid) = udid
+                            && let Some(cfg) = st.configs.get(&udid).cloned()
+                            && let Some(sess) = st.sessions.get_mut(&udid)
+                        {
+                            sess.import_folder(src.clone(), &cfg, delete_source);
+                        }
+                    });
+                    alert.present(Some(&win_dlg));
                 }
             });
         });
@@ -1238,7 +1260,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         && let Some(cfg) = st.configs.get(&udid).cloned()
                         && let Some(sess) = st.sessions.get_mut(&udid)
                     {
-                        sess.import_folder(src, &cfg);
+                        sess.import_folder(src, &cfg, false);
                     }
                 }
             });
@@ -1803,6 +1825,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         WorkerEvent::ImportComplete {
                             imported_count,
                             deduped_count,
+                            deleted_source_count,
                             cancelled,
                             ..
                         } => {
@@ -1812,12 +1835,24 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             sess.is_cancelling = false;
                             sess.is_paused = false;
                             if cancelled {
-                                sess.status_line = format!("Import paused ({imported_count} imported)");
+                                sess.status_line = if deleted_source_count > 0 {
+                                    format!(
+                                        "Import paused ({imported_count} imported, {deleted_source_count} deleted from source)"
+                                    )
+                                } else {
+                                    format!("Import paused ({imported_count} imported)")
+                                };
                             } else {
                                 sess.progress_fraction = 1.0;
-                                sess.status_line = format!(
-                                    "Imported {imported_count} files ({deduped_count} duplicates skipped)"
-                                );
+                                sess.status_line = if deleted_source_count > 0 {
+                                    format!(
+                                        "Imported {imported_count} files ({deduped_count} duplicates skipped, {deleted_source_count} deleted from source)"
+                                    )
+                                } else {
+                                    format!(
+                                        "Imported {imported_count} files ({deduped_count} duplicates skipped)"
+                                    )
+                                };
                             }
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);

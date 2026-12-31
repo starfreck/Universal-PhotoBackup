@@ -1241,14 +1241,46 @@ pub async fn import_existing_backup_with_layout<E>(
     date_prefix: bool,
     organize_by_month: bool,
     cancel: Arc<AtomicBool>,
-    mut emit: E,
+    emit: E,
 ) -> Result<(usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    let (imported, deduped, failed, _deleted) = import_existing_backup_with_delete(
+        udid,
+        backup_dir,
+        source_dir,
+        filter,
+        date_prefix,
+        organize_by_month,
+        false,
+        cancel,
+        emit,
+    )
+    .await?;
+    Ok((imported, deduped, failed))
+}
+
+/// Imports manually backed-up photos and `.zip` archives, optionally deleting verified loose source files.
+/// `.zip` archives and non-media files are never deleted.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_existing_backup_with_delete<E>(
+    udid: &str,
+    backup_dir: &Path,
+    source_dir: &Path,
+    filter: MediaFilter,
+    date_prefix: bool,
+    organize_by_month: bool,
+    delete_source: bool,
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<(usize, usize, usize, usize), BackupError>
 where
     E: FnMut(WorkerEvent),
 {
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     if source_dir == backup_dir {
-        return Ok((0, 0, 0));
+        return Ok((0, 0, 0, 0));
     }
     let mut index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
@@ -1262,16 +1294,18 @@ where
     let mut deduped_count = 0usize;
     let mut dedup_bytes = 0u64;
     let mut failed_count = 0usize;
+    let mut deleted_source_count = 0usize;
     let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
+    let mut verified_deletes: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
-    // Direct .zip file import.
+    // Direct .zip file import (archive files are always preserved for safety).
     if source_dir.is_file() {
         let is_zip = source_dir
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if !is_zip {
-            return Ok((0, 0, 0));
+            return Ok((0, 0, 0, 0));
         }
         let mut dummy_processed = 0u64;
         import_zip_archive(
@@ -1298,7 +1332,7 @@ where
             index.insert_batch(&pending_batch)?;
         }
         index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
-        return Ok((imported_count, deduped_count, failed_count));
+        return Ok((imported_count, deduped_count, failed_count, 0));
     }
 
     let mut zip_paths = Vec::new();
@@ -1369,6 +1403,7 @@ where
                 continue;
             }
         };
+        let src_full = source_dir.join(rf.remote_path.trim_start_matches('/'));
         let effective_mtime = exif_ts.unwrap_or(rf.mtime_secs);
         let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
         let remote_key = format!(
@@ -1386,6 +1421,9 @@ where
             deduped_count += 1;
             dedup_bytes += rf.size;
             processed_import_bytes += rf.size;
+            if delete_source {
+                verified_deletes.push((src_full, backup_dir.join(&existing_dest), blake3_hex));
+            }
             if total_import_bytes > 0 {
                 emit(WorkerEvent::FileProgress {
                     udid: udid.to_string(),
@@ -1444,20 +1482,24 @@ where
         .await;
 
         match copy_res {
-            Ok((dest_name, blake3_hex, actual_size, _)) => {
+            Ok((dest_name, copied_hash, actual_size, _)) => {
                 imported_count += 1;
                 processed_import_bytes += actual_size;
-                known_hashes.insert(blake3_hex.clone(), dest_name.clone());
+                known_hashes.insert(copied_hash.clone(), dest_name.clone());
                 let now_secs = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs() as i64)
                     .unwrap_or(0);
 
+                if delete_source && copied_hash == blake3_hex {
+                    verified_deletes.push((src_full, backup_dir.join(&dest_name), blake3_hex));
+                }
+
                 pending_batch.push(BackedUpEntry {
                     remote_path: remote_key,
                     file_size: actual_size,
                     mtime_secs: effective_mtime,
-                    blake3_hex,
+                    blake3_hex: copied_hash,
                     dest_name,
                     backed_up_at: now_secs,
                 });
@@ -1518,7 +1560,58 @@ where
     }
     index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
 
-    Ok((imported_count, deduped_count, failed_count))
+    // Only delete source files after index.db is committed and each destination re-hashes to the exact BLAKE3.
+    if delete_source && !verified_deletes.is_empty() {
+        let delete_results = tokio::task::spawn_blocking(move || {
+            let mut deleted = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            for (src_path, dest_path, expected_hash) in verified_deletes {
+                if src_path == dest_path {
+                    continue;
+                }
+                let verified = std::fs::File::open(&dest_path).and_then(|mut f| {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update_reader(&mut f)?;
+                    Ok(hasher.finalize().to_hex().to_string())
+                });
+                match verified {
+                    Ok(actual_hash) if actual_hash == expected_hash => {
+                        match std::fs::remove_file(&src_path) {
+                            Ok(()) => deleted += 1,
+                            Err(err) => {
+                                errors.push(format!("failed to delete source {}: {err}", src_path.display()));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        errors.push(format!(
+                            "kept source {}: destination hash mismatch",
+                            src_path.display()
+                        ));
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "kept source {}: could not verify destination ({err})",
+                            src_path.display()
+                        ));
+                    }
+                }
+            }
+            (deleted, errors)
+        })
+        .await
+        .map_err(|e| BackupError::Device(e.to_string()))?;
+
+        deleted_source_count = delete_results.0;
+        for msg in delete_results.1 {
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: msg,
+            });
+        }
+    }
+
+    Ok((imported_count, deduped_count, failed_count, deleted_source_count))
 }
 
 fn collect_zip_paths(dir: &Path, out: &mut Vec<PathBuf>) {

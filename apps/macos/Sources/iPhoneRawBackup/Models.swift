@@ -423,7 +423,7 @@ final class DeviceSession: ObservableObject {
         ])
     }
 
-    func importFolder(sourceDir: String, cfg: DeviceConfig) {
+    func importFolder(sourceDir: String, cfg: DeviceConfig, deleteSource: Bool = false) {
         lastConfig = cfg
         isRunning = true
         isVerifying = false
@@ -442,6 +442,7 @@ final class DeviceSession: ObservableObject {
             "include_aae": cfg.includeAae,
             "date_prefix": cfg.datePrefix,
             "organize_by_month": cfg.organizeByMonth,
+            "delete_source": deleteSource,
         ])
     }
 
@@ -681,12 +682,18 @@ final class DeviceSession: ObservableObject {
             transferStartedAt = nil
             if cancelled {
                 let imp = event["imported_count"] as? Int ?? 0
-                statusLine = "Import paused (\(imp) imported)"
+                let del = event["deleted_source_count"] as? Int ?? 0
+                statusLine = del > 0
+                    ? "Import paused (\(imp) imported, \(del) deleted from source)"
+                    : "Import paused (\(imp) imported)"
             } else {
                 progressValue = 1.0
                 let imp = event["imported_count"] as? Int ?? 0
                 let dup = event["deduped_count"] as? Int ?? 0
-                statusLine = "Imported \(imp) files (\(dup) duplicates skipped)"
+                let del = event["deleted_source_count"] as? Int ?? 0
+                statusLine = del > 0
+                    ? "Imported \(imp) files (\(dup) duplicates skipped, \(del) deleted from source)"
+                    : "Imported \(imp) files (\(dup) duplicates skipped)"
             }
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "deleted_from_disk":

@@ -728,3 +728,90 @@ async fn preserves_mtime_supports_date_prefix_selective_backup_and_skips_remote_
         .as_secs();
     assert_eq!(copied_mtime, 1_710_460_800);
 }
+
+#[tokio::test]
+async fn import_folder_delete_source_after_blake3_verification() {
+    use backup_core::sync::import_existing_backup_with_delete;
+
+    let backup = tempfile::tempdir().unwrap();
+    let import_src = tempfile::tempdir().unwrap();
+    let udid = "00008140-DELSRC0001";
+
+    let keep_bytes = b"photo-already-in-backup";
+    let new_bytes = b"new-photo-from-external-drive";
+
+    // Seed an existing backup copy to test duplicate verified deletion.
+    let seed_dir = tempfile::tempdir().unwrap();
+    fs::write(seed_dir.path().join("EXISTING.JPG"), keep_bytes).unwrap();
+    let seed_src = LocalMockSource::new(seed_dir.path());
+    run_backup(
+        &seed_src,
+        udid,
+        backup.path(),
+        MediaFilter::default(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    // Put a duplicate, a new photo, an unsupported file, and a .zip archive in import_src.
+    let dup_src = import_src.path().join("DUP_COPY.JPG");
+    let new_src = import_src.path().join("NEW_PHOTO.JPG");
+    let txt_src = import_src.path().join("notes.txt");
+    let zip_src = import_src.path().join("archive.zip");
+    fs::write(&dup_src, keep_bytes).unwrap();
+    fs::write(&new_src, new_bytes).unwrap();
+    fs::write(&txt_src, b"keep this non-media file").unwrap();
+    {
+        let file = fs::File::create(&zip_src).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        zw.start_file("ZIP_IMG.JPG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zw, b"inside-zip-bytes").unwrap();
+        zw.finish().unwrap();
+    }
+
+    // With delete_source = false, nothing is removed from source.
+    let (imp, dup, fail, del) = import_existing_backup_with_delete(
+        udid,
+        backup.path(),
+        import_src.path(),
+        MediaFilter::default(),
+        false,
+        false,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((imp, dup, fail, del), (2, 1, 0, 0));
+    assert!(dup_src.exists());
+    assert!(new_src.exists());
+    assert!(txt_src.exists());
+    assert!(zip_src.exists());
+
+    // Now with delete_source = true, verified loose media duplicates are deleted,
+    // while notes.txt and archive.zip remain untouched.
+    let (imp2, dup2, fail2, del2) = import_existing_backup_with_delete(
+        udid,
+        backup.path(),
+        import_src.path(),
+        MediaFilter::default(),
+        false,
+        false,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!((imp2, dup2, fail2, del2), (0, 3, 0, 2));
+    assert!(!dup_src.exists());
+    assert!(!new_src.exists());
+    assert!(txt_src.exists());
+    assert!(zip_src.exists());
+    assert!(backup.path().join("NEW_PHOTO.JPG").exists());
+    assert!(backup.path().join("ZIP_IMG.JPG").exists());
+}

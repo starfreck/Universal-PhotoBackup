@@ -33,7 +33,7 @@
     "folder_lock_gate": "Disable Import, Verify, Scan, and Backup until a backup folder is locked for the active device.",
     "inspector_close": "Provide an explicit close button (and Esc on macOS/Windows/KDE) that clears selection.",
     "live_local_thumbnails": "Load already backed-up local thumbnails during backup without competing for USB AFC bandwidth.",
-    "nested_zip_import": "Import recursively walks nested folders and extracts .zip archives with BLAKE3 deduplication."
+    "nested_zip_import": "Import recursively walks nested folders and extracts .zip archives with BLAKE3 deduplication. Folder import prompts to keep source files (default) or delete verified loose source originals after BLAKE3 verification (.zip archives and non-media files are always kept)."
   },
   "shortcuts": {
     "search": { "macos": "Cmd+F", "windows": "Ctrl+F", "linux_gnome": "Ctrl+F", "linux_kde": "Ctrl+F" },
