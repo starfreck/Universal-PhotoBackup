@@ -5,7 +5,7 @@ struct SettingsView: View {
     @ObservedObject var store: AppStore
 
     private var activeSettingsUdid: String? {
-        store.settingsDeviceId ?? store.selectedDeviceId ?? store.devices.first?.udid
+        store.selectedDeviceId ?? store.settingsDeviceId ?? store.devices.first?.udid
     }
 
     var body: some View {
@@ -20,7 +20,7 @@ struct SettingsView: View {
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
         .frame(width: 560, height: 480)
-        .containerBackground(.ultraThinMaterial, for: .window)
+        .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
             get: { store.pendingSettingsRemoveUdid != nil },
             set: { if !$0 { store.pendingSettingsRemoveUdid = nil } }
@@ -59,7 +59,10 @@ struct SettingsView: View {
                 Section {
                     Picker("Device", selection: Binding(
                         get: { activeSettingsUdid ?? "" },
-                        set: { store.settingsDeviceId = $0 }
+                        set: { newId in
+                            store.settingsDeviceId = newId
+                            store.selectedDeviceId = newId
+                        }
                     )) {
                         ForEach(store.devices) { dev in
                             Label(dev.name, systemImage: dev.symbolName).tag(dev.udid)
