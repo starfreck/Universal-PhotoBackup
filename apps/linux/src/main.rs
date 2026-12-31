@@ -1308,15 +1308,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 .filter_map(|c| usize::try_from(c.index()).ok())
                 .collect();
             let mut st = st_bs.borrow_mut();
+            let ai_on = st.ai_enabled;
             let udid = st.selected_udid.clone();
             if let Some(udid) = udid
                 && let Some(cfg) = st.configs.get(&udid).cloned()
                 && let Some(sess) = st.sessions.get_mut(&udid)
             {
-                let paths: Vec<String> = sess
-                    .items
-                    .iter()
-                    .filter(|item| item_matches_filter(item, sess.filter, &sess.search_query))
+                let paths: Vec<String> = filtered_items(sess, ai_on)
+                    .into_iter()
                     .enumerate()
                     .filter(|(idx, _)| selected_idxs.contains(idx))
                     .map(|(_, it)| it.remote_path.clone())
@@ -1470,7 +1469,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 }
             }
             ref_ui();
-            if let Some((udid, gen)) = schedule_args {
+            if let Some((udid, search_gen)) = schedule_args {
                 let st_deb = Rc::clone(&st);
                 glib::timeout_add_local_once(Duration::from_millis(220), move || {
                     let mut st = st_deb.borrow_mut();
@@ -1481,7 +1480,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         return;
                     };
                     if let Some(s) = st.sessions.get_mut(&udid)
-                        && s.ai_search_gen == gen
+                        && s.ai_search_gen == search_gen
                     {
                         let q = s.search_query.trim().to_string();
                         if q.len() >= 2 && s.ai_indexed_count > 0 {
