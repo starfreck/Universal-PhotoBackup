@@ -29,6 +29,16 @@
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="True"
                         ItemInvoked="OnNavItemInvoked">
+            <NavigationView.PaneFooter>
+                <StackPanel Padding="8,4">
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Click="OnAddExistingFolderClick">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE8F4;" FontSize="14" />
+                            <TextBlock Text="Add Backup Folder..." />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </NavigationView.PaneFooter>
             <SplitView x:Name="InspectorSplit"
                        PanePlacement="Right"
                        DisplayMode="Inline"
@@ -180,6 +190,7 @@
                             <TextBlock x:Name="EmptyTitle" Text="No Device Selected" Style="{StaticResource SubtitleTextBlockStyle}" HorizontalAlignment="Center" TextAlignment="Center" />
                             <TextBlock x:Name="EmptyDesc" Text="Plug in an iPhone, iPad, or Android phone via USB." Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" />
                             <Button x:Name="EmptyActionBtn" Content="Choose Folder..." Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed" Click="OnChooseFolderClick" />
+                            <Button x:Name="EmptyAddFolderBtn" Content="Add Backup Folder..." Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed" Click="OnAddExistingFolderClick" />
                         </StackPanel>
                     </Border>
 

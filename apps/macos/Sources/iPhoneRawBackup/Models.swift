@@ -777,6 +777,7 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(allowWifi, forKey: "allow_wifi")
         }
     }
+    @Published var pendingRemoveUdid: String?
 
     let demoMode: Bool
     let workerURL: URL
@@ -837,6 +838,74 @@ final class AppStore: ObservableObject {
         configs[udid] = cfg
         saveConfigs()
         return url.path
+    }
+
+    func removeBackupFolder(for udid: String) {
+        configs.removeValue(forKey: udid)
+        saveConfigs()
+        if let dev = devices.first(where: { $0.udid == udid }), dev.connection != "offline" {
+            sessions[udid] = DeviceSession(device: dev, workerURL: workerURL)
+        } else {
+            sessions.removeValue(forKey: udid)
+            devices.removeAll { $0.udid == udid }
+            if selectedDeviceId == udid {
+                selectedDeviceId = devices.first?.udid
+            }
+            if settingsDeviceId == udid {
+                settingsDeviceId = selectedDeviceId
+            }
+        }
+    }
+
+    @discardableResult
+    func addExistingBackupFolder() -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.prompt = "Add Backup Folder"
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+
+        let udidFile = url.appendingPathComponent(".iphone-backup/udid")
+        guard let rawUdid = try? String(contentsOf: udidFile, encoding: .utf8) else {
+            alertMessage = "Selected folder does not contain an existing backup index (.iphone-backup/udid). Plug in a device and click Choose Backup Folder instead."
+            return nil
+        }
+        let udid = rawUdid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !udid.isEmpty, !udid.contains("/"), !udid.contains("\\") else {
+            alertMessage = "Invalid UDID inside .iphone-backup/udid."
+            return nil
+        }
+
+        let isAndroid = udid.hasPrefix("android:")
+        let existingLive = devices.first(where: { $0.udid == udid })
+        var cfg = configs[udid] ?? DeviceConfig(backupDir: url.path)
+        cfg.backupDir = url.path
+        cfg.deviceName = existingLive?.name ?? (cfg.deviceName ?? url.lastPathComponent)
+        cfg.deviceClass = existingLive?.deviceClass ?? (cfg.deviceClass ?? (isAndroid ? "Android" : "iPhone"))
+        cfg.platform = existingLive?.platform ?? (cfg.platform ?? (isAndroid ? "android" : "ios"))
+        configs[udid] = cfg
+        saveConfigs()
+
+        if existingLive == nil {
+            let offlineDev = ConnectedDevice(
+                udid: udid,
+                deviceId: 0,
+                name: cfg.deviceName ?? url.lastPathComponent,
+                deviceClass: cfg.deviceClass ?? (isAndroid ? "Android" : "iPhone"),
+                connection: "offline",
+                platform: cfg.platform
+            )
+            devices.append(offlineDev)
+            let sess = DeviceSession(device: offlineDev, workerURL: workerURL)
+            sessions[udid] = sess
+            sess.scan(cfg: cfg)
+        } else if let sess = sessions[udid] {
+            sess.scan(cfg: cfg)
+        }
+        selectedDeviceId = udid
+        settingsDeviceId = udid
+        return udid
     }
 
     func saveConfigs() {

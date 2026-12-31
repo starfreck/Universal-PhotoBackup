@@ -243,9 +243,108 @@ public:
 
     Q_INVOKABLE void selectDevice(const QString& udid) {
         activeUdid_ = udid;
+        items_.clear();
+        filteredItems_.clear();
+        selectedItem_.clear();
         applyConfigFor(udid);
+        emit itemsChanged();
+        emit selectedItemChanged();
         emit settingsChanged();
         scan();
+    }
+
+    Q_INVOKABLE void addExistingBackupFolder(const QUrl& folderUrl) {
+        const QString dirPath = folderUrl.toLocalFile();
+        if (dirPath.isEmpty()) return;
+        QFile udidFile(QDir(dirPath).filePath(QStringLiteral(".iphone-backup/udid")));
+        if (!udidFile.open(QIODevice::ReadOnly)) {
+            importAlertText_ = QStringLiteral("Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Folder instead.");
+            emit statusChanged();
+            return;
+        }
+        const QString udid = QString::fromUtf8(udidFile.readAll()).trimmed();
+        if (udid.isEmpty() || udid.contains('/') || udid.contains('\\')) {
+            importAlertText_ = QStringLiteral("Invalid UDID inside .iphone-backup/udid.");
+            emit statusChanged();
+            return;
+        }
+
+        const bool isAnd = udid.startsWith(QStringLiteral("android:"));
+        QString devName = QDir(dirPath).dirName();
+        QString devClass = isAnd ? QStringLiteral("Android") : QStringLiteral("iPhone");
+        QString devPlatform = isAnd ? QStringLiteral("android") : QStringLiteral("ios");
+        bool livePresent = false;
+        for (const auto& v : devices_) {
+            const QVariantMap m = v.toMap();
+            if (m["udid"].toString() == udid) {
+                devName = m["name"].toString();
+                devClass = m["device_class"].toString();
+                devPlatform = m["platform"].toString();
+                livePresent = true;
+                break;
+            }
+        }
+
+        QJsonObject obj = configs_.value(udid).toObject();
+        obj["backup_dir"] = dirPath;
+        if (obj["device_name"].toString().isEmpty()) obj["device_name"] = devName;
+        if (obj["device_class"].toString().isEmpty()) obj["device_class"] = devClass;
+        if (obj["platform"].toString().isEmpty()) obj["platform"] = devPlatform;
+        configs_[udid] = obj;
+        QFile f(configPath());
+        if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(configs_).toJson());
+
+        if (!livePresent) {
+            QVariantMap m;
+            m["udid"] = udid;
+            m["device_id"] = 0;
+            m["name"] = obj["device_name"].toString();
+            m["device_class"] = obj["device_class"].toString();
+            m["platform"] = obj["platform"].toString();
+            m["connection"] = QStringLiteral("offline");
+            devices_.append(m);
+            emit devicesChanged();
+        }
+        selectDevice(udid);
+    }
+
+    Q_INVOKABLE void removeActiveBackupFolder() {
+        removeBackupFolder(activeUdid_);
+    }
+
+    Q_INVOKABLE void removeBackupFolder(const QString& udid) {
+        if (udid.isEmpty()) return;
+        configs_.remove(udid);
+        QFile f(configPath());
+        if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(configs_).toJson());
+
+        bool removedOffline = false;
+        for (qsizetype i = devices_.size() - 1; i >= 0; --i) {
+            const QVariantMap m = devices_[i].toMap();
+            if (m["udid"].toString() == udid && m["connection"].toString() == QStringLiteral("offline")) {
+                devices_.removeAt(i);
+                removedOffline = true;
+            }
+        }
+        if (removedOffline) emit devicesChanged();
+
+        if (activeUdid_ == udid) {
+            if (removedOffline) {
+                activeUdid_ = devices_.isEmpty() ? QString() : devices_.first().toMap()["udid"].toString();
+            }
+            items_.clear();
+            filteredItems_.clear();
+            selectedItem_.clear();
+            applyConfigFor(activeUdid_);
+            emit itemsChanged();
+            emit selectedItemChanged();
+            emit settingsChanged();
+            if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+                scan();
+            }
+        }
+        statusLine_ = QStringLiteral("Backup folder removed from list (files on disk untouched)");
+        emit statusChanged();
     }
 
     Q_INVOKABLE void selectItem(int filteredIndex) {

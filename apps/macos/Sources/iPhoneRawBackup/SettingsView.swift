@@ -4,6 +4,8 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var store: AppStore
 
+    @State private var confirmRemoveUdid: String?
+
     private var activeSettingsUdid: String? {
         store.settingsDeviceId ?? store.selectedDeviceId ?? store.devices.first?.udid
     }
@@ -21,6 +23,22 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 480)
         .containerBackground(.ultraThinMaterial, for: .window)
+        .alert("Remove Backup Folder from List?", isPresented: Binding(
+            get: { confirmRemoveUdid != nil },
+            set: { if !$0 { confirmRemoveUdid = nil } }
+        )) {
+            Button("Remove from List", role: .destructive) {
+                if let target = confirmRemoveUdid {
+                    store.removeBackupFolder(for: target)
+                    confirmRemoveUdid = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                confirmRemoveUdid = nil
+            }
+        } message: {
+            Text("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
+        }
     }
 
     @ViewBuilder
@@ -28,11 +46,16 @@ struct SettingsView: View {
         Form {
             if store.devices.isEmpty {
                 Section {
-                    ContentUnavailableView(
-                        "No Devices Connected",
-                        systemImage: "iphone.slash",
-                        description: Text("Plug in an iPhone, iPad, or Android phone over USB to configure its backup folder.")
-                    )
+                    ContentUnavailableView {
+                        Label("No Devices Connected", systemImage: "iphone.slash")
+                    } description: {
+                        Text("Plug in an iPhone, iPad, or Android phone over USB to configure its backup folder, or add an existing backup folder.")
+                    } actions: {
+                        Button("Add Backup Folder...") {
+                            store.addExistingBackupFolder()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 }
             } else {
                 Section {
@@ -57,6 +80,10 @@ struct SettingsView: View {
                                 if !cfg.backupDir.isEmpty {
                                     Button("Reveal") {
                                         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: cfg.backupDir)
+                                    }
+                                    .controlSize(.small)
+                                    Button("Remove...", role: .destructive) {
+                                        confirmRemoveUdid = dev.udid
                                     }
                                     .controlSize(.small)
                                 }

@@ -514,6 +514,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .selection_mode(gtk4::SelectionMode::Single)
         .css_classes(["navigation-sidebar"])
         .build();
+    let add_folder_btn = gtk4::Button::builder()
+        .icon_name("folder-new-symbolic")
+        .label("Add Backup Folder...")
+        .css_classes(["flat"])
+        .build();
     let settings_btn = gtk4::Button::builder()
         .icon_name("emblem-system-symbolic")
         .label("Settings")
@@ -527,6 +532,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .build();
     sidebar_box.append(&sidebar_scroll);
     sidebar_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    sidebar_box.append(&add_folder_btn);
     sidebar_box.append(&settings_btn);
 
     let sidebar_page = adw::NavigationPage::builder()
@@ -693,10 +699,16 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .child(&table_list)
         .build();
 
+    let empty_add_folder_btn = gtk4::Button::builder()
+        .label("Add Backup Folder...")
+        .halign(gtk4::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
     let empty_page = adw::StatusPage::builder()
         .icon_name("phone-symbolic")
         .title("No Device or Backup Selected")
         .description("Select a saved backup folder from the sidebar to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB.")
+        .child(&empty_add_folder_btn)
         .build();
 
     let no_folder_choose_btn = gtk4::Button::builder()
@@ -1534,12 +1546,29 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         });
     }
 
-    // Wire Settings dialog (all options matching macOS)
+    // Wire Settings dialog (all options matching macOS) + Add Backup Folder
     {
         let st = Rc::clone(&state);
         let win = window.clone();
+        let refresh = Rc::clone(&refresh_ui);
+        add_folder_btn.connect_clicked(move |_| {
+            prompt_add_existing_backup_folder(&win, Rc::clone(&st), Rc::clone(&refresh));
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        let refresh = Rc::clone(&refresh_ui);
+        empty_add_folder_btn.connect_clicked(move |_| {
+            prompt_add_existing_backup_folder(&win, Rc::clone(&st), Rc::clone(&refresh));
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        let refresh = Rc::clone(&refresh_ui);
         settings_btn.connect_clicked(move |_| {
-            open_settings_dialog(&win, Rc::clone(&st));
+            open_settings_dialog(&win, Rc::clone(&st), Rc::clone(&refresh));
         });
     }
 
@@ -1965,7 +1994,157 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     window.present();
 }
 
-fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppState>>) {
+fn prompt_add_existing_backup_folder(
+    win: &adw::ApplicationWindow,
+    state: Rc<RefCell<AppState>>,
+    refresh_ui: Rc<dyn Fn()>,
+) {
+    let dialog = gtk4::FileDialog::builder()
+        .title("Add Existing Backup Folder")
+        .build();
+    let win_cb = win.clone();
+    dialog.select_folder(Some(win), gtk4::gio::Cancellable::NONE, move |res| {
+        let Ok(file) = res else { return };
+        let Some(dir) = file.path() else { return };
+        let udid_file = dir.join(".iphone-backup/udid");
+        let raw_udid = match fs::read_to_string(&udid_file) {
+            Ok(s) => s,
+            Err(_) => {
+                let alert = adw::AlertDialog::builder()
+                    .heading("Not an Existing Backup Folder")
+                    .body("Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Backup Folder instead.")
+                    .default_response("ok")
+                    .close_response("ok")
+                    .build();
+                alert.add_response("ok", "OK");
+                alert.present(Some(&win_cb));
+                return;
+            }
+        };
+        let udid = raw_udid.trim().to_string();
+        if udid.is_empty() || udid.contains('/') || udid.contains('\\') {
+            let alert = adw::AlertDialog::builder()
+                .heading("Invalid Backup Index")
+                .body("Invalid UDID inside .iphone-backup/udid.")
+                .default_response("ok")
+                .close_response("ok")
+                .build();
+            alert.add_response("ok", "OK");
+            alert.present(Some(&win_cb));
+            return;
+        }
+        {
+            let mut st = state.borrow_mut();
+            let is_android = udid.starts_with("android:");
+            let live_dev = st.devices.iter().find(|d| d.udid == udid).cloned();
+            let folder_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Saved Backup")
+                .to_string();
+            let mut cfg = st
+                .configs
+                .get(&udid)
+                .cloned()
+                .unwrap_or_else(|| DeviceConfig::with_dir(dir.clone()));
+            cfg.backup_dir = dir.clone();
+            if cfg.device_name.is_none() {
+                cfg.device_name = Some(live_dev.as_ref().map(|d| d.name.clone()).unwrap_or(folder_name));
+            }
+            if cfg.device_class.is_none() {
+                cfg.device_class = Some(
+                    live_dev
+                        .as_ref()
+                        .map(|d| d.device_class.clone())
+                        .unwrap_or_else(|| if is_android { "Android" } else { "iPhone" }.into()),
+                );
+            }
+            if cfg.platform.is_none() {
+                cfg.platform = Some(
+                    live_dev
+                        .as_ref()
+                        .map(|d| d.platform.clone())
+                        .unwrap_or_else(|| if is_android { "android" } else { "ios" }.into()),
+                );
+            }
+            st.configs.insert(udid.clone(), cfg.clone());
+            save_configs(&st.configs);
+            if live_dev.is_none() {
+                let offline_dev = ConnectedDevice {
+                    udid: udid.clone(),
+                    device_id: 0,
+                    name: cfg.device_name.clone().unwrap_or_else(|| "Saved Backup".into()),
+                    device_class: cfg
+                        .device_class
+                        .clone()
+                        .unwrap_or_else(|| if is_android { "Android" } else { "iPhone" }.into()),
+                    connection: "offline".into(),
+                    platform: cfg
+                        .platform
+                        .clone()
+                        .unwrap_or_else(|| if is_android { "android" } else { "ios" }.into()),
+                };
+                st.devices.push(offline_dev.clone());
+                let mut s = DeviceSession::new(offline_dev, None);
+                s.scan(&cfg);
+                st.sessions.insert(udid.clone(), s);
+            } else if let Some(s) = st.sessions.get_mut(&udid) {
+                s.scan(&cfg);
+            }
+            st.selected_udid = Some(udid);
+        }
+        refresh_ui();
+    });
+}
+
+fn confirm_remove_backup_folder(
+    win: &adw::ApplicationWindow,
+    state: Rc<RefCell<AppState>>,
+    udid: String,
+    refresh_ui: Rc<dyn Fn()>,
+) {
+    let alert = adw::AlertDialog::builder()
+        .heading("Remove Backup Folder from List?")
+        .body("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    alert.add_response("cancel", "Cancel");
+    alert.add_response("remove", "Remove from List");
+    alert.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    alert.connect_response(None, move |_, resp| {
+        if resp != "remove" {
+            return;
+        }
+        {
+            let mut st = state.borrow_mut();
+            st.configs.remove(&udid);
+            save_configs(&st.configs);
+            let is_offline = st
+                .devices
+                .iter()
+                .find(|d| d.udid == udid)
+                .is_some_and(|d| d.connection.eq_ignore_ascii_case("offline"));
+            if is_offline {
+                st.devices.retain(|d| d.udid != udid);
+                st.sessions.remove(&udid);
+                if st.selected_udid.as_deref() == Some(udid.as_str()) {
+                    st.selected_udid = st.devices.first().map(|d| d.udid.clone());
+                }
+            } else if let Some(dev) = st.devices.iter().find(|d| d.udid == udid).cloned() {
+                st.sessions.insert(udid.clone(), DeviceSession::new(dev, None));
+            }
+        }
+        refresh_ui();
+    });
+    alert.present(Some(win));
+}
+
+fn open_settings_dialog(
+    parent: &adw::ApplicationWindow,
+    state: Rc<RefCell<AppState>>,
+    refresh_ui: Rc<dyn Fn()>,
+) {
     let dialog = adw::PreferencesDialog::builder()
         .title("Settings")
         .build();
@@ -2001,12 +2180,35 @@ fn open_settings_dialog(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppSt
             .title("Backup Destination")
             .build();
         let choose_btn = gtk4::Button::with_label("Choose...");
+        let remove_btn = gtk4::Button::builder()
+            .label("Remove...")
+            .css_classes(["destructive-action"])
+            .visible(!cfg.backup_dir.as_os_str().is_empty())
+            .build();
         let folder_row = adw::ActionRow::builder()
             .title("Locked Folder")
             .subtitle(cfg.backup_dir.to_string_lossy().as_ref())
             .build();
+        folder_row.add_suffix(&remove_btn);
         folder_row.add_suffix(&choose_btn);
         dest_group.add(&folder_row);
+
+        {
+            let st_rm = Rc::clone(&state);
+            let u_rm = udid.clone();
+            let parent_rm = parent.clone();
+            let ref_rm = Rc::clone(&refresh_ui);
+            let dlg_rm = dialog.clone();
+            remove_btn.connect_clicked(move |_| {
+                dlg_rm.close();
+                confirm_remove_backup_folder(
+                    &parent_rm,
+                    Rc::clone(&st_rm),
+                    u_rm.clone(),
+                    Rc::clone(&ref_rm),
+                );
+            });
+        }
 
         let st_pick = Rc::clone(&state);
         let u_pick = udid.clone();

@@ -346,7 +346,27 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (merged.Select(d => d.udid + ":" + d.connection).SequenceEqual(_devices.Select(d => d.udid + ":" + d.connection))) return;
+        ApplyDeviceListToNav(merged);
+        if (_activeUdid is not null && _worker is null)
+        {
+            _worker = new WorkerClient(_workerPath);
+            _worker.OnEvent += doc =>
+            {
+                var root = doc.RootElement.Clone();
+                var type = root.GetProperty("type").GetString();
+                DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
+            };
+            if (_backupDir is not null)
+            {
+                OnScanClick(this, new RoutedEventArgs());
+                if (_autoBackup && !IsOffline()) OnBackupClick(this, new RoutedEventArgs());
+            }
+        }
+    }
+
+    private void ApplyDeviceListToNav(List<ConnectedDevice> merged, bool forceRefresh = false)
+    {
+        if (!forceRefresh && merged.Select(d => d.udid + ":" + d.connection).SequenceEqual(_devices.Select(d => d.udid + ":" + d.connection))) return;
 
         var wasOffline = IsOffline();
         _devices = merged;
@@ -362,12 +382,22 @@ public sealed partial class MainWindow : Window
                 "offline" => $"{dev.name} (Offline)",
                 _ => dev.name
             };
-            NavView.MenuItems.Add(new NavigationViewItem
+            var navItem = new NavigationViewItem
             {
                 Content = label,
                 Icon = new FontIcon { Glyph = glyph },
                 Tag = dev.udid,
-            });
+            };
+            if (_configs.ContainsKey(dev.udid))
+            {
+                var removeMi = new MenuFlyoutItem { Text = "Remove Backup Folder from List" };
+                var targetUdid = dev.udid;
+                removeMi.Click += async (_, _) => await ConfirmAndRemoveBackupFolderAsync(targetUdid);
+                var fly = new MenuFlyout();
+                fly.Items.Add(removeMi);
+                navItem.ContextFlyout = fly;
+            }
+            NavView.MenuItems.Add(navItem);
         }
         if (_activeUdid is null && _devices.Count > 0)
         {
@@ -375,25 +405,10 @@ public sealed partial class MainWindow : Window
             Title = $"{_devices[0].name} - Universal PhotoBackup";
             ApplyConfig(_activeUdid);
         }
-        else if (_activeUdid is not null && wasOffline != IsOffline())
+        else if (_activeUdid is not null && !forceRefresh && wasOffline != IsOffline())
         {
             UpdateFolderGateUI();
             if (!IsOffline() && _backupDir is not null) OnScanClick(this, new RoutedEventArgs());
-        }
-        if (_activeUdid is not null && _worker is null)
-        {
-            _worker = new WorkerClient(_workerPath);
-            _worker.OnEvent += doc =>
-            {
-                var root = doc.RootElement.Clone();
-                var type = root.GetProperty("type").GetString();
-                DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
-            };
-            if (_backupDir is not null)
-            {
-                OnScanClick(this, new RoutedEventArgs());
-                if (_autoBackup && !IsOffline()) OnBackupClick(this, new RoutedEventArgs());
-            }
         }
     }
 
@@ -747,6 +762,7 @@ public sealed partial class MainWindow : Window
             EmptyTitle.Text = "No Device or Backup Selected";
             EmptyDesc.Text = "Select a saved backup folder from the left sidebar to import folders/.zip archives offline, or plug in an iPhone, iPad, or Android phone via USB.";
             EmptyActionBtn.Visibility = Visibility.Collapsed;
+            EmptyAddFolderBtn.Visibility = Visibility.Visible;
             return;
         }
         if (string.IsNullOrEmpty(_backupDir))
@@ -756,9 +772,11 @@ public sealed partial class MainWindow : Window
             EmptyTitle.Text = $"Choose Backup Folder for {ActiveDeviceName()}";
             EmptyDesc.Text = "Each device is locked to its own folder with a portable SQLite index and BLAKE3 deduplication.";
             EmptyActionBtn.Visibility = Visibility.Visible;
+            EmptyAddFolderBtn.Visibility = Visibility.Collapsed;
             return;
         }
         EmptyActionBtn.Visibility = Visibility.Collapsed;
+        EmptyAddFolderBtn.Visibility = Visibility.Collapsed;
         if (_filtered.Count > 0)
         {
             EmptyState.Visibility = Visibility.Collapsed;
@@ -990,7 +1008,21 @@ public sealed partial class MainWindow : Window
                 ? $"Dedup Saved: {_dedupSavedBytes / (1024.0 * 1024.0):F1} MB ({_dedupSavedCount} skipped) • Last Backup: {DateTimeOffset.FromUnixTimeSeconds(ts).LocalDateTime:g}"
                 : $"Dedup Saved: {_dedupSavedBytes / (1024.0 * 1024.0):F1} MB ({_dedupSavedCount} skipped)";
             var summaryText = new TextBlock { Text = summaryLine, Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style };
+            var folderRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             var folderBtn = new Button { Content = string.IsNullOrEmpty(_backupDir) ? "Choose Locked Folder..." : _backupDir };
+            folderRow.Children.Add(folderBtn);
+            bool removeRequested = false;
+            ContentDialog? activeDlg = null;
+            if (!string.IsNullOrEmpty(_backupDir) && _activeUdid is not null)
+            {
+                var removeBtn = new Button { Content = "Remove from List" };
+                removeBtn.Click += (_, _) =>
+                {
+                    removeRequested = true;
+                    activeDlg?.Hide();
+                };
+                folderRow.Children.Add(removeBtn);
+            }
             folderBtn.Click += async (_, _) =>
             {
                 if (_activeUdid is null) return;
@@ -1044,7 +1076,7 @@ public sealed partial class MainWindow : Window
             aboutRow.Children.Add(aboutText);
 
             var panel = new StackPanel { Spacing = 8 };
-            panel.Children.Add(folderBtn);
+            panel.Children.Add(folderRow);
             panel.Children.Add(autoSw);
             panel.Children.Add(vidSw);
             if (!IsActiveAndroid())
@@ -1062,7 +1094,13 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(aboutRow);
 
             var dlg = new ContentDialog { Title = "Settings", Content = new ScrollViewer { Content = panel, MaxHeight = 460 }, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
+            activeDlg = dlg;
             await dlg.ShowAsync();
+            if (removeRequested && _activeUdid is not null)
+            {
+                await ConfirmAndRemoveBackupFolderAsync(_activeUdid);
+                return;
+            }
             _autoBackup = autoSw.IsOn;
             _includeVideos = vidSw.IsOn;
             _includeAae = aaeSw.IsOn;
@@ -1232,6 +1270,136 @@ public sealed partial class MainWindow : Window
         var res = await confirm.ShowAsync();
         if (res == ContentDialogResult.None) return;
         StartImportPath(sourcePath, deleteSource: res == ContentDialogResult.Secondary);
+    }
+
+    private async void OnAddExistingFolderClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var folder = await picker.PickSingleFolderAsync();
+        if (folder is null) return;
+
+        var udidFile = Path.Combine(folder.Path, ".iphone-backup", "udid");
+        if (!File.Exists(udidFile))
+        {
+            StatusBanner.Severity = InfoBarSeverity.Error;
+            StatusBanner.Title = "Not an Existing Backup Folder";
+            StatusBanner.Message = "Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Backup Folder instead.";
+            StatusBanner.IsOpen = true;
+            return;
+        }
+        var udid = (await File.ReadAllTextAsync(udidFile)).Trim();
+        if (string.IsNullOrEmpty(udid) || udid.Contains('/') || udid.Contains('\\'))
+        {
+            StatusBanner.Severity = InfoBarSeverity.Error;
+            StatusBanner.Title = "Invalid Backup Index";
+            StatusBanner.Message = "Invalid UDID inside .iphone-backup/udid.";
+            StatusBanner.IsOpen = true;
+            return;
+        }
+
+        var live = _devices.FirstOrDefault(d => d.udid == udid);
+        var isAnd = udid.StartsWith("android:", StringComparison.Ordinal);
+        if (!_configs.TryGetValue(udid, out var cfg))
+        {
+            cfg = new DeviceConfigModel();
+        }
+        cfg.backup_dir = folder.Path;
+        cfg.device_name = live?.name ?? (string.IsNullOrEmpty(cfg.device_name) ? folder.Name : cfg.device_name);
+        cfg.device_class = live?.device_class ?? (string.IsNullOrEmpty(cfg.device_class) ? (isAnd ? "Android" : "iPhone") : cfg.device_class);
+        cfg.platform = live?.platform ?? (string.IsNullOrEmpty(cfg.platform) ? (isAnd ? "android" : "ios") : cfg.platform);
+        _configs[udid] = cfg;
+        try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
+
+        if (live is null)
+        {
+            var next = new List<ConnectedDevice>(_devices)
+            {
+                new ConnectedDevice
+                {
+                    udid = udid,
+                    device_id = 0,
+                    name = cfg.device_name!,
+                    device_class = cfg.device_class!,
+                    connection = "offline",
+                    platform = cfg.platform!,
+                }
+            };
+            ApplyDeviceListToNav(next, forceRefresh: true);
+        }
+
+        _activeUdid = udid;
+        Title = $"{cfg.device_name} - Universal PhotoBackup";
+        ApplyConfig(udid);
+        if (_worker is null)
+        {
+            _worker = new WorkerClient(_workerPath);
+            _worker.OnEvent += doc =>
+            {
+                var root = doc.RootElement.Clone();
+                var type = root.GetProperty("type").GetString();
+                DispatcherQueue.TryEnqueue(() => HandleWorkerEvent(type, root));
+            };
+        }
+        OnScanClick(this, new RoutedEventArgs());
+    }
+
+    private async Task ConfirmAndRemoveBackupFolderAsync(string udid)
+    {
+        var confirm = new ContentDialog
+        {
+            Title = "Remove Backup Folder from List?",
+            Content = "Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime with Add Backup Folder.",
+            PrimaryButtonText = "Remove from List",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = Content.XamlRoot,
+        };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+
+        _configs.Remove(udid);
+        try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
+
+        var dev = _devices.FirstOrDefault(d => d.udid == udid);
+        if (dev is not null && string.Equals(dev.connection, "offline", StringComparison.OrdinalIgnoreCase))
+        {
+            var next = _devices.Where(d => d.udid != udid).ToList();
+            if (_activeUdid == udid)
+            {
+                _activeUdid = next.FirstOrDefault()?.udid;
+                _items.Clear();
+                _filtered.Clear();
+                _selectedItem = null;
+                InspectorSplit.IsPaneOpen = false;
+                if (_activeUdid is not null)
+                {
+                    Title = $"{next[0].name} - Universal PhotoBackup";
+                    ApplyConfig(_activeUdid);
+                    OnScanClick(this, new RoutedEventArgs());
+                }
+                else
+                {
+                    Title = "Universal PhotoBackup";
+                    _backupDir = null;
+                    UpdateFolderGateUI();
+                }
+            }
+            ApplyDeviceListToNav(next, forceRefresh: true);
+        }
+        else if (_activeUdid == udid)
+        {
+            _backupDir = null;
+            _items.Clear();
+            _filtered.Clear();
+            _selectedItem = null;
+            InspectorSplit.IsPaneOpen = false;
+            UpdateFolderGateUI();
+        }
+        StatusBanner.Severity = InfoBarSeverity.Informational;
+        StatusBanner.Title = "Removed from List";
+        StatusBanner.Message = "Folder unlinked from UI. All files on disk remain untouched.";
+        StatusBanner.IsOpen = true;
     }
 
     private void StartImportPath(string sourcePath, bool deleteSource = false)

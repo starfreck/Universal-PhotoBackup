@@ -59,20 +59,40 @@ struct ContentView: View {
                                 }
                             }
                             .tag(dev.udid)
+                            .contextMenu {
+                                if store.configs[dev.udid] != nil {
+                                    Button("Remove Backup Folder from List", role: .destructive) {
+                                        store.pendingRemoveUdid = dev.udid
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 220)
             .safeAreaInset(edge: .bottom) {
-                SettingsLink {
-                    Label("Settings", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                VStack(spacing: 6) {
+                    Button {
+                        store.addExistingBackupFolder()
+                    } label: {
+                        Label("Add Backup Folder...", systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderless)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+
+                    SettingsLink {
+                        Label("Settings", systemImage: "gearshape")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderless)
+                    .glassEffect(.regular.interactive(), in: .capsule)
                 }
-                .buttonStyle(.borderless)
-                .glassEffect(.regular.interactive(), in: .capsule)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
             }
@@ -98,17 +118,38 @@ struct ContentView: View {
                     }
                 }
             } else {
-                ContentUnavailableView(
-                    "No Device or Backup Selected",
-                    systemImage: "iphone.and.ipad",
-                    description: Text("Select a saved backup folder from the sidebar to import folders/.zip archives offline, or plug in an iPhone, iPad, or Android phone via USB.")
-                )
+                ContentUnavailableView {
+                    Label("No Device or Backup Selected", systemImage: "iphone.and.ipad")
+                } description: {
+                    Text("Select a saved backup folder from the sidebar to import folders/.zip archives offline, or plug in an iPhone, iPad, or Android phone via USB.")
+                } actions: {
+                    Button("Add Backup Folder...") {
+                        store.addExistingBackupFolder()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             }
         }
         .onAppear {
             if CommandLine.arguments.contains("--open-settings") {
                 openSettings()
             }
+        }
+        .alert("Remove Backup Folder from List?", isPresented: Binding(
+            get: { store.pendingRemoveUdid != nil },
+            set: { if !$0 { store.pendingRemoveUdid = nil } }
+        )) {
+            Button("Remove from List", role: .destructive) {
+                if let target = store.pendingRemoveUdid {
+                    store.removeBackupFolder(for: target)
+                    store.pendingRemoveUdid = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                store.pendingRemoveUdid = nil
+            }
+        } message: {
+            Text("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
         }
         .alert("Folder Lock Error", isPresented: Binding(
             get: { store.alertMessage != nil },

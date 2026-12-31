@@ -29,6 +29,11 @@ Kirigami.ApplicationWindow {
         isMenu: false
         actions: [
             Kirigami.Action {
+                text: "Add Backup Folder..."
+                icon.name: "folder-add"
+                onTriggered: addExistingFolderDialog.open()
+            },
+            Kirigami.Action {
                 text: "Settings"
                 icon.name: "configure"
                 onTriggered: settingsSheet.open()
@@ -186,6 +191,12 @@ Kirigami.ApplicationWindow {
                     : (bridge.isVerifying ? "Checking local backup files against index.db."
                     : (bridge.isRunning ? "Originals are being transferred and hashed with BLAKE3."
                     : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB and click Scan."))
+                helpfulAction: Kirigami.Action {
+                    visible: bridge.devices.length === 0
+                    text: "Add Backup Folder..."
+                    icon.name: "folder-add"
+                    onTriggered: addExistingFolderDialog.open()
+                }
             }
 
             GridView {
@@ -302,6 +313,11 @@ Kirigami.ApplicationWindow {
                 Controls.Label { text: bridge.backupDir.length ? bridge.backupDir : "Not selected" }
                 Controls.Button { text: "Choose..."; onClicked: folderDialog.open() }
                 Controls.Button { text: "Reveal"; visible: bridge.backupDir.length > 0; onClicked: bridge.revealBackupDir() }
+                Controls.Button {
+                    text: "Remove..."
+                    visible: bridge.backupDir.length > 0
+                    onClicked: removeFolderDialog.open()
+                }
             }
             Controls.Switch { Kirigami.FormData.label: "Auto-Backup on Connect:"; checked: bridge.autoBackup; onToggled: bridge.autoBackup = checked }
             Controls.Switch { Kirigami.FormData.label: "Include Videos:"; checked: bridge.includeVideos; onToggled: bridge.includeVideos = checked }
@@ -347,6 +363,28 @@ Kirigami.ApplicationWindow {
                     Controls.Label { text: "Version 0.1.3 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
                 }
             }
+        }
+    }
+
+    FolderDialog {
+        id: addExistingFolderDialog
+        onAccepted: bridge.addExistingBackupFolder(selectedFolder)
+    }
+
+    Controls.Dialog {
+        id: removeFolderDialog
+        title: "Remove Backup Folder from List?"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        modal: true
+        anchors.centerIn: parent
+        Controls.Label {
+            Layout.maximumWidth: 360
+            text: "Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime."
+            wrapMode: Text.WordWrap
+        }
+        onAccepted: {
+            settingsSheet.close()
+            bridge.removeActiveBackupFolder()
         }
     }
 
