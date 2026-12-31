@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QHash>
 #include <QJsonArray>
@@ -27,6 +28,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(QVariantMap selectedItem READ selectedItem NOTIFY selectedItemChanged)
     Q_PROPERTY(QString statusLine READ statusLine NOTIFY statusChanged)
     Q_PROPERTY(QString summaryLine READ summaryLine NOTIFY statusChanged)
+    Q_PROPERTY(QString importAlertText READ importAlertText WRITE setImportAlertText NOTIFY statusChanged)
     Q_PROPERTY(int failedCount READ failedCount NOTIFY itemsChanged)
     Q_PROPERTY(int backedUpCount READ backedUpCount NOTIFY itemsChanged)
     Q_PROPERTY(bool isRunning READ isRunning NOTIFY runningChanged)
@@ -85,6 +87,8 @@ public:
     QVariantMap selectedItem() const { return selectedItem_; }
     QString statusLine() const { return statusLine_; }
     QString summaryLine() const { return summaryLine_; }
+    QString importAlertText() const { return importAlertText_; }
+    void setImportAlertText(const QString& t) { importAlertText_ = t; emit statusChanged(); }
     int failedCount() const {
         int c = 0;
         for (const auto& v : items_) {
@@ -358,11 +362,15 @@ public:
         isImporting_ = true;
         isCancelling_ = false;
         isPaused_ = false;
-        progressValue_ = 0.0;
+        progressValue_ = 0.01;
+        importAlertText_.clear();
+        const QString localPath = folderUrl.toLocalFile();
+        statusLine_ = QString("Scanning %1...").arg(QFileInfo(localPath).fileName());
         transferTimer_.restart();
         emit runningChanged();
         emit progressChanged();
-        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", folderUrl.toLocalFile()}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}, {"delete_source", deleteSource}});
+        emit statusChanged();
+        send({{"type", "import_folder"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_dir", localPath}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}, {"date_prefix", datePrefix_}, {"organize_by_month", organizeByMonth_}, {"delete_source", deleteSource}});
     }
 
     Q_INVOKABLE void deleteSelected() {
@@ -551,17 +559,30 @@ private:
         } else if (type == "thumbnail_ready") {
             thumbs_.insert(ev["remote_path"].toString(), ev["thumb_path"].toString());
             rebuildFiltered();
+        } else if (type == "stage_progress") {
+            if (isCancelling_) return;
+            const QString detail = ev["detail"].toString();
+            if (ev.contains("progress") && ev["progress"].isDouble()) {
+                progressValue_ = qMax(progressValue_, qMin(1.0, ev["progress"].toDouble()));
+            }
+            if (!detail.isEmpty()) statusLine_ = detail;
+            emit progressChanged();
+            emit statusChanged();
         } else if (type == "file_progress") {
             if (isCancelling_) return;
             const double written = ev["bytes_written"].toDouble();
             const double total = ev["total_bytes"].toDouble();
             const QString dn = ev["dest_name"].toString();
+            const QString rp = ev["remote_path"].toString();
             if (isVerifying_ && total > 0) {
                 progressValue_ = qMin(1.0, written / total);
                 statusLine_ = QString("Verifying %1...").arg(dn);
             } else if (isImporting_ && total > 0) {
-                progressValue_ = qMin(1.0, written / total);
-                statusLine_ = QString("Importing %1...").arg(dn);
+                progressValue_ = qMax(progressValue_, qMin(1.0, written / total));
+                const QString verb = rp.startsWith(QStringLiteral("imported-zip://"))
+                    ? QStringLiteral("Unzipping")
+                    : QStringLiteral("Importing");
+                statusLine_ = QString("%1 %2...").arg(verb, dn);
             } else {
                 const double done = completedBytes_ + written;
                 if (totalPendingBytes_ > 0) {
@@ -647,10 +668,21 @@ private:
                 if (type == "import_complete") {
                     const int imp = ev["imported_count"].toInt(0);
                     const int dup = ev["deduped_count"].toInt(0);
+                    const int fail = ev["failed_count"].toInt(0);
                     const int del = ev["deleted_source_count"].toInt(0);
-                    statusLine_ = del > 0
-                        ? QString("Imported %1 files (%2 duplicates skipped, %3 deleted from source)").arg(imp).arg(dup).arg(del)
-                        : QString("Imported %1 files (%2 duplicates skipped)").arg(imp).arg(dup);
+                    statusLine_ = QString("Imported %1 files (%2 duplicates skipped, %3 failed, %4 deleted from source)")
+                        .arg(imp).arg(dup).arg(fail).arg(del);
+                    const QJsonArray errArr = ev["errors"].toArray();
+                    if (fail > 0 || !errArr.isEmpty()) {
+                        QStringList lines;
+                        for (int i = 0; i < errArr.size() && i < 6; ++i) {
+                            lines.append(errArr[i].toString());
+                        }
+                        if (errArr.size() > 6) lines.append(QString("...and %1 more.").arg(errArr.size() - 6));
+                        importAlertText_ = lines.isEmpty()
+                            ? QString("%1 file(s) failed during import.").arg(fail)
+                            : lines.join("\n");
+                    }
                 } else {
                     statusLine_ = QString("Finished: %1").arg(type);
                 }
@@ -669,11 +701,17 @@ private:
             rebuildFiltered();
             scan();
         } else if (type == "error") {
-            isRunning_ = false;
-            isVerifying_ = false;
-            statusLine_ = ev["message"].toString();
-            emit runningChanged();
-            emit statusChanged();
+            const QString msg = ev["message"].toString();
+            if (isImporting_) {
+                statusLine_ = QString("Warning: %1").arg(msg);
+                emit statusChanged();
+            } else {
+                isRunning_ = false;
+                isVerifying_ = false;
+                statusLine_ = msg;
+                emit runningChanged();
+                emit statusChanged();
+            }
         }
     }
 
@@ -691,6 +729,7 @@ private:
     QString backupDir_;
     QString statusLine_{"Ready"};
     QString summaryLine_;
+    QString importAlertText_;
     QString filterMode_{"all"};
     QString searchText_;
     QSet<QString> lastRunFailedPaths_;

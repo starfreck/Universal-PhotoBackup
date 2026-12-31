@@ -316,9 +316,13 @@ impl DeviceSession {
         self.is_importing = true;
         self.is_cancelling = false;
         self.is_paused = false;
-        self.progress_fraction = 0.0;
+        self.progress_fraction = 0.01;
         self.transfer_started_at = Some(std::time::Instant::now());
-        self.status_line = format!("Importing from {}...", source_dir.display());
+        let label = source_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("source");
+        self.status_line = format!("Scanning {label}...");
         if let Some(w) = &mut self.worker {
             w.send(&WorkerCommand::ImportFolder {
                 udid: self.device.udid.clone(),
@@ -938,7 +942,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             status_label.set_text(&sess.status_line);
             progress_bar.set_visible(sess.is_running);
             progress_bar.set_fraction(sess.progress_fraction);
-            progress_bar.set_text(Some(&format!("{}%", (sess.progress_fraction * 100.0).round() as i32)));
+            let pct_num = (sess.progress_fraction * 100.0).round() as i32;
+            progress_bar.set_text(Some(&if sess.is_importing || sess.is_verifying {
+                format!("{} ({pct_num}%)", sess.status_line)
+            } else {
+                format!("{pct_num}%")
+            }));
             backup_btn.set_label(if sess.is_cancelling {
                 "Pausing..."
             } else if sess.is_running {
@@ -1187,6 +1196,40 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
         });
     }
+    fn confirm_import_source(
+        win: &adw::ApplicationWindow,
+        state: Rc<RefCell<AppState>>,
+        src: PathBuf,
+    ) {
+        let alert = adw::AlertDialog::builder()
+            .heading("Keep or delete imported source after verification?")
+            .body("If you choose Delete Verified Originals, loose media files are deleted after BLAKE3 verification, and each .zip archive is deleted only if 100% of its media passes with 0 failures and no non-media files inside.")
+            .default_response("keep")
+            .close_response("cancel")
+            .build();
+        alert.add_response("cancel", "Cancel");
+        alert.add_response("keep", "Keep Source Files");
+        alert.add_response("delete", "Delete Verified Originals");
+        alert.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+        alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        alert.connect_response(None, move |_, resp| {
+            let delete_source = match resp {
+                "keep" => false,
+                "delete" => true,
+                _ => return,
+            };
+            let mut st = state.borrow_mut();
+            let udid = st.selected_udid.clone();
+            if let Some(udid) = udid
+                && let Some(cfg) = st.configs.get(&udid).cloned()
+                && let Some(sess) = st.sessions.get_mut(&udid)
+            {
+                sess.import_folder(src.clone(), &cfg, delete_source);
+            }
+        });
+        alert.present(Some(win));
+    }
+
     {
         let st = Rc::clone(&state);
         let win = window.clone();
@@ -1202,34 +1245,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 if let Ok(file) = res
                     && let Some(src) = file.path()
                 {
-                    let alert = adw::AlertDialog::builder()
-                        .heading("Keep or delete imported photos from source?")
-                        .body("If you choose Delete Verified Originals, loose media files are removed from the source folder only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept.")
-                        .default_response("keep")
-                        .close_response("cancel")
-                        .build();
-                    alert.add_response("cancel", "Cancel");
-                    alert.add_response("keep", "Keep Source Files");
-                    alert.add_response("delete", "Delete Verified Originals");
-                    alert.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
-                    alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-                    let st_resp = Rc::clone(&st_cb);
-                    alert.connect_response(None, move |_, resp| {
-                        let delete_source = match resp {
-                            "keep" => false,
-                            "delete" => true,
-                            _ => return,
-                        };
-                        let mut st = st_resp.borrow_mut();
-                        let udid = st.selected_udid.clone();
-                        if let Some(udid) = udid
-                            && let Some(cfg) = st.configs.get(&udid).cloned()
-                            && let Some(sess) = st.sessions.get_mut(&udid)
-                        {
-                            sess.import_folder(src.clone(), &cfg, delete_source);
-                        }
-                    });
-                    alert.present(Some(&win_dlg));
+                    confirm_import_source(&win_dlg, Rc::clone(&st_cb), src);
                 }
             });
         });
@@ -1250,18 +1266,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 .filters(&filters)
                 .build();
             let st_cb = Rc::clone(&st);
+            let win_dlg = win.clone();
             dialog.open(Some(&win), gtk4::gio::Cancellable::NONE, move |res| {
                 if let Ok(file) = res
                     && let Some(src) = file.path()
                 {
-                    let mut st = st_cb.borrow_mut();
-                    let udid = st.selected_udid.clone();
-                    if let Some(udid) = udid
-                        && let Some(cfg) = st.configs.get(&udid).cloned()
-                        && let Some(sess) = st.sessions.get_mut(&udid)
-                    {
-                        sess.import_folder(src, &cfg, false);
-                    }
+                    confirm_import_source(&win_dlg, Rc::clone(&st_cb), src);
                 }
             });
         });
@@ -1551,8 +1561,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     }
 
     let ref_tick = Rc::clone(&refresh_ui);
+    let win_tick = window.clone();
     glib::timeout_add_local(Duration::from_millis(120), move || {
         let mut changed = false;
+        let mut pending_import_alert: Option<(String, String)> = None;
         {
             let mut st = state.borrow_mut();
             allow_wifi_flag.store(st.allow_wifi, std::sync::atomic::Ordering::Relaxed);
@@ -1679,7 +1691,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 "{total_files} items • {backed_up_files} on phone • {archived_files} on disk only • {pending_files} pending{free_str}"
                             );
                         }
+                        WorkerEvent::StageProgress {
+                            detail, progress, ..
+                        } => {
+                            if sess.is_cancelling {
+                                continue;
+                            }
+                            if let Some(p) = progress {
+                                sess.progress_fraction = sess.progress_fraction.max(p.min(1.0));
+                            }
+                            if !detail.is_empty() {
+                                sess.status_line = detail;
+                            }
+                        }
                         WorkerEvent::FileProgress {
+                            remote_path,
                             dest_name,
                             bytes_written,
                             total_bytes,
@@ -1692,8 +1718,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
                                 sess.status_line = format!("Verifying {dest_name} ({bytes_written}/{total_bytes})...");
                             } else if sess.is_importing && total_bytes > 0 {
-                                sess.progress_fraction = (bytes_written as f64 / total_bytes as f64).min(1.0);
-                                sess.status_line = format!("Importing {dest_name}...");
+                                sess.progress_fraction = sess
+                                    .progress_fraction
+                                    .max((bytes_written as f64 / total_bytes as f64).min(1.0));
+                                let verb = if remote_path.starts_with("imported-zip://") {
+                                    "Unzipping"
+                                } else {
+                                    "Importing"
+                                };
+                                sess.status_line = format!("{verb} {dest_name}...");
                             } else {
                                 let done = sess.completed_bytes + bytes_written;
                                 if sess.total_pending_bytes > 0 {
@@ -1825,7 +1858,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         WorkerEvent::ImportComplete {
                             imported_count,
                             deduped_count,
+                            failed_count,
                             deleted_source_count,
+                            errors,
                             cancelled,
                             ..
                         } => {
@@ -1844,30 +1879,57 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 };
                             } else {
                                 sess.progress_fraction = 1.0;
-                                sess.status_line = if deleted_source_count > 0 {
-                                    format!(
-                                        "Imported {imported_count} files ({deduped_count} duplicates skipped, {deleted_source_count} deleted from source)"
-                                    )
+                                sess.status_line = format!(
+                                    "Imported {imported_count} files ({deduped_count} duplicates skipped, {failed_count} failed, {deleted_source_count} deleted from source)"
+                                );
+                            }
+                            if failed_count > 0 || !errors.is_empty() {
+                                let title = if failed_count > 0 {
+                                    format!("Import Completed with {failed_count} Failure(s)")
                                 } else {
-                                    format!(
-                                        "Imported {imported_count} files ({deduped_count} duplicates skipped)"
-                                    )
+                                    "Import Notice".to_string()
                                 };
+                                let body = if errors.is_empty() {
+                                    format!("{failed_count} file(s) failed during import. Source files for failed items were kept.")
+                                } else {
+                                    let shown: Vec<_> = errors.iter().take(8).cloned().collect();
+                                    let extra = if errors.len() > 8 {
+                                        format!("\n...and {} more.", errors.len() - 8)
+                                    } else {
+                                        String::new()
+                                    };
+                                    format!("{}{extra}", shown.join("\n"))
+                                };
+                                pending_import_alert = Some((title, body));
                             }
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);
                             }
                         }
                         WorkerEvent::Error { message, .. } => {
-                            sess.is_running = false;
-                            sess.is_cancelling = false;
-                            sess.is_importing = false;
-                            sess.status_line = format!("Error: {message}");
+                            if sess.is_importing {
+                                sess.status_line = format!("Warning: {message}");
+                            } else {
+                                sess.is_running = false;
+                                sess.is_cancelling = false;
+                                sess.is_importing = false;
+                                sess.status_line = format!("Error: {message}");
+                            }
                         }
                         _ => {}
                     }
                 }
             }
+        }
+        if let Some((title, body)) = pending_import_alert {
+            let alert = adw::AlertDialog::builder()
+                .heading(&title)
+                .body(&body)
+                .default_response("ok")
+                .close_response("ok")
+                .build();
+            alert.add_response("ok", "OK");
+            alert.present(Some(&win_tick));
         }
         if changed {
             ref_tick();

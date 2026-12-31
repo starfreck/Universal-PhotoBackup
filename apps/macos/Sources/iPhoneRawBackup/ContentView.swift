@@ -343,17 +343,26 @@ struct DeviceDetailView: View {
 
                 if session.isRunning {
                     HStack(spacing: 10) {
-                        ProgressView(value: session.progressValue)
-                            .tint(.accentColor)
+                        ProgressView()
+                            .controlSize(.small)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(session.activityDetail.isEmpty ? session.statusLine : session.activityDetail)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            ProgressView(value: session.progressValue)
+                                .tint(.accentColor)
+                        }
                         Text("\(Int((session.progressValue * 100).rounded()))%")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.primary)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.90), in: .capsule)
-                    .background(.thickMaterial, in: .capsule)
-                    .overlay(Capsule().stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
                     .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
                 }
             }
@@ -387,6 +396,17 @@ struct DeviceDetailView: View {
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
         .searchable(text: $session.searchText, prompt: "Search photos & videos")
+        .alert(session.importAlertTitle ?? "Import Notice", isPresented: Binding(
+            get: { session.importAlertMessage != nil },
+            set: { if !$0 { session.importAlertMessage = nil; session.importAlertTitle = nil } }
+        )) {
+            Button("OK", role: .cancel) {
+                session.importAlertMessage = nil
+                session.importAlertTitle = nil
+            }
+        } message: {
+            Text(session.importAlertMessage ?? "")
+        }
         .onKeyPress(.space) {
             if let item = session.selectedItem {
                 previewItem(item)
@@ -402,23 +422,17 @@ struct DeviceDetailView: View {
                     panel.canChooseDirectories = true
                     panel.allowedContentTypes = [.zip, .folder]
                     if panel.runModal() == .OK, let url = panel.url {
-                        var isDir: ObjCBool = false
-                        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                        if isDir.boolValue {
-                            let alert = NSAlert()
-                            alert.messageText = "Keep or delete imported photos from source?"
-                            alert.informativeText = "If you choose Delete Verified Originals, loose media files are removed from \"\(url.lastPathComponent)\" only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept."
-                            alert.addButton(withTitle: "Keep Source Files")
-                            alert.addButton(withTitle: "Delete Verified Originals")
-                            alert.addButton(withTitle: "Cancel")
-                            let resp = alert.runModal()
-                            if resp == .alertFirstButtonReturn {
-                                session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: false)
-                            } else if resp == .alertSecondButtonReturn {
-                                session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: true)
-                            }
-                        } else {
+                        let alert = NSAlert()
+                        alert.messageText = "Keep or delete imported source after verification?"
+                        alert.informativeText = "If you choose Delete Verified Originals, loose media files are deleted after BLAKE3 verification, and each .zip archive is deleted only if 100% of its media passes with 0 failures and no non-media files inside."
+                        alert.addButton(withTitle: "Keep Source Files")
+                        alert.addButton(withTitle: "Delete Verified Originals")
+                        alert.addButton(withTitle: "Cancel")
+                        let resp = alert.runModal()
+                        if resp == .alertFirstButtonReturn {
                             session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: false)
+                        } else if resp == .alertSecondButtonReturn {
+                            session.importFolder(sourceDir: url.path, cfg: cfg, deleteSource: true)
                         }
                     }
                 }

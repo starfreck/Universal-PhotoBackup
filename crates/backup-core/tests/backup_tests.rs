@@ -792,8 +792,8 @@ async fn import_folder_delete_source_after_blake3_verification() {
     assert!(txt_src.exists());
     assert!(zip_src.exists());
 
-    // Now with delete_source = true, verified loose media duplicates are deleted,
-    // while notes.txt and archive.zip remain untouched.
+    // Now with delete_source = true, verified loose media files and clean-only archive.zip are deleted,
+    // while non-media notes.txt remains untouched.
     let (imp2, dup2, fail2, del2) = import_existing_backup_with_delete(
         udid,
         backup.path(),
@@ -807,11 +807,149 @@ async fn import_folder_delete_source_after_blake3_verification() {
     )
     .await
     .unwrap();
-    assert_eq!((imp2, dup2, fail2, del2), (0, 3, 0, 2));
+    assert_eq!((imp2, dup2, fail2, del2), (0, 3, 0, 3));
     assert!(!dup_src.exists());
     assert!(!new_src.exists());
+    assert!(!zip_src.exists());
     assert!(txt_src.exists());
-    assert!(zip_src.exists());
     assert!(backup.path().join("NEW_PHOTO.JPG").exists());
     assert!(backup.path().join("ZIP_IMG.JPG").exists());
+}
+
+#[tokio::test]
+async fn import_zip_delete_only_when_100_percent_verified_and_keeps_on_failure() {
+    use backup_core::sync::import_existing_backup_with_report;
+    use std::io::Write;
+
+    let backup = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let udid = "00008140-ZIPDEL0001";
+
+    // 1. Clean archive (only supported media) -> deleted after BLAKE3 verification.
+    let clean_zip = src_dir.path().join("clean_only.zip");
+    {
+        let f = fs::File::create(&clean_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("DCIM/CLEAN_1.JPG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"clean-photo-1").unwrap();
+        zw.finish().unwrap();
+    }
+    let clean_report = import_existing_backup_with_report(
+        udid,
+        backup.path(),
+        &clean_zip,
+        MediaFilter::default(),
+        false,
+        false,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_report.imported_count, 1);
+    assert_eq!(clean_report.failed_count, 0);
+    assert_eq!(clean_report.deleted_source_count, 1);
+    assert!(clean_report.errors.is_empty());
+    assert!(!clean_zip.exists());
+    assert!(backup.path().join("CLEAN_1.JPG").exists());
+
+    // 2. Archive containing a non-media file -> imports photo, keeps .zip with clear reason.
+    let mixed_zip = src_dir.path().join("mixed_notes.zip");
+    {
+        let f = fs::File::create(&mixed_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("MIXED_1.JPG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"mixed-photo-1").unwrap();
+        zw.start_file("notes.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"keep archive").unwrap();
+        zw.finish().unwrap();
+    }
+    let mixed_report = import_existing_backup_with_report(
+        udid,
+        backup.path(),
+        &mixed_zip,
+        MediaFilter::default(),
+        false,
+        false,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(mixed_report.imported_count, 1);
+    assert_eq!(mixed_report.failed_count, 0);
+    assert_eq!(mixed_report.deleted_source_count, 0);
+    assert!(mixed_zip.exists());
+    assert!(
+        mixed_report
+            .errors
+            .iter()
+            .any(|e| e.contains("non-media") && e.contains("mixed_notes.zip"))
+    );
+
+    // 3. Archive with 1 valid photo and 1 corrupted entry -> imports good photo, keeps whole .zip with error.
+    let bad_zip = src_dir.path().join("partial_corrupt.zip");
+    {
+        let f = fs::File::create(&bad_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("GOOD_IN_BAD.JPG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"good-bytes-payload").unwrap();
+        zw.start_file("BROKEN_PAYLOAD.JPG", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"AAAA-WILL-CORRUPT-THIS-ENTRY-WITH-UNIQUE-MARKER-ZZZZ")
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    // Corrupt stored/deflated bytes of the second file by overwriting near the marker or CRC/central dir?
+    // Store uncompressed (`Stored`) so overwriting the exact bytes corrupts CRC32 cleanly!
+    {
+        let f = fs::File::create(&bad_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file("GOOD_IN_BAD.JPG", opts).unwrap();
+        zw.write_all(b"good-bytes-payload").unwrap();
+        zw.start_file("BROKEN_PAYLOAD.JPG", opts).unwrap();
+        zw.write_all(b"CORRUPT_TARGET_UNIQUE_MARKER_12345").unwrap();
+        zw.finish().unwrap();
+    }
+    let mut raw = fs::read(&bad_zip).unwrap();
+    let needle = b"CORRUPT_TARGET_UNIQUE_MARKER_12345";
+    let pos = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("marker present");
+    raw[pos] ^= 0xFF;
+    fs::write(&bad_zip, &raw).unwrap();
+
+    let bad_report = import_existing_backup_with_report(
+        udid,
+        backup.path(),
+        &bad_zip,
+        MediaFilter::default(),
+        false,
+        false,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_report.imported_count, 1);
+    assert_eq!(bad_report.failed_count, 1);
+    assert_eq!(bad_report.deleted_source_count, 0);
+    assert!(bad_zip.exists());
+    assert!(backup.path().join("GOOD_IN_BAD.JPG").exists());
+    assert!(
+        bad_report
+            .errors
+            .iter()
+            .any(|e| e.contains("failed to import") && e.contains("partial_corrupt.zip"))
+    );
 }

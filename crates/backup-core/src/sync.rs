@@ -1261,8 +1261,24 @@ where
     Ok((imported, deduped, failed))
 }
 
-/// Imports manually backed-up photos and `.zip` archives, optionally deleting verified loose source files.
-/// `.zip` archives and non-media files are never deleted.
+/// Summary returned by `import_existing_backup_with_report`.
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub imported_count: usize,
+    pub deduped_count: usize,
+    pub failed_count: usize,
+    pub deleted_source_count: usize,
+    pub errors: Vec<String>,
+}
+
+fn verify_dest_blake3(dest_path: &Path, expected_hash: &str) -> Result<bool, std::io::Error> {
+    let mut f = std::fs::File::open(dest_path)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut f)?;
+    Ok(hasher.finalize().to_hex().as_str() == expected_hash)
+}
+
+/// Imports manually backed-up photos and `.zip` archives, optionally deleting verified loose source files and clean `.zip` archives.
 #[allow(clippy::too_many_arguments)]
 pub async fn import_existing_backup_with_delete<E>(
     udid: &str,
@@ -1273,14 +1289,53 @@ pub async fn import_existing_backup_with_delete<E>(
     organize_by_month: bool,
     delete_source: bool,
     cancel: Arc<AtomicBool>,
-    mut emit: E,
+    emit: E,
 ) -> Result<(usize, usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    let report = import_existing_backup_with_report(
+        udid,
+        backup_dir,
+        source_dir,
+        filter,
+        date_prefix,
+        organize_by_month,
+        delete_source,
+        cancel,
+        emit,
+    )
+    .await?;
+    Ok((
+        report.imported_count,
+        report.deduped_count,
+        report.failed_count,
+        report.deleted_source_count,
+    ))
+}
+
+/// Imports manually backed-up photos and `.zip` archives, returning detailed counts and clear error reasons.
+/// Loose source files are deleted only after `index.db` commit and destination BLAKE3 re-verification.
+/// A `.zip` archive is deleted only when `delete_source` is true, 0 entries failed, 0 non-media/filtered files exist inside,
+/// import was not cancelled, and every extracted/deduped entry passes destination BLAKE3 verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn import_existing_backup_with_report<E>(
+    udid: &str,
+    backup_dir: &Path,
+    source_dir: &Path,
+    filter: MediaFilter,
+    date_prefix: bool,
+    organize_by_month: bool,
+    delete_source: bool,
+    cancel: Arc<AtomicBool>,
+    mut emit: E,
+) -> Result<ImportReport, BackupError>
 where
     E: FnMut(WorkerEvent),
 {
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     if source_dir == backup_dir {
-        return Ok((0, 0, 0, 0));
+        return Ok(ImportReport::default());
     }
     let mut index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
@@ -1295,20 +1350,42 @@ where
     let mut dedup_bytes = 0u64;
     let mut failed_count = 0usize;
     let mut deleted_source_count = 0usize;
+    let mut import_errors: Vec<String> = Vec::new();
     let mut pending_batch = Vec::with_capacity(DB_COMMIT_BATCH_SIZE);
     let mut verified_deletes: Vec<(PathBuf, PathBuf, String)> = Vec::new();
 
-    // Direct .zip file import (archive files are always preserved for safety).
+    let source_label = source_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source".to_string());
+    emit(WorkerEvent::StageProgress {
+        udid: udid.to_string(),
+        stage: "Scanning".to_string(),
+        detail: format!("Scanning {source_label}..."),
+        progress: Some(0.01),
+    });
+
+    // Direct .zip file import.
     if source_dir.is_file() {
         let is_zip = source_dir
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
         if !is_zip {
-            return Ok((0, 0, 0, 0));
+            let msg = format!("Skipped '{}': only folders and .zip archives can be imported.", source_label);
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: msg.clone(),
+            });
+            import_errors.push(msg);
+            return Ok(ImportReport {
+                failed_count: 1,
+                errors: import_errors,
+                ..ImportReport::default()
+            });
         }
         let mut dummy_processed = 0u64;
-        import_zip_archive(
+        if let Err(err) = import_zip_archive(
             source_dir,
             udid,
             backup_dir,
@@ -1316,6 +1393,7 @@ where
             filter,
             date_prefix,
             organize_by_month,
+            delete_source,
             0,
             &mut dummy_processed,
             &cancel,
@@ -1326,13 +1404,29 @@ where
             &mut deduped_count,
             &mut dedup_bytes,
             &mut failed_count,
+            &mut deleted_source_count,
+            &mut import_errors,
             &mut emit,
-        )?;
+        ) {
+            failed_count += 1;
+            let msg = format!("Failed to import {source_label}: {err}");
+            emit(WorkerEvent::Error {
+                udid: udid.to_string(),
+                message: msg.clone(),
+            });
+            import_errors.push(msg);
+        }
         if !pending_batch.is_empty() {
             index.insert_batch(&pending_batch)?;
         }
         index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
-        return Ok((imported_count, deduped_count, failed_count, 0));
+        return Ok(ImportReport {
+            imported_count,
+            deduped_count,
+            failed_count,
+            deleted_source_count,
+            errors: import_errors,
+        });
     }
 
     let mut zip_paths = Vec::new();
@@ -1349,6 +1443,15 @@ where
                 && !rf.remote_path.split('/').any(|seg| seg == ".iphone-backup" || seg == "__MACOSX")
         })
         .collect();
+
+    if !files.is_empty() {
+        emit(WorkerEvent::StageProgress {
+            udid: udid.to_string(),
+            stage: "Hashing".to_string(),
+            detail: format!("Checking BLAKE3 hashes for {} file(s)...", files.len()),
+            progress: Some(0.03),
+        });
+    }
 
     let total_import_bytes: u64 = files.iter().map(|f| f.size).sum::<u64>()
         + zip_paths
@@ -1396,10 +1499,12 @@ where
             Err(err) => {
                 failed_count += 1;
                 processed_import_bytes += rf.size;
+                let msg = format!("Failed to read {}: {err}", rf.remote_path);
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to read {}: {err}", rf.remote_path),
+                    message: msg.clone(),
                 });
+                import_errors.push(msg);
                 continue;
             }
         };
@@ -1441,10 +1546,12 @@ where
             Err(err) => {
                 failed_count += 1;
                 processed_import_bytes += rf.size;
+                let msg = format!("Failed to open {}: {err}", rf.remote_path);
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to open {}: {err}", rf.remote_path),
+                    message: msg.clone(),
                 });
+                import_errors.push(msg);
                 continue;
             }
         };
@@ -1515,10 +1622,12 @@ where
                 }
                 failed_count += 1;
                 processed_import_bytes += rf.size;
+                let msg = format!("Failed to import {}: {err}", rf.remote_path);
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to import {}: {err}", rf.remote_path),
+                    message: msg.clone(),
                 });
+                import_errors.push(msg);
             }
         }
     }
@@ -1535,6 +1644,7 @@ where
             filter,
             date_prefix,
             organize_by_month,
+            delete_source,
             total_import_bytes,
             &mut processed_import_bytes,
             &cancel,
@@ -1545,13 +1655,17 @@ where
             &mut deduped_count,
             &mut dedup_bytes,
             &mut failed_count,
+            &mut deleted_source_count,
+            &mut import_errors,
             &mut emit,
         ) {
             failed_count += 1;
+            let msg = format!("Failed to import zip {}: {err}", zip_path.display());
             emit(WorkerEvent::Error {
                 udid: udid.to_string(),
-                message: format!("failed to import zip {}: {err}", zip_path.display()),
+                message: msg.clone(),
             });
+            import_errors.push(msg);
         }
     }
 
@@ -1560,8 +1674,17 @@ where
     }
     index.record_dedup_savings(deduped_count as u64, dedup_bytes)?;
 
-    // Only delete source files after index.db is committed and each destination re-hashes to the exact BLAKE3.
+    // Only delete loose source files after index.db is committed and each destination re-hashes to exact BLAKE3.
     if delete_source && !verified_deletes.is_empty() {
+        emit(WorkerEvent::StageProgress {
+            udid: udid.to_string(),
+            stage: "Verifying".to_string(),
+            detail: format!(
+                "Verifying BLAKE3 hashes before removing {} source file(s)...",
+                verified_deletes.len()
+            ),
+            progress: Some(0.98),
+        });
         let delete_results = tokio::task::spawn_blocking(move || {
             let mut deleted = 0usize;
             let mut errors: Vec<String> = Vec::new();
@@ -1569,29 +1692,22 @@ where
                 if src_path == dest_path {
                     continue;
                 }
-                let verified = std::fs::File::open(&dest_path).and_then(|mut f| {
-                    let mut hasher = blake3::Hasher::new();
-                    hasher.update_reader(&mut f)?;
-                    Ok(hasher.finalize().to_hex().to_string())
-                });
-                match verified {
-                    Ok(actual_hash) if actual_hash == expected_hash => {
-                        match std::fs::remove_file(&src_path) {
-                            Ok(()) => deleted += 1,
-                            Err(err) => {
-                                errors.push(format!("failed to delete source {}: {err}", src_path.display()));
-                            }
+                match verify_dest_blake3(&dest_path, &expected_hash) {
+                    Ok(true) => match std::fs::remove_file(&src_path) {
+                        Ok(()) => deleted += 1,
+                        Err(err) => {
+                            errors.push(format!("Failed to delete source {}: {err}", src_path.display()));
                         }
-                    }
-                    Ok(_) => {
+                    },
+                    Ok(false) => {
                         errors.push(format!(
-                            "kept source {}: destination hash mismatch",
+                            "Kept source {}: destination BLAKE3 hash mismatch",
                             src_path.display()
                         ));
                     }
                     Err(err) => {
                         errors.push(format!(
-                            "kept source {}: could not verify destination ({err})",
+                            "Kept source {}: could not verify destination ({err})",
                             src_path.display()
                         ));
                     }
@@ -1602,16 +1718,23 @@ where
         .await
         .map_err(|e| BackupError::Device(e.to_string()))?;
 
-        deleted_source_count = delete_results.0;
+        deleted_source_count += delete_results.0;
         for msg in delete_results.1 {
             emit(WorkerEvent::Error {
                 udid: udid.to_string(),
-                message: msg,
+                message: msg.clone(),
             });
+            import_errors.push(msg);
         }
     }
 
-    Ok((imported_count, deduped_count, failed_count, deleted_source_count))
+    Ok(ImportReport {
+        imported_count,
+        deduped_count,
+        failed_count,
+        deleted_source_count,
+        errors: import_errors,
+    })
 }
 
 fn collect_zip_paths(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1685,6 +1808,7 @@ fn import_zip_archive<E>(
     filter: MediaFilter,
     date_prefix: bool,
     organize_by_month: bool,
+    delete_source: bool,
     total_import_bytes: u64,
     processed_import_bytes: &mut u64,
     cancel: &AtomicBool,
@@ -1695,6 +1819,8 @@ fn import_zip_archive<E>(
     deduped_count: &mut usize,
     dedup_bytes: &mut u64,
     failed_count: &mut usize,
+    deleted_source_count: &mut usize,
+    import_errors: &mut Vec<String>,
     emit: &mut E,
 ) -> Result<(), BackupError>
 where
@@ -1722,8 +1848,21 @@ where
             .sum::<u64>()
             .max(1)
     };
+    let total_entries = archive.len();
+    let mut zip_imported = 0usize;
+    let mut zip_deduped = 0usize;
+    let mut zip_failed = 0usize;
+    let mut zip_skipped_other = 0usize;
+    let mut zip_verified_dests: Vec<(PathBuf, String)> = Vec::new();
 
-    for i in 0..archive.len() {
+    emit(WorkerEvent::StageProgress {
+        udid: udid.to_string(),
+        stage: "Unzipping".to_string(),
+        detail: format!("Unzipping {zip_label} ({total_entries} entries)..."),
+        progress: Some((*processed_import_bytes as f64 / archive_total_bytes as f64).min(0.95)),
+    });
+
+    for i in 0..total_entries {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -1731,10 +1870,13 @@ where
             Ok(e) => e,
             Err(err) => {
                 *failed_count += 1;
+                zip_failed += 1;
+                let msg = format!("Failed to read entry {i} in {zip_label}: {err}");
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to read entry {i} in {zip_label}: {err}"),
+                    message: msg.clone(),
                 });
+                import_errors.push(msg);
                 continue;
             }
         };
@@ -1751,9 +1893,20 @@ where
         let Some(base_name) = Path::new(&entry_name).file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if base_name.starts_with("._") || !is_supported_media(base_name, filter) {
+        if base_name.starts_with("._") || base_name == ".DS_Store" || base_name.eq_ignore_ascii_case("Thumbs.db") {
             continue;
         }
+        if !is_supported_media(base_name, filter) {
+            zip_skipped_other += 1;
+            continue;
+        }
+
+        emit(WorkerEvent::StageProgress {
+            udid: udid.to_string(),
+            stage: "Unzipping".to_string(),
+            detail: format!("Unzipping {zip_label}: {base_name} ({}/{})", i + 1, total_entries),
+            progress: Some((*processed_import_bytes as f64 / archive_total_bytes as f64).min(0.98)),
+        });
 
         let zip_mtime = entry
             .last_modified()
@@ -1798,7 +1951,7 @@ where
                 emit(WorkerEvent::FileProgress {
                     udid: udid.to_string(),
                     remote_path: format!("imported-zip://{zip_label}!/{entry_name}"),
-                    dest_name: base_name.to_string(),
+                    dest_name: format!("{zip_label}: {base_name}"),
                     bytes_written: agg_base + written,
                     total_bytes: archive_total_bytes,
                 });
@@ -1821,10 +1974,13 @@ where
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 *failed_count += 1;
+                zip_failed += 1;
+                let msg = format!("Failed to extract {entry_name} from {zip_label}: {err}");
                 emit(WorkerEvent::Error {
                     udid: udid.to_string(),
-                    message: format!("failed to extract {entry_name} from {zip_label}: {err}"),
+                    message: msg.clone(),
                 });
+                import_errors.push(msg);
                 continue;
             }
         };
@@ -1848,7 +2004,11 @@ where
         {
             let _ = std::fs::remove_file(&tmp_path);
             *deduped_count += 1;
+            zip_deduped += 1;
             *dedup_bytes += actual_size;
+            if delete_source {
+                zip_verified_dests.push((backup_dir.join(&existing_dest), blake3_hex));
+            }
             continue;
         }
 
@@ -1861,24 +2021,34 @@ where
         {
             let _ = std::fs::remove_file(&tmp_path);
             *failed_count += 1;
+            zip_failed += 1;
+            let msg = format!("Failed to prepare folder for {entry_name} ({zip_label}): {err}");
             emit(WorkerEvent::Error {
                 udid: udid.to_string(),
-                message: format!("failed to prepare folder for {entry_name}: {err}"),
+                message: msg.clone(),
             });
+            import_errors.push(msg);
             continue;
         }
         if let Err(err) = std::fs::rename(&tmp_path, &dest_path) {
             let _ = std::fs::remove_file(&tmp_path);
             *failed_count += 1;
+            zip_failed += 1;
+            let msg = format!("Failed to save {entry_name} from {zip_label}: {err}");
             emit(WorkerEvent::Error {
                 udid: udid.to_string(),
-                message: format!("failed to move {entry_name} from {zip_label}: {err}"),
+                message: msg.clone(),
             });
+            import_errors.push(msg);
             continue;
         }
 
         *imported_count += 1;
+        zip_imported += 1;
         known_hashes.insert(blake3_hex.clone(), dest_name.clone());
+        if delete_source {
+            zip_verified_dests.push((dest_path, blake3_hex.clone()));
+        }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -1896,6 +2066,70 @@ where
         if pending_batch.len() >= DB_COMMIT_BATCH_SIZE {
             index.insert_batch(pending_batch)?;
             pending_batch.clear();
+        }
+    }
+
+    if delete_source {
+        if cancel.load(Ordering::Relaxed) {
+            import_errors.push(format!(
+                "Kept {zip_label}: import was paused/cancelled before completion."
+            ));
+        } else if zip_failed > 0 {
+            import_errors.push(format!(
+                "Kept {zip_label}: {zip_failed} file(s) failed to import."
+            ));
+        } else if zip_skipped_other > 0 {
+            import_errors.push(format!(
+                "Kept {zip_label}: contains {zip_skipped_other} non-media or filter-excluded file(s)."
+            ));
+        } else if zip_imported + zip_deduped == 0 {
+            import_errors.push(format!(
+                "Kept {zip_label}: no supported media files found inside archive."
+            ));
+        } else {
+            if !pending_batch.is_empty() {
+                index.insert_batch(pending_batch)?;
+                pending_batch.clear();
+            }
+            emit(WorkerEvent::StageProgress {
+                udid: udid.to_string(),
+                stage: "Verifying".to_string(),
+                detail: format!(
+                    "Verifying {} extracted file(s) before deleting {zip_label}...",
+                    zip_verified_dests.len()
+                ),
+                progress: Some(0.98),
+            });
+            let mut all_ok = true;
+            for (dest_path, expected_hash) in &zip_verified_dests {
+                match verify_dest_blake3(dest_path, expected_hash) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_ok = false;
+                        import_errors.push(format!(
+                            "Kept {zip_label}: BLAKE3 verification failed for {}.",
+                            dest_path.display()
+                        ));
+                        break;
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        import_errors.push(format!(
+                            "Kept {zip_label}: could not verify {} ({err}).",
+                            dest_path.display()
+                        ));
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                match std::fs::remove_file(zip_path) {
+                    Ok(()) => *deleted_source_count += 1,
+                    Err(err) => import_errors.push(format!(
+                        "Imported {zip_label} cleanly, but failed to delete archive: {err}"
+                    )),
+                }
+            }
         }
     }
 

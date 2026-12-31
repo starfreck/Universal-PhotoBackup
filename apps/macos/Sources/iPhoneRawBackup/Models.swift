@@ -276,6 +276,7 @@ final class DeviceSession: ObservableObject {
     @Published var isCancelling = false
     @Published var isPaused = false
     @Published var statusLine = "Ready. Click Scan to load photos"
+    @Published var activityDetail = ""
     @Published var progressValue: Double = 0
     @Published var selectedItem: MediaItemInfo?
     @Published var selectedIds: Set<String> = []
@@ -286,6 +287,8 @@ final class DeviceSession: ObservableObject {
     @Published var lastBackupAt: Date?
     @Published var showDeleteConfirm = false
     @Published var showFreePhoneConfirm = false
+    @Published var importAlertTitle: String?
+    @Published var importAlertMessage: String?
 
     var mockSourceDir: String?
     private var worker: WorkerClient?
@@ -430,9 +433,13 @@ final class DeviceSession: ObservableObject {
         isImporting = true
         isCancelling = false
         isPaused = false
-        progressValue = 0
+        progressValue = 0.01
+        let name = URL(fileURLWithPath: sourceDir).lastPathComponent
+        activityDetail = "Scanning \(name)..."
         transferStartedAt = Date()
-        statusLine = "Importing from \(URL(fileURLWithPath: sourceDir).lastPathComponent)..."
+        statusLine = activityDetail
+        importAlertTitle = nil
+        importAlertMessage = nil
         worker?.send([
             "type": "import_folder",
             "udid": device.udid,
@@ -578,18 +585,32 @@ final class DeviceSession: ObservableObject {
             }
             let freeStr = freeSpaceBytes.map { " • \(ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)) free" } ?? ""
             self.statusLine = "\(total) items • \(backed) on phone • \(archived) on disk only • \(pending) pending\(freeStr)"
+        case "stage_progress":
+            if isCancelling { break }
+            let detail = event["detail"] as? String ?? ""
+            if let pct = (event["progress"] as? NSNumber)?.doubleValue {
+                progressValue = max(progressValue, min(1.0, pct))
+            }
+            if !detail.isEmpty {
+                activityDetail = detail
+                statusLine = detail
+            }
         case "file_progress":
             if isCancelling { break }
             let name = event["dest_name"] as? String ?? ""
+            let rp = event["remote_path"] as? String ?? ""
             let written = (event["bytes_written"] as? NSNumber)?.uint64Value ?? 0
             let total = (event["total_bytes"] as? NSNumber)?.uint64Value ?? 0
             if total > 0 { currentFileSize = total }
             if isVerifying, total > 0 {
                 progressValue = min(1.0, Double(written) / Double(total))
-                statusLine = "Verifying \(name) (\(written)/\(total))..."
+                activityDetail = "Verifying \(name) (\(written)/\(total))..."
+                statusLine = activityDetail
             } else if isImporting, total > 0 {
-                progressValue = min(1.0, Double(written) / Double(total))
-                statusLine = "Importing \(name)..."
+                progressValue = max(progressValue, min(1.0, Double(written) / Double(total)))
+                let verb = rp.hasPrefix("imported-zip://") ? "Unzipping" : "Importing"
+                activityDetail = "\(verb) \(name)..."
+                statusLine = activityDetail
             } else {
                 let doneBytes = completedBytes + written
                 var speedSuffix = ""
@@ -679,21 +700,31 @@ final class DeviceSession: ObservableObject {
             isImporting = false
             isCancelling = false
             isPaused = false
+            activityDetail = ""
             transferStartedAt = nil
+            let imp = event["imported_count"] as? Int ?? 0
+            let dup = event["deduped_count"] as? Int ?? 0
+            let fail = event["failed_count"] as? Int ?? 0
+            let del = event["deleted_source_count"] as? Int ?? 0
+            let errs = event["errors"] as? [String] ?? []
             if cancelled {
-                let imp = event["imported_count"] as? Int ?? 0
-                let del = event["deleted_source_count"] as? Int ?? 0
                 statusLine = del > 0
                     ? "Import paused (\(imp) imported, \(del) deleted from source)"
                     : "Import paused (\(imp) imported)"
             } else {
                 progressValue = 1.0
-                let imp = event["imported_count"] as? Int ?? 0
-                let dup = event["deduped_count"] as? Int ?? 0
-                let del = event["deleted_source_count"] as? Int ?? 0
-                statusLine = del > 0
-                    ? "Imported \(imp) files (\(dup) duplicates skipped, \(del) deleted from source)"
-                    : "Imported \(imp) files (\(dup) duplicates skipped)"
+                var parts = ["Imported \(imp) files", "\(dup) duplicates skipped"]
+                if fail > 0 { parts.append("\(fail) failed") }
+                if del > 0 { parts.append("\(del) deleted from source") }
+                statusLine = parts.joined(separator: " • ")
+            }
+            if fail > 0 || !errs.isEmpty {
+                importAlertTitle = fail > 0 ? "Import Completed with \(fail) Failure(s)" : "Import Notice"
+                let preview = errs.prefix(8).joined(separator: "\n")
+                let more = errs.count > 8 ? "\n...and \(errs.count - 8) more." : ""
+                importAlertMessage = errs.isEmpty
+                    ? "\(fail) file(s) failed during import. Source files for failed items were kept."
+                    : "\(preview)\(more)"
             }
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "deleted_from_disk":
@@ -718,8 +749,15 @@ final class DeviceSession: ObservableObject {
             statusLine = "Migrated \(moved) files safely"
             if let cfg = lastConfig { scan(cfg: cfg) }
         case "error":
-            isRunning = false
-            statusLine = "Error: \(event["message"] as? String ?? "unknown")"
+            let msg = event["message"] as? String ?? "unknown"
+            if isImporting {
+                statusLine = "Warning: \(msg)"
+            } else {
+                isRunning = false
+                isVerifying = false
+                activityDetail = ""
+                statusLine = "Error: \(msg)"
+            }
         default:
             break
         }

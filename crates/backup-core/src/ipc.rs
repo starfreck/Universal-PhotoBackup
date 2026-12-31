@@ -146,6 +146,13 @@ pub enum WorkerEvent {
         bytes_written: u64,
         total_bytes: u64,
     },
+    StageProgress {
+        udid: String,
+        stage: String,
+        detail: String,
+        #[serde(default)]
+        progress: Option<f64>,
+    },
     FileCompleted {
         udid: String,
         remote_path: String,
@@ -189,6 +196,8 @@ pub enum WorkerEvent {
         failed_count: usize,
         #[serde(default)]
         deleted_source_count: usize,
+        #[serde(default)]
+        errors: Vec<String>,
         #[serde(default)]
         cancelled: bool,
     },

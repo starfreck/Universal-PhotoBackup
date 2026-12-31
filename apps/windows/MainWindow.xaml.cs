@@ -462,10 +462,34 @@ public sealed partial class MainWindow : Window
                 }
             }
         }
+        else if (type == "stage_progress")
+        {
+            if (_isCancelling) return;
+            var stage = root.TryGetProperty("stage", out var se) ? (se.GetString() ?? "Working") : "Working";
+            var detail = root.TryGetProperty("detail", out var de) ? (de.GetString() ?? "") : "";
+            if (root.TryGetProperty("progress", out var pe) && pe.ValueKind == JsonValueKind.Number)
+            {
+                var pct = Math.Min(1.0, Math.Max(BackupProgress.Value, pe.GetDouble()));
+                BackupProgress.Value = pct;
+                ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
+            }
+            if (!string.IsNullOrEmpty(detail))
+            {
+                StatusText.Text = detail;
+                if (_isImporting)
+                {
+                    StatusBanner.Severity = InfoBarSeverity.Informational;
+                    StatusBanner.Title = stage;
+                    StatusBanner.Message = detail;
+                    StatusBanner.IsOpen = true;
+                }
+            }
+        }
         else if (type == "file_progress")
         {
             if (_isCancelling) return;
             var destName = root.GetProperty("dest_name").GetString() ?? "";
+            var rp = root.TryGetProperty("remote_path", out var rpe) ? (rpe.GetString() ?? "") : "";
             var written = root.GetProperty("bytes_written").GetDouble();
             var total = root.GetProperty("total_bytes").GetDouble();
             if (_isVerifying && total > 0)
@@ -477,10 +501,16 @@ public sealed partial class MainWindow : Window
             }
             else if (_isImporting && total > 0)
             {
-                var pct = Math.Min(1.0, written / total);
+                var pct = Math.Max(BackupProgress.Value, Math.Min(1.0, written / total));
                 BackupProgress.Value = pct;
                 ProgressText.Text = $"{(int)Math.Round(pct * 100)}%";
-                StatusText.Text = $"Importing {destName}...";
+                var verb = rp.StartsWith("imported-zip://", StringComparison.Ordinal) ? "Unzipping" : "Importing";
+                var msg = $"{verb} {destName}...";
+                StatusText.Text = msg;
+                StatusBanner.Severity = InfoBarSeverity.Informational;
+                StatusBanner.Title = verb;
+                StatusBanner.Message = msg;
+                StatusBanner.IsOpen = true;
             }
             else
             {
@@ -577,19 +607,44 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                StatusBanner.Severity = InfoBarSeverity.Success;
-                StatusBanner.Title = "Complete";
                 if (type == "import_complete")
                 {
                     var imp = root.TryGetProperty("imported_count", out var ie) ? ie.GetInt32() : 0;
                     var dup = root.TryGetProperty("deduped_count", out var dupe) ? dupe.GetInt32() : 0;
+                    var fail = root.TryGetProperty("failed_count", out var fe) ? fe.GetInt32() : 0;
                     var del = root.TryGetProperty("deleted_source_count", out var de) ? de.GetInt32() : 0;
-                    StatusBanner.Message = del > 0
-                        ? $"Imported {imp} files ({dup} duplicates skipped, {del} deleted from source)"
-                        : $"Imported {imp} files ({dup} duplicates skipped)";
+                    var errs = new List<string>();
+                    if (root.TryGetProperty("errors", out var ee) && ee.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in ee.EnumerateArray())
+                        {
+                            var s = el.GetString();
+                            if (!string.IsNullOrEmpty(s)) errs.Add(s);
+                        }
+                    }
+                    var summary = del > 0
+                        ? $"Imported {imp} files ({dup} duplicates skipped, {fail} failed, {del} deleted from source)"
+                        : $"Imported {imp} files ({dup} duplicates skipped, {fail} failed)";
+                    StatusText.Text = summary;
+                    if (fail > 0 || errs.Count > 0)
+                    {
+                        StatusBanner.Severity = fail > 0 ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
+                        StatusBanner.Title = fail > 0 ? $"Import Completed with {fail} Failure(s)" : "Import Notice";
+                        var details = errs.Count > 0 ? string.Join(" | ", errs.Take(4)) : $"{fail} item(s) failed.";
+                        if (errs.Count > 4) details += $" (+{errs.Count - 4} more)";
+                        StatusBanner.Message = $"{summary}. {details}";
+                    }
+                    else
+                    {
+                        StatusBanner.Severity = InfoBarSeverity.Success;
+                        StatusBanner.Title = "Import Complete";
+                        StatusBanner.Message = summary;
+                    }
                 }
                 else
                 {
+                    StatusBanner.Severity = InfoBarSeverity.Success;
+                    StatusBanner.Title = "Complete";
                     StatusBanner.Message = $"Finished: {type}";
                 }
                 StatusBanner.IsOpen = true;
@@ -598,11 +653,19 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "error")
         {
-            SetRunning(false);
-            StatusBanner.Severity = InfoBarSeverity.Error;
-            StatusBanner.Title = "Error";
-            StatusBanner.Message = root.GetProperty("message").GetString() ?? "Unknown error";
-            StatusBanner.IsOpen = true;
+            var msg = root.GetProperty("message").GetString() ?? "Unknown error";
+            if (_isImporting)
+            {
+                StatusText.Text = $"Warning: {msg}";
+            }
+            else
+            {
+                SetRunning(false);
+                StatusBanner.Severity = InfoBarSeverity.Error;
+                StatusBanner.Title = "Error";
+                StatusBanner.Message = msg;
+                StatusBanner.IsOpen = true;
+            }
         }
     }
 
@@ -1140,19 +1203,7 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
-        var confirm = new ContentDialog
-        {
-            Title = "Keep or delete imported photos from source?",
-            Content = $"If you choose Delete Verified Originals, loose media files are removed from \"{folder.Name}\" only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept.",
-            PrimaryButtonText = "Keep Source Files",
-            SecondaryButtonText = "Delete Verified Originals",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = Content.XamlRoot,
-        };
-        var res = await confirm.ShowAsync();
-        if (res == ContentDialogResult.None) return;
-        StartImportPath(folder.Path, deleteSource: res == ContentDialogResult.Secondary);
+        await ConfirmAndImportAsync(folder.Path, folder.Name);
     }
 
     private async void OnImportZipClick(object sender, RoutedEventArgs e)
@@ -1163,7 +1214,24 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
         var zipFile = await picker.PickSingleFileAsync();
         if (zipFile is null) return;
-        StartImportPath(zipFile.Path, deleteSource: false);
+        await ConfirmAndImportAsync(zipFile.Path, zipFile.Name);
+    }
+
+    private async Task ConfirmAndImportAsync(string sourcePath, string label)
+    {
+        var confirm = new ContentDialog
+        {
+            Title = "Keep or delete imported source after verification?",
+            Content = $"If you choose Delete Verified Originals, loose media files are deleted after BLAKE3 verification, and each .zip archive (including \"{label}\") is deleted only if 100% of its media passes with 0 failures and no non-media files inside.",
+            PrimaryButtonText = "Keep Source Files",
+            SecondaryButtonText = "Delete Verified Originals",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Content.XamlRoot,
+        };
+        var res = await confirm.ShowAsync();
+        if (res == ContentDialogResult.None) return;
+        StartImportPath(sourcePath, deleteSource: res == ContentDialogResult.Secondary);
     }
 
     private void StartImportPath(string sourcePath, bool deleteSource = false)
@@ -1172,6 +1240,14 @@ public sealed partial class MainWindow : Window
         _isPaused = false;
         _transferWatch.Restart();
         SetRunning(true, verifying: false, importing: true);
+        BackupProgress.Value = 0.01;
+        ProgressText.Text = "1%";
+        var name = Path.GetFileName(sourcePath);
+        StatusText.Text = $"Scanning {name}...";
+        StatusBanner.Severity = InfoBarSeverity.Informational;
+        StatusBanner.Title = "Scanning";
+        StatusBanner.Message = $"Scanning {name}...";
+        StatusBanner.IsOpen = true;
         _worker?.Send(new { type = "import_folder", udid = _activeUdid, backup_dir = _backupDir, source_dir = sourcePath, include_videos = _includeVideos, include_aae = _includeAae, date_prefix = _datePrefix, organize_by_month = _organizeByMonth, delete_source = deleteSource });
     }
 }

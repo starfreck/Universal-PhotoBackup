@@ -125,20 +125,39 @@ Kirigami.ApplicationWindow {
                 }
             }
 
-            RowLayout {
+            ColumnLayout {
                 Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
+                spacing: 4
                 visible: bridge.isRunning
-                Controls.ProgressBar {
-                    Layout.fillWidth: true
-                    from: 0
-                    to: 1
-                    value: bridge.progressValue
-                }
                 Controls.Label {
-                    text: Math.round(bridge.progressValue * 100) + "%"
+                    Layout.fillWidth: true
+                    text: bridge.statusLine
+                    elide: Text.ElideMiddle
                     font.bold: true
                 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Controls.ProgressBar {
+                        Layout.fillWidth: true
+                        from: 0
+                        to: 1
+                        value: bridge.progressValue
+                    }
+                    Controls.Label {
+                        text: Math.round(bridge.progressValue * 100) + "%"
+                        font.bold: true
+                    }
+                }
+            }
+
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                visible: bridge.importAlertText.length > 0
+                type: Kirigami.MessageType.Warning
+                text: bridge.importAlertText
+                showCloseButton: true
+                onVisibleChanged: if (!visible && bridge.importAlertText.length > 0) bridge.importAlertText = ""
             }
 
             Kirigami.PlaceholderMessage {
@@ -347,7 +366,7 @@ Kirigami.ApplicationWindow {
     Controls.Dialog {
         id: importSourceDialog
         property url pendingUrl
-        title: "Keep or delete imported photos from source?"
+        title: "Keep or delete imported source after verification?"
         modal: true
         anchors.centerIn: parent
         standardButtons: Controls.Dialog.Cancel
@@ -355,7 +374,7 @@ Kirigami.ApplicationWindow {
             spacing: Kirigami.Units.smallSpacing
             Controls.Label {
                 Layout.maximumWidth: 380
-                text: "If you choose Delete Verified Originals, loose media files are removed from the source folder only after BLAKE3 verification confirms each copy succeeded (duplicates included). .zip archives and non-media files are kept."
+                text: "If you choose Delete Verified Originals, loose media files are deleted after BLAKE3 verification, and each .zip archive is deleted only if 100% of its media passes with 0 failures and no non-media files inside."
                 wrapMode: Text.WordWrap
             }
             RowLayout {
@@ -381,7 +400,10 @@ Kirigami.ApplicationWindow {
     FileDialog {
         id: zipDialog
         nameFilters: ["Zip archives (*.zip)"]
-        onAccepted: bridge.importFolder(selectedFile, false)
+        onAccepted: {
+            importSourceDialog.pendingUrl = selectedFile
+            importSourceDialog.open()
+        }
     }
 
     Controls.Dialog {

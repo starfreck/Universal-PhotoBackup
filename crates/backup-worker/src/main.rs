@@ -12,7 +12,7 @@ use backup_core::ipc::{FileStatus, WorkerCommand, WorkerEvent};
 use backup_core::lock::ensure_folder_lock;
 use backup_core::sync::{
     MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
-    import_existing_backup_with_delete, migrate_backup_layout, run_backup_with_layout,
+    import_existing_backup_with_report, migrate_backup_layout, run_backup_with_layout,
     scan_device, scan_offline_folder, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
@@ -510,7 +510,7 @@ async fn main() {
                     include_aae,
                 };
                 let udid_clone = udid.clone();
-                match import_existing_backup_with_delete(
+                match import_existing_backup_with_report(
                     &udid,
                     &backup_dir,
                     &source_dir,
@@ -523,13 +523,14 @@ async fn main() {
                 )
                 .await
                 {
-                    Ok((imported_count, deduped_count, failed_count, deleted_source_count)) => {
+                    Ok(report) => {
                         emit_event(&WorkerEvent::ImportComplete {
                             udid: udid_clone,
-                            imported_count,
-                            deduped_count,
-                            failed_count,
-                            deleted_source_count,
+                            imported_count: report.imported_count,
+                            deduped_count: report.deduped_count,
+                            failed_count: report.failed_count,
+                            deleted_source_count: report.deleted_source_count,
+                            errors: report.errors,
                             cancelled: cancel.load(Ordering::Relaxed),
                         });
                     }
