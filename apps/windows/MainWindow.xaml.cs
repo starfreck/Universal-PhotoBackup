@@ -1300,12 +1300,14 @@ public sealed partial class MainWindow : Window
         var folder = await picker.PickSingleFolderAsync();
         if (folder is null) return;
 
-        var udidFile = Path.Combine(folder.Path, ".iphone-backup", "udid");
+        var newUdidFile = Path.Combine(folder.Path, ".uphotobackup", "udid");
+        var legacyUdidFile = Path.Combine(folder.Path, ".iphone-backup", "udid");
+        var udidFile = File.Exists(newUdidFile) ? newUdidFile : legacyUdidFile;
         if (!File.Exists(udidFile))
         {
             StatusBanner.Severity = InfoBarSeverity.Error;
             StatusBanner.Title = "Not an Existing Backup Folder";
-            StatusBanner.Message = "Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Backup Folder instead.";
+            StatusBanner.Message = "Selected folder does not contain .uphotobackup/udid. Plug in a device and click Choose Backup Folder instead.";
             StatusBanner.IsOpen = true;
             return;
         }
@@ -1314,7 +1316,7 @@ public sealed partial class MainWindow : Window
         {
             StatusBanner.Severity = InfoBarSeverity.Error;
             StatusBanner.Title = "Invalid Backup Index";
-            StatusBanner.Message = "Invalid UDID inside .iphone-backup/udid.";
+            StatusBanner.Message = "Invalid UDID inside .uphotobackup/udid.";
             StatusBanner.IsOpen = true;
             return;
         }

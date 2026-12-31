@@ -949,7 +949,7 @@ fn collect_backup_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(PathBu
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_name() == ".iphone-backup" {
+        if entry.file_name().to_str().is_some_and(crate::lock::is_meta_dir_name) {
             continue;
         }
         if path.is_dir() {
@@ -1440,7 +1440,7 @@ where
         .into_iter()
         .filter(|rf| {
             !rf.file_name.starts_with("._")
-                && !rf.remote_path.split('/').any(|seg| seg == ".iphone-backup" || seg == "__MACOSX")
+                && !rf.remote_path.split('/').any(|seg| crate::lock::is_meta_dir_name(seg) || seg == "__MACOSX")
         })
         .collect();
 
@@ -1744,7 +1744,7 @@ fn collect_zip_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
-        if name == ".iphone-backup" {
+        if name.to_str().is_some_and(crate::lock::is_meta_dir_name) {
             continue;
         }
         if path.is_dir() {
@@ -1886,7 +1886,7 @@ where
         let entry_name = entry.name().replace('\\', "/");
         if entry_name
             .split('/')
-            .any(|seg| seg == "__MACOSX" || seg == ".iphone-backup" || seg == "..")
+            .any(|seg| seg == "__MACOSX" || crate::lock::is_meta_dir_name(seg) || seg == "..")
         {
             continue;
         }

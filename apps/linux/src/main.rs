@@ -2016,13 +2016,19 @@ fn prompt_add_existing_backup_folder(
     dialog.select_folder(Some(win), gtk4::gio::Cancellable::NONE, move |res| {
         let Ok(file) = res else { return };
         let Some(dir) = file.path() else { return };
-        let udid_file = dir.join(".iphone-backup/udid");
+        let new_udid_file = dir.join(".uphotobackup/udid");
+        let legacy_udid_file = dir.join(".iphone-backup/udid");
+        let udid_file = if new_udid_file.exists() {
+            new_udid_file
+        } else {
+            legacy_udid_file
+        };
         let raw_udid = match fs::read_to_string(&udid_file) {
             Ok(s) => s,
             Err(_) => {
                 let alert = adw::AlertDialog::builder()
                     .heading("Not an Existing Backup Folder")
-                    .body("Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Backup Folder instead.")
+                    .body("Selected folder does not contain .uphotobackup/udid. Plug in a device and click Choose Backup Folder instead.")
                     .default_response("ok")
                     .close_response("ok")
                     .build();
@@ -2035,7 +2041,7 @@ fn prompt_add_existing_backup_folder(
         if udid.is_empty() || udid.contains('/') || udid.contains('\\') {
             let alert = adw::AlertDialog::builder()
                 .heading("Invalid Backup Index")
-                .body("Invalid UDID inside .iphone-backup/udid.")
+                .body("Invalid UDID inside .uphotobackup/udid.")
                 .default_response("ok")
                 .close_response("ok")
                 .build();
@@ -2387,7 +2393,7 @@ fn open_settings_dialog(
     safety_group.add(
         &adw::ActionRow::builder()
             .title("Folder Lock")
-            .subtitle("1 Device = 1 Folder (.iphone-backup/udid)")
+            .subtitle("1 Device = 1 Folder (.uphotobackup/udid)")
             .build(),
     );
     safety_group.add(

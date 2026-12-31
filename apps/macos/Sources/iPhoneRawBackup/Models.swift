@@ -867,14 +867,17 @@ final class AppStore: ObservableObject {
         panel.prompt = "Add Backup Folder"
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
 
-        let udidFile = url.appendingPathComponent(".iphone-backup/udid")
-        guard let rawUdid = try? String(contentsOf: udidFile, encoding: .utf8) else {
-            alertMessage = "Selected folder does not contain an existing backup index (.iphone-backup/udid). Plug in a device and click Choose Backup Folder instead."
+        let newUdidFile = url.appendingPathComponent(".uphotobackup/udid")
+        let legacyUdidFile = url.appendingPathComponent(".iphone-backup/udid")
+        let rawUdid = (try? String(contentsOf: newUdidFile, encoding: .utf8))
+            ?? (try? String(contentsOf: legacyUdidFile, encoding: .utf8))
+        guard let rawUdid else {
+            alertMessage = "Selected folder is not an existing backup folder (.uphotobackup/udid not found). Plug in a device and click Choose Backup Folder instead."
             return nil
         }
         let udid = rawUdid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !udid.isEmpty, !udid.contains("/"), !udid.contains("\\") else {
-            alertMessage = "Invalid UDID inside .iphone-backup/udid."
+            alertMessage = "Invalid UDID inside .uphotobackup/udid."
             return nil
         }
 

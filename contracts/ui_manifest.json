@@ -33,7 +33,7 @@
     "folder_lock_gate": "Disable Import, Verify, Scan, and Backup until a backup folder is locked for the active device.",
     "inspector_close": "Provide an explicit close button (and Esc on macOS/Windows/KDE) that clears selection.",
     "live_local_thumbnails": "Load already backed-up local thumbnails during backup without competing for USB AFC bandwidth.",
-    "backup_folder_list_management": "Users can remove/unlink any backup folder from the UI list (deleting no files on disk) and add existing locked backup folders (.iphone-backup/udid) back offline or online across all four UIs.",
+    "backup_folder_list_management": "Users can remove/unlink any backup folder from the UI list (deleting no files on disk) and add existing locked backup folders (.uphotobackup/udid, or legacy .iphone-backup/udid which auto-migrates) back offline or online across all four UIs.",
     "nested_zip_import": "Import recursively walks nested folders and extracts .zip archives with BLAKE3 deduplication. Folder and .zip import prompt to keep source files (default) or delete verified originals after BLAKE3 verification (a .zip is deleted only if 100% of items succeed with 0 failures and no non-media/filtered files; clear error messages explain kept archives/failures, and live stage progress shows scanning, hashing, unzipping, and verification)."
   },
   "shortcuts": {

@@ -256,15 +256,19 @@ public:
     Q_INVOKABLE void addExistingBackupFolder(const QUrl& folderUrl) {
         const QString dirPath = folderUrl.toLocalFile();
         if (dirPath.isEmpty()) return;
-        QFile udidFile(QDir(dirPath).filePath(QStringLiteral(".iphone-backup/udid")));
+        QString udidPath = QDir(dirPath).filePath(QStringLiteral(".uphotobackup/udid"));
+        if (!QFile::exists(udidPath)) {
+            udidPath = QDir(dirPath).filePath(QStringLiteral(".iphone-backup/udid"));
+        }
+        QFile udidFile(udidPath);
         if (!udidFile.open(QIODevice::ReadOnly)) {
-            importAlertText_ = QStringLiteral("Selected folder does not contain .iphone-backup/udid. Plug in a device and click Choose Folder instead.");
+            importAlertText_ = QStringLiteral("Selected folder does not contain .uphotobackup/udid. Plug in a device and click Choose Folder instead.");
             emit statusChanged();
             return;
         }
         const QString udid = QString::fromUtf8(udidFile.readAll()).trimmed();
         if (udid.isEmpty() || udid.contains('/') || udid.contains('\\')) {
-            importAlertText_ = QStringLiteral("Invalid UDID inside .iphone-backup/udid.");
+            importAlertText_ = QStringLiteral("Invalid UDID inside .uphotobackup/udid.");
             emit statusChanged();
             return;
         }

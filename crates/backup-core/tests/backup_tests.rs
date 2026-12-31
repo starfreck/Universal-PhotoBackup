@@ -429,7 +429,7 @@ async fn import_skips_appledouble_and_recovers_exif_date_and_supports_clean_canc
     .await
     .unwrap();
     assert_eq!((c2, d2, f2), (0, 0, 0));
-    let meta_dir = dst_dir.path().join(".iphone-backup");
+    let meta_dir = dst_dir.path().join(META_DIR_NAME);
     let leftovers: Vec<_> = fs::read_dir(&meta_dir)
         .unwrap()
         .flatten()
@@ -952,4 +952,31 @@ async fn import_zip_delete_only_when_100_percent_verified_and_keeps_on_failure()
             .iter()
             .any(|e| e.contains("failed to import") && e.contains("partial_corrupt.zip"))
     );
+}
+
+#[test]
+fn migrates_legacy_iphone_backup_dir_to_uphotobackup() {
+    let dir = tempdir().unwrap();
+    let legacy = dir.path().join(".iphone-backup");
+    let current = dir.path().join(".uphotobackup");
+    let udid = "00008140-MIGRATE0001";
+
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("udid"), udid).unwrap();
+    fs::write(legacy.join("index.db"), b"dummy-db").unwrap();
+
+    let resolved = ensure_folder_lock(dir.path(), udid).unwrap();
+    assert_eq!(resolved, current);
+    assert!(current.exists());
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(current.join("udid")).unwrap(), udid);
+    assert_eq!(fs::read(current.join("index.db")).unwrap(), b"dummy-db");
+
+    // If both exist, keep both untouched and return .uphotobackup.
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join("udid"), "legacy-marker").unwrap();
+    let resolved2 = ensure_folder_lock(dir.path(), udid).unwrap();
+    assert_eq!(resolved2, current);
+    assert!(current.exists());
+    assert!(legacy.exists());
 }

@@ -4,15 +4,23 @@ use std::path::{Path, PathBuf};
 
 use crate::BackupError;
 
-/// Hidden metadata folder stored inside each iPhone's backup directory.
-pub const META_DIR_NAME: &str = ".iphone-backup";
+/// Hidden metadata folder stored inside each device's backup directory.
+pub const META_DIR_NAME: &str = ".uphotobackup";
+/// Legacy metadata folder name automatically migrated to `.uphotobackup`.
+pub const LEGACY_META_DIR_NAME: &str = ".iphone-backup";
 pub const UDID_FILE_NAME: &str = "udid";
 pub const INDEX_DB_NAME: &str = "index.db";
 
-/// Ensures `backup_dir` is exclusively locked to `udid` via `.iphone-backup/udid`.
+/// Returns true if `name` matches the current or legacy backup metadata folder name.
+pub fn is_meta_dir_name(name: &str) -> bool {
+    name == META_DIR_NAME || name == LEGACY_META_DIR_NAME
+}
+
+/// Ensures `backup_dir` is exclusively locked to `udid` via `.uphotobackup/udid`.
 ///
-/// Creates `.iphone-backup/` and writes `udid` on first use. Returns an error
-/// if the folder already belongs to a different iPhone UDID.
+/// If a legacy `.iphone-backup/` folder exists and `.uphotobackup/` does not, it is
+/// atomically renamed to `.uphotobackup/` in-place. Creates `.uphotobackup/` and writes
+/// `udid` on first use. Returns an error if the folder already belongs to a different device UDID.
 pub fn ensure_folder_lock(backup_dir: &Path, udid: &str) -> Result<PathBuf, BackupError> {
     let udid = udid.trim();
     if udid.is_empty() || udid.contains(['/', '\\', '\0']) {
@@ -24,6 +32,23 @@ pub fn ensure_folder_lock(backup_dir: &Path, udid: &str) -> Result<PathBuf, Back
     }
 
     let meta_dir = backup_dir.join(META_DIR_NAME);
+    let legacy_dir = backup_dir.join(LEGACY_META_DIR_NAME);
+    if legacy_dir.exists() {
+        if !meta_dir.exists() {
+            fs::rename(&legacy_dir, &meta_dir)?;
+            hide_on_windows(&meta_dir);
+            let moved_udid = meta_dir.join(UDID_FILE_NAME);
+            if moved_udid.exists() {
+                hide_on_windows(&moved_udid);
+            }
+        } else {
+            eprintln!(
+                "warning: both '{META_DIR_NAME}' and '{LEGACY_META_DIR_NAME}' exist in '{}'; using '{META_DIR_NAME}' and leaving '{LEGACY_META_DIR_NAME}' untouched",
+                backup_dir.display()
+            );
+        }
+    }
+
     if !meta_dir.exists() {
         fs::create_dir_all(&meta_dir)?;
         hide_on_windows(&meta_dir);
