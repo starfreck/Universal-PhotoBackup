@@ -4,8 +4,6 @@ import AppKit
 struct SettingsView: View {
     @ObservedObject var store: AppStore
 
-    @State private var confirmRemoveUdid: String?
-
     private var activeSettingsUdid: String? {
         store.settingsDeviceId ?? store.selectedDeviceId ?? store.devices.first?.udid
     }
@@ -24,17 +22,17 @@ struct SettingsView: View {
         .frame(width: 560, height: 480)
         .containerBackground(.ultraThinMaterial, for: .window)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
-            get: { confirmRemoveUdid != nil },
-            set: { if !$0 { confirmRemoveUdid = nil } }
+            get: { store.pendingRemoveUdid != nil },
+            set: { if !$0 { store.pendingRemoveUdid = nil } }
         )) {
             Button("Remove from List", role: .destructive) {
-                if let target = confirmRemoveUdid {
+                if let target = store.pendingRemoveUdid {
                     store.removeBackupFolder(for: target)
-                    confirmRemoveUdid = nil
+                    store.pendingRemoveUdid = nil
                 }
             }
             Button("Cancel", role: .cancel) {
-                confirmRemoveUdid = nil
+                store.pendingRemoveUdid = nil
             }
         } message: {
             Text("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
@@ -83,7 +81,7 @@ struct SettingsView: View {
                                     }
                                     .controlSize(.small)
                                     Button("Remove...", role: .destructive) {
-                                        confirmRemoveUdid = dev.udid
+                                        store.pendingRemoveUdid = dev.udid
                                     }
                                     .controlSize(.small)
                                 }
