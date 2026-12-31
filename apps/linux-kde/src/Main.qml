@@ -43,10 +43,33 @@ Kirigami.ApplicationWindow {
             model: bridge.devices
             delegate: Controls.ItemDelegate {
                 width: parent.width
-                text: modelData.connection === "wifi" ? (modelData.name + " (Wi-Fi)")
-                    : (modelData.connection === "offline" ? (modelData.name + " (Offline)") : modelData.name)
-                icon.name: modelData.device_class === "iPad" ? "tablet" : "smartphone"
                 onClicked: bridge.selectDevice(modelData.udid)
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon {
+                        source: modelData.device_class === "iPad" ? "tablet" : "smartphone"
+                        Layout.preferredWidth: 20
+                        Layout.preferredHeight: 20
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            text: modelData.name
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                        }
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            text: modelData.connection === "wifi" ? "Wi-Fi"
+                                : (modelData.connection === "offline" ? "Offline" : "USB")
+                            font.pointSize: Kirigami.Theme.smallFont.pointSize
+                            opacity: 0.7
+                        }
+                    }
+                }
             }
         }
     }

@@ -526,6 +526,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .build();
 
     let sidebar_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    sidebar_box.set_width_request(240);
     let sidebar_scroll = gtk4::ScrolledWindow::builder()
         .vexpand(true)
         .child(&sidebar_list)
@@ -881,14 +882,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 } else {
                     "phone-symbolic"
                 };
-                let title = match dev.connection.as_str() {
-                    "wifi" => format!("{} (Wi-Fi)", dev.name),
-                    "offline" => format!("{} (Offline)", dev.name),
-                    _ => dev.name.clone(),
+                let mut subtitle = match dev.connection.as_str() {
+                    "wifi" => "Wi-Fi".to_string(),
+                    "offline" => "Offline".to_string(),
+                    _ => "USB".to_string(),
                 };
+                if let Some(folder_name) = st
+                    .configs
+                    .get(&dev.udid)
+                    .and_then(|c| c.backup_dir.file_name())
+                    .and_then(|n| n.to_str())
+                {
+                    subtitle.push_str(&format!(" • {folder_name}"));
+                }
                 let row = adw::ActionRow::builder()
-                    .title(&title)
-                    .subtitle(&dev.udid)
+                    .title(&dev.name)
+                    .subtitle(&subtitle)
+                    .title_lines(2)
                     .build();
                 row.add_prefix(&gtk4::Image::from_icon_name(icon_name));
                 sidebar_list.append(&row);

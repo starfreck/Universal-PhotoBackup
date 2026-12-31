@@ -24,7 +24,7 @@
         <NavigationView x:Name="NavView"
                         Grid.Row="1"
                         PaneDisplayMode="Left"
-                        OpenPaneLength="236"
+                        OpenPaneLength="264"
                         PaneTitle="Devices"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="True"

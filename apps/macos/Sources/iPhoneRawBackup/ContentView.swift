@@ -45,19 +45,36 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(store.devices) { dev in
-                            HStack(spacing: 6) {
-                                Label(dev.name, systemImage: dev.symbolName)
-                                Spacer(minLength: 4)
-                                if dev.connection == "wifi" {
-                                    Image(systemName: "wifi")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                } else if dev.connection == "offline" {
-                                    Text("Offline")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: dev.symbolName)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dev.name)
+                                        .font(.body)
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
+                                    HStack(spacing: 4) {
+                                        if dev.connection == "wifi" {
+                                            Image(systemName: "wifi")
+                                            Text("Wi-Fi")
+                                        } else if dev.connection == "offline" {
+                                            Text("Offline")
+                                        } else {
+                                            Text("USB")
+                                        }
+                                        if let dir = store.configs[dev.udid]?.backupDir, !dir.isEmpty {
+                                            Text("• \(URL(fileURLWithPath: dir).lastPathComponent)")
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                                 }
                             }
+                            .padding(.vertical, 2)
+                            .help(dev.name)
                             .tag(dev.udid)
                             .contextMenu {
                                 if store.configs[dev.udid] != nil {
@@ -70,7 +87,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
+            .navigationSplitViewColumnWidth(min: 220, ideal: 252, max: 320)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 6) {
                     Button {

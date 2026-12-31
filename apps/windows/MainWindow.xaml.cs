@@ -376,18 +376,38 @@ public sealed partial class MainWindow : Window
             var glyph = string.Equals(dev.device_class, "iPad", StringComparison.OrdinalIgnoreCase)
                 ? "\uE70A"
                 : "\uE8EA";
-            var label = dev.connection switch
+            var subText = dev.connection switch
             {
-                "wifi" => $"{dev.name} (Wi-Fi)",
-                "offline" => $"{dev.name} (Offline)",
-                _ => dev.name
+                "wifi" => "Wi-Fi",
+                "offline" => "Offline",
+                _ => "USB"
             };
+            if (_configs.TryGetValue(dev.udid, out var dcfg) && !string.IsNullOrEmpty(dcfg.backup_dir))
+            {
+                subText += $" • {Path.GetFileName(dcfg.backup_dir)}";
+            }
+            var rowPanel = new StackPanel { Spacing = 1, Padding = new Thickness(0, 2, 0, 2) };
+            rowPanel.Children.Add(new TextBlock
+            {
+                Text = dev.name,
+                TextWrapping = TextWrapping.Wrap,
+                MaxLines = 2,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            rowPanel.Children.Add(new TextBlock
+            {
+                Text = subText,
+                FontSize = 11,
+                Opacity = 0.7,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
             var navItem = new NavigationViewItem
             {
-                Content = label,
+                Content = rowPanel,
                 Icon = new FontIcon { Glyph = glyph },
                 Tag = dev.udid,
             };
+            ToolTipService.SetToolTip(navItem, dev.name);
             if (_configs.ContainsKey(dev.udid))
             {
                 var removeMi = new MenuFlyoutItem { Text = "Remove Backup Folder from List" };
