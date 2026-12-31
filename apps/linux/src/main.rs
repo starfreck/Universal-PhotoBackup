@@ -847,7 +847,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     }
 
     // Refresh UI helper
-    let refresh_ui = {
+    let refresh_ui: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
         let sidebar_list = sidebar_list.clone();
         let title_widget = title_widget.clone();
