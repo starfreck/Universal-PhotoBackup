@@ -778,6 +778,7 @@ final class AppStore: ObservableObject {
         }
     }
     @Published var pendingRemoveUdid: String?
+    @Published var pendingSettingsRemoveUdid: String?
 
     let demoMode: Bool
     let workerURL: URL

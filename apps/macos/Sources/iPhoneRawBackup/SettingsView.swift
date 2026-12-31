@@ -22,17 +22,17 @@ struct SettingsView: View {
         .frame(width: 560, height: 480)
         .containerBackground(.ultraThinMaterial, for: .window)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
-            get: { store.pendingRemoveUdid != nil },
-            set: { if !$0 { store.pendingRemoveUdid = nil } }
+            get: { store.pendingSettingsRemoveUdid != nil },
+            set: { if !$0 { store.pendingSettingsRemoveUdid = nil } }
         )) {
             Button("Remove from List", role: .destructive) {
-                if let target = store.pendingRemoveUdid {
+                if let target = store.pendingSettingsRemoveUdid {
                     store.removeBackupFolder(for: target)
-                    store.pendingRemoveUdid = nil
+                    store.pendingSettingsRemoveUdid = nil
                 }
             }
             Button("Cancel", role: .cancel) {
-                store.pendingRemoveUdid = nil
+                store.pendingSettingsRemoveUdid = nil
             }
         } message: {
             Text("Only removes this folder from Universal PhotoBackup's sidebar list. Your backed-up photos and .iphone-backup database on disk will NOT be deleted, and you can add it back anytime.")
@@ -81,7 +81,7 @@ struct SettingsView: View {
                                     }
                                     .controlSize(.small)
                                     Button("Remove...", role: .destructive) {
-                                        store.pendingRemoveUdid = dev.udid
+                                        store.pendingSettingsRemoveUdid = dev.udid
                                     }
                                     .controlSize(.small)
                                 }
