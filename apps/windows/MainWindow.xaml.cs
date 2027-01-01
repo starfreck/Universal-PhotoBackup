@@ -196,6 +196,8 @@ public sealed partial class MainWindow : Window
     private readonly List<(string Name, int Count)> _places = new();
     private string? _selectedPlace;
     private bool _didRescanForPlaces;
+    private string _sortMode = "newest";
+    private readonly List<int> _years = new();
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
@@ -1198,11 +1200,19 @@ public sealed partial class MainWindow : Window
         _filtered = useAi
             ? matches.OrderByDescending(i =>
                 (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ? 10.0 : 0.0)
-                + (_aiSearchScores.TryGetValue(i.RemotePath, out var sc) ? sc : 0.0)).ToList()
-            : matches.ToList();
+                + (_aiSearchScores.TryGetValue(i.RemotePath, out var sc) ? sc : 0.0))
+                .ThenByDescending(i => i.MtimeSecs).ToList()
+            : (_sortMode switch
+            {
+                "oldest" => matches.OrderBy(i => i.MtimeSecs).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase),
+                "name" => matches.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase),
+                "largest" => matches.OrderByDescending(i => i.Size).ThenByDescending(i => i.MtimeSecs),
+                _ => matches.OrderByDescending(i => i.MtimeSecs).ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase),
+            }).ToList();
 
         PhotoGrid.ItemsSource = _filtered;
         PhotoTable.ItemsSource = _filtered;
+        RefreshYearBox();
         UpdateEmptyState();
     }
 
@@ -1337,6 +1347,66 @@ public sealed partial class MainWindow : Window
         _selectedPlace = (idx > 0 && idx - 1 < _places.Count) ? _places[idx - 1].Name : null;
         RefreshViews();
         RequestMissingThumbnails();
+    }
+
+    private void OnSortChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (SortBox is null) return;
+        _sortMode = SortBox.SelectedIndex switch
+        {
+            1 => "oldest",
+            2 => "name",
+            3 => "largest",
+            _ => "newest"
+        };
+        RefreshViews();
+        RequestMissingThumbnails();
+    }
+
+    private void RefreshYearBox()
+    {
+        if (YearBox is null) return;
+        _years.Clear();
+        var set = new HashSet<int>();
+        foreach (var item in _filtered)
+        {
+            if (item.MtimeSecs <= 0) continue;
+            var yr = DateTimeOffset.FromUnixTimeSeconds(item.MtimeSecs).UtcDateTime.Year;
+            if (yr >= 1970 && yr <= 2100) set.Add(yr);
+        }
+        _years.AddRange(set.OrderByDescending(y => y));
+        if (_years.Count == 0 || _activeSection != "photos")
+        {
+            YearBox.Visibility = Visibility.Collapsed;
+            return;
+        }
+        YearBox.SelectionChanged -= OnYearChanged;
+        YearBox.Items.Clear();
+        YearBox.Items.Add("Jump to Year");
+        foreach (var y in _years) YearBox.Items.Add(y.ToString());
+        YearBox.SelectedIndex = 0;
+        YearBox.Visibility = Visibility.Visible;
+        YearBox.SelectionChanged += OnYearChanged;
+    }
+
+    private void OnYearChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (YearBox is null) return;
+        var idx = YearBox.SelectedIndex;
+        if (idx <= 0 || idx - 1 >= _years.Count) return;
+        int targetYear = _years[idx - 1];
+        var target = _filtered.FirstOrDefault(i =>
+            i.MtimeSecs > 0 && DateTimeOffset.FromUnixTimeSeconds(i.MtimeSecs).UtcDateTime.Year == targetYear);
+        if (target is not null)
+        {
+            if (PhotoTable.Visibility == Visibility.Visible)
+                PhotoTable.ScrollIntoView(target, ScrollIntoViewAlignment.Leading);
+            else
+                PhotoGrid.ScrollIntoView(target, ScrollIntoViewAlignment.Leading);
+        }
+        YearBox.SelectionChanged -= OnYearChanged;
+        YearBox.SelectedIndex = 0;
+        YearBox.SelectionChanged += OnYearChanged;
     }
     private void OnSearchChanged(object sender, TextChangedEventArgs e)
     {

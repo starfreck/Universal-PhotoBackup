@@ -329,14 +329,16 @@ struct DeviceDetailView: View {
                     session.selectedItem = filteredItems.first { newSet.contains($0.id) }
                 }
             } else {
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: 8) {
-                        ForEach(filteredItems) { item in
-                            PhotoTileView(
-                                item: item,
-                                thumbStore: session.thumbStore,
-                                isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
-                            )
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(filteredItems) { item in
+                                PhotoTileView(
+                                    item: item,
+                                    thumbStore: session.thumbStore,
+                                    isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
+                                )
+                                .id(item.id)
                             .contextMenu {
                                 if let selCid = session.selectedPersonClusterId {
                                     let targetPaths = session.selectedIds.contains(item.id) ? Array(session.selectedIds) : [item.remotePath]
@@ -397,6 +399,15 @@ struct DeviceDetailView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
+                }
+                .onChange(of: session.jumpToItemId) { _, target in
+                    if let target {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            scrollProxy.scrollTo(target, anchor: .top)
+                        }
+                        session.jumpToItemId = nil
+                    }
+                }
                 }
             }
         }
@@ -533,6 +544,37 @@ struct DeviceDetailView: View {
                                         }
                                     } label: {
                                         Label(session.selectedPlace ?? "Places", systemImage: "mappin.and.ellipse")
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Menu {
+                                    ForEach(SortOrder.allCases, id: \.self) { opt in
+                                        Button {
+                                            session.sortOrder = opt
+                                        } label: {
+                                            if session.sortOrder == opt {
+                                                Label(opt.rawValue, systemImage: "checkmark")
+                                            } else {
+                                                Text(opt.rawValue)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Label(session.sortOrder.rawValue, systemImage: "arrow.up.arrow.down")
+                                }
+                                .controlSize(.small)
+                                let years = session.availableYears
+                                if !years.isEmpty {
+                                    Menu {
+                                        ForEach(years, id: \.self) { yr in
+                                            Button(String(yr)) {
+                                                if let tid = session.firstItemId(forYear: yr) {
+                                                    session.jumpToItemId = tid
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        Label("Year", systemImage: "calendar")
                                     }
                                     .controlSize(.small)
                                 }

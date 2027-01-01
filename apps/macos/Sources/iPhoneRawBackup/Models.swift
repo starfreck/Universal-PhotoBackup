@@ -253,6 +253,13 @@ enum ViewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum SortOrder: String, CaseIterable {
+    case newest = "Newest First"
+    case oldest = "Oldest First"
+    case name = "Name (A–Z)"
+    case largest = "Largest First"
+}
+
 enum LibrarySection: String, CaseIterable, Identifiable {
     case photos = "Photos"
     case people = "People"
@@ -487,6 +494,8 @@ final class DeviceSession: ObservableObject {
     @Published var lastSelectedAnchorId: String?
     @Published var places: [PlaceSummary] = []
     @Published var selectedPlace: String? { didSet { rebuildFilteredItems() } }
+    @Published var sortOrder: SortOrder = .newest { didSet { rebuildFilteredItems() } }
+    @Published var jumpToItemId: String?
     @Published var aiSearchScores: [String: Double] = [:]
     @Published var aiSearchTimestamps: [String: UInt64] = [:]
     @Published var aiSearchQuery: String = ""
@@ -663,10 +672,45 @@ final class DeviceSession: ObservableObject {
                 let bName = b.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
                 let aScore = aName + (aiSearchScores[a.remotePath] ?? 0)
                 let bScore = bName + (aiSearchScores[b.remotePath] ?? 0)
-                return aScore > bScore
+                if aScore != bScore { return aScore > bScore }
+                return a.mtimeSecs > b.mtimeSecs
+            }
+        } else {
+            matches.sort { a, b in
+                switch sortOrder {
+                case .newest:
+                    if a.mtimeSecs != b.mtimeSecs { return a.mtimeSecs > b.mtimeSecs }
+                    return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+                case .oldest:
+                    if a.mtimeSecs != b.mtimeSecs { return a.mtimeSecs < b.mtimeSecs }
+                    return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+                case .name:
+                    return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+                case .largest:
+                    if a.size != b.size { return a.size > b.size }
+                    return a.mtimeSecs > b.mtimeSecs
+                }
             }
         }
         filteredItems = matches
+    }
+
+    var availableYears: [Int] {
+        var years = Set<Int>()
+        let cal = Calendar(identifier: .gregorian)
+        for item in filteredItems where item.mtimeSecs > 0 {
+            let y = cal.component(.year, from: Date(timeIntervalSince1970: TimeInterval(item.mtimeSecs)))
+            if y >= 1970 && y <= 2100 { years.insert(y) }
+        }
+        return years.sorted(by: >)
+    }
+
+    func firstItemId(forYear year: Int) -> String? {
+        let cal = Calendar(identifier: .gregorian)
+        return filteredItems.first { item in
+            guard item.mtimeSecs > 0 else { return false }
+            return cal.component(.year, from: Date(timeIntervalSince1970: TimeInterval(item.mtimeSecs))) == year
+        }?.id
     }
 
     func rebuildQuickPeople() {

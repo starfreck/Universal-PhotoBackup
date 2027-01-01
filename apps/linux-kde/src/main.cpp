@@ -43,6 +43,8 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool isAndroid READ isAndroid NOTIFY settingsChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
+    Q_PROPERTY(QString sortMode READ sortMode WRITE setSortMode NOTIFY filterChanged)
+    Q_PROPERTY(QStringList availableYears READ availableYears NOTIFY itemsChanged)
     Q_PROPERTY(QVariantList places READ places NOTIFY placesChanged)
     Q_PROPERTY(QString selectedPlace READ selectedPlace WRITE setSelectedPlace NOTIFY placesChanged)
     Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
@@ -373,6 +375,33 @@ public:
     }
 
     void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
+    QString sortMode() const { return sortMode_; }
+    void setSortMode(const QString& m) { sortMode_ = m; emit filterChanged(); rebuildFiltered(); }
+    QStringList availableYears() const {
+        QSet<int> yrs;
+        for (const auto& v : filteredItems_) {
+            const qint64 mt = v.toMap()["mtime_secs"].toLongLong();
+            if (mt <= 0) continue;
+            const int y = QDateTime::fromSecsSinceEpoch(mt, QTimeZone::utc()).date().year();
+            if (y >= 1970 && y <= 2100) yrs.insert(y);
+        }
+        QList<int> sorted = yrs.values();
+        std::sort(sorted.begin(), sorted.end(), std::greater<int>());
+        QStringList out;
+        for (int y : sorted) out.append(QString::number(y));
+        return out;
+    }
+    Q_INVOKABLE int firstIndexForYear(const QString& yearStr) const {
+        bool ok = false;
+        const int target = yearStr.toInt(&ok);
+        if (!ok) return -1;
+        for (int i = 0; i < filteredItems_.size(); ++i) {
+            const qint64 mt = filteredItems_[i].toMap()["mtime_secs"].toLongLong();
+            if (mt <= 0) continue;
+            if (QDateTime::fromSecsSinceEpoch(mt, QTimeZone::utc()).date().year() == target) return i;
+        }
+        return -1;
+    }
     QVariantList places() const { return places_; }
     QString selectedPlace() const { return selectedPlace_; }
     void setSelectedPlace(const QString& p) { selectedPlace_ = p; emit placesChanged(); rebuildFiltered(); }
@@ -1361,7 +1390,26 @@ private:
                     + aiSearchScores_.value(a["remote_path"].toString(), 0.0);
                 const double bScore = (b["file_name"].toString().toLower().contains(q) ? 10.0 : 0.0)
                     + aiSearchScores_.value(b["remote_path"].toString(), 0.0);
-                return aScore > bScore;
+                if (aScore != bScore) return aScore > bScore;
+                return a["mtime_secs"].toLongLong() > b["mtime_secs"].toLongLong();
+            });
+        } else {
+            std::sort(filteredItems_.begin(), filteredItems_.end(), [this](const QVariant& va, const QVariant& vb) {
+                const QVariantMap a = va.toMap();
+                const QVariantMap b = vb.toMap();
+                if (sortMode_ == "oldest") {
+                    const qint64 am = a["mtime_secs"].toLongLong(), bm = b["mtime_secs"].toLongLong();
+                    if (am != bm) return am < bm;
+                } else if (sortMode_ == "name") {
+                    return QString::compare(a["file_name"].toString(), b["file_name"].toString(), Qt::CaseInsensitive) < 0;
+                } else if (sortMode_ == "largest") {
+                    const qint64 as = a["size"].toLongLong(), bs = b["size"].toLongLong();
+                    if (as != bs) return as > bs;
+                } else {
+                    const qint64 am = a["mtime_secs"].toLongLong(), bm = b["mtime_secs"].toLongLong();
+                    if (am != bm) return am > bm;
+                }
+                return QString::compare(a["file_name"].toString(), b["file_name"].toString(), Qt::CaseInsensitive) < 0;
             });
         }
         emit itemsChanged();
@@ -1798,6 +1846,7 @@ private:
     QString summaryLine_;
     QString importAlertText_;
     QString filterMode_{"all"};
+    QString sortMode_{"newest"};
     QVariantList places_;
     QString selectedPlace_;
     bool didRescanForPlaces_{false};

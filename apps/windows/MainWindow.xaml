@@ -230,7 +230,16 @@
                             <ComboBoxItem x:Name="AaeFilterItem" Content=".AAE" />
                         </ComboBox>
 
-                        <ComboBox x:Name="PlacesBox" Grid.Column="2" Visibility="Collapsed" SelectionChanged="OnPlaceChanged" MinWidth="156" HorizontalAlignment="Left" />
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Left">
+                            <ComboBox x:Name="PlacesBox" Visibility="Collapsed" SelectionChanged="OnPlaceChanged" MinWidth="140" />
+                            <ComboBox x:Name="SortBox" SelectedIndex="0" SelectionChanged="OnSortChanged" MinWidth="130">
+                                <ComboBoxItem Content="Newest First" />
+                                <ComboBoxItem Content="Oldest First" />
+                                <ComboBoxItem Content="Name (A–Z)" />
+                                <ComboBoxItem Content="Largest First" />
+                            </ComboBox>
+                            <ComboBox x:Name="YearBox" Visibility="Collapsed" SelectionChanged="OnYearChanged" MinWidth="112" />
+                        </StackPanel>
 
                         <TextBox x:Name="SearchBox" Grid.Column="3" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
                         <ToggleButton x:Name="LayoutToggle" Grid.Column="4" Click="OnLayoutToggle" ToolTipService.ToolTip="Switch Grid / Table View">

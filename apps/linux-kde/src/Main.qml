@@ -203,6 +203,34 @@ Kirigami.ApplicationWindow {
                     textRole: "label"
                     onActivated: bridge.selectedPlace = model[currentIndex].name
                 }
+
+                Controls.ComboBox {
+                    visible: bridge.activeSection === "photos"
+                    model: [
+                        { text: "Newest First", val: "newest" },
+                        { text: "Oldest First", val: "oldest" },
+                        { text: "Name (A–Z)", val: "name" },
+                        { text: "Largest First", val: "largest" }
+                    ]
+                    textRole: "text"
+                    onActivated: bridge.sortMode = model[currentIndex].val
+                }
+
+                Controls.ComboBox {
+                    id: yearJumpCombo
+                    visible: bridge.activeSection === "photos" && bridge.availableYears.length > 0
+                    model: ["Jump to Year"].concat(bridge.availableYears)
+                    onActivated: {
+                        if (currentIndex > 0) {
+                            var idx = bridge.firstIndexForYear(model[currentIndex])
+                            if (idx >= 0) {
+                                if (root.tableMode) photoList.positionViewAtIndex(idx, ListView.Beginning)
+                                else photoGrid.positionViewAtIndex(idx, GridView.Beginning)
+                            }
+                            currentIndex = 0
+                        }
+                    }
+                }
             }
 
             ColumnLayout {
@@ -509,6 +537,7 @@ Kirigami.ApplicationWindow {
             }
 
             GridView {
+                id: photoGrid
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
@@ -566,6 +595,7 @@ Kirigami.ApplicationWindow {
             }
 
             ListView {
+                id: photoList
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true

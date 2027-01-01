@@ -71,6 +71,29 @@ enum FilterMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    Newest,
+    Oldest,
+    Name,
+    Largest,
+}
+
+fn unix_year(mtime_secs: i64) -> i32 {
+    if mtime_secs <= 0 {
+        return 0;
+    }
+    let z = mtime_secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2)) as i32
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Grid,
     Table,
@@ -136,6 +159,7 @@ struct DeviceSession {
     thumbnails: HashMap<String, PathBuf>,
     requested_thumbs: HashSet<String>,
     filter: FilterMode,
+    sort_mode: SortMode,
     search_query: String,
     view_mode: ViewMode,
     active_section: LibrarySection,
@@ -312,6 +336,26 @@ fn filtered_items<'a>(sess: &'a DeviceSession, ai_enabled: bool) -> Vec<&'a Medi
             b_score
                 .partial_cmp(&a_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.mtime_secs.cmp(&a.mtime_secs))
+        });
+    } else {
+        list.sort_by(|a, b| match sess.sort_mode {
+            SortMode::Newest => b
+                .mtime_secs
+                .cmp(&a.mtime_secs)
+                .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase())),
+            SortMode::Oldest => a
+                .mtime_secs
+                .cmp(&b.mtime_secs)
+                .then_with(|| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase())),
+            SortMode::Name => a
+                .file_name
+                .to_ascii_lowercase()
+                .cmp(&b.file_name.to_ascii_lowercase()),
+            SortMode::Largest => b
+                .size
+                .cmp(&a.size)
+                .then_with(|| b.mtime_secs.cmp(&a.mtime_secs)),
         });
     }
     list
@@ -326,6 +370,7 @@ impl DeviceSession {
             thumbnails: HashMap::new(),
             requested_thumbs: HashSet::new(),
             filter: FilterMode::All,
+            sort_mode: SortMode::Newest,
             search_query: String::new(),
             view_mode: ViewMode::Grid,
             active_section: LibrarySection::Photos,
@@ -1001,6 +1046,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let places_syncing = Rc::new(std::cell::Cell::new(false));
     let places_rendered: Rc<RefCell<Vec<(String, usize)>>> = Rc::new(RefCell::new(Vec::new()));
 
+    let sort_dd = gtk4::DropDown::from_strings(&[
+        "Newest First",
+        "Oldest First",
+        "Name (A–Z)",
+        "Largest First",
+    ]);
+    sort_dd.set_tooltip_text(Some("Sort order"));
+    let sort_syncing = Rc::new(std::cell::Cell::new(false));
+
+    let year_dd = gtk4::DropDown::from_strings(&["Jump to Year"]);
+    year_dd.set_tooltip_text(Some("Scroll to year"));
+    year_dd.set_visible(false);
+    let years_syncing = Rc::new(std::cell::Cell::new(false));
+    let years_rendered: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+
     let search_entry = gtk4::SearchEntry::builder()
         .placeholder_text("Search photos...")
         .width_request(180)
@@ -1018,6 +1078,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     subbar.append(&search_entry);
     subbar.append(&filter_box);
     subbar.append(&places_dd);
+    subbar.append(&sort_dd);
+    subbar.append(&year_dd);
     subbar.append(&layout_box);
 
     let progress_bar = gtk4::ProgressBar::builder()
@@ -1467,6 +1529,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let places_dd = places_dd.clone();
         let places_syncing = Rc::clone(&places_syncing);
         let places_rendered = Rc::clone(&places_rendered);
+        let sort_dd = sort_dd.clone();
+        let sort_syncing = Rc::clone(&sort_syncing);
+        let year_dd = year_dd.clone();
+        let years_syncing = Rc::clone(&years_syncing);
+        let years_rendered = Rc::clone(&years_rendered);
         let layout_box = layout_box.clone();
         let people_count_label = people_count_label.clone();
         let people_flow = people_flow.clone();
@@ -2024,8 +2091,118 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     places_syncing.set(false);
                 }
             }
+
+            let show_photos_controls = sess.active_section == LibrarySection::Photos;
+            sort_dd.set_visible(show_photos_controls);
+            if show_photos_controls {
+                let want_sort = match sess.sort_mode {
+                    SortMode::Newest => 0,
+                    SortMode::Oldest => 1,
+                    SortMode::Name => 2,
+                    SortMode::Largest => 3,
+                };
+                if sort_dd.selected() != want_sort {
+                    sort_syncing.set(true);
+                    sort_dd.set_selected(want_sort);
+                    sort_syncing.set(false);
+                }
+            }
+
+            let mut years: Vec<i32> = Vec::new();
+            if show_photos_controls {
+                let ai_on = st.ai_enabled;
+                let mut seen_y = HashSet::new();
+                for it in filtered_items(sess, ai_on) {
+                    let y = unix_year(it.mtime_secs);
+                    if y >= 1970 && y <= 2100 && seen_y.insert(y) {
+                        years.push(y);
+                    }
+                }
+                years.sort_by(|a, b| b.cmp(a));
+            }
+            year_dd.set_visible(show_photos_controls && !years.is_empty());
+            if !years.is_empty() && *years_rendered.borrow() != years {
+                years_syncing.set(true);
+                let mut labels = Vec::with_capacity(years.len() + 1);
+                labels.push("Jump to Year".to_string());
+                for y in &years {
+                    labels.push(y.to_string());
+                }
+                let str_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                year_dd.set_model(Some(&gtk4::StringList::new(&str_refs)));
+                year_dd.set_selected(0);
+                *years_rendered.borrow_mut() = years;
+                years_syncing.set(false);
+            }
         })
     };
+
+    {
+        let state = Rc::clone(&state);
+        let refresh_ui = Rc::clone(&refresh_ui);
+        let sort_syncing = Rc::clone(&sort_syncing);
+        sort_dd.connect_selected_notify(move |dd| {
+            if sort_syncing.get() {
+                return;
+            }
+            let mode = match dd.selected() {
+                1 => SortMode::Oldest,
+                2 => SortMode::Name,
+                3 => SortMode::Largest,
+                _ => SortMode::Newest,
+            };
+            {
+                let mut st = state.borrow_mut();
+                if let Some(sess) = st.active_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
+                    sess.sort_mode = mode;
+                }
+            }
+            refresh_ui();
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        let years_syncing = Rc::clone(&years_syncing);
+        let years_rendered = Rc::clone(&years_rendered);
+        let flow_grid = flow_grid.clone();
+        let grid_scroll = grid_scroll.clone();
+        let table_list = table_list.clone();
+        let table_scroll = table_scroll.clone();
+        year_dd.connect_selected_notify(move |dd| {
+            if years_syncing.get() {
+                return;
+            }
+            let sel = dd.selected();
+            if sel == 0 {
+                return;
+            }
+            let target_year = years_rendered.borrow().get((sel - 1) as usize).copied();
+            if let Some(yr) = target_year {
+                let st = state.borrow();
+                let ai_on = st.ai_enabled;
+                if let Some(sess) = st.active_udid.as_ref().and_then(|u| st.sessions.get(u)) {
+                    let list = filtered_items(sess, ai_on);
+                    if let Some(idx) = list.iter().position(|it| unix_year(it.mtime_secs) == yr) {
+                        if sess.view_mode == ViewMode::Table {
+                            if let Some(row) = table_list.row_at_index(idx as i32)
+                                && let Some(rect) = row.compute_bounds(&table_list)
+                            {
+                                table_scroll.vadjustment().set_value(rect.y() as f64);
+                            }
+                        } else if let Some(child) = flow_grid.child_at_index(idx as i32)
+                            && let Some(rect) = child.compute_bounds(&flow_grid)
+                        {
+                            grid_scroll.vadjustment().set_value(rect.y() as f64);
+                        }
+                    }
+                }
+            }
+            years_syncing.set(true);
+            dd.set_selected(0);
+            years_syncing.set(false);
+        });
+    }
 
     {
         let state = Rc::clone(&state);
