@@ -184,7 +184,9 @@ impl AiDatabase {
             .query_row([], |r| r.get(0))
             .ok();
         Ok(existing_model.map(|m| {
-            if m.contains("s2") {
+            if m.contains("l-14") || m.contains("l14") {
+                "ultra".to_string()
+            } else if m.contains("s2") {
                 "accurate".to_string()
             } else {
                 "light".to_string()

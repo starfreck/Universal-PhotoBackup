@@ -135,8 +135,10 @@ impl MobileClipEngine {
     }
 
     pub fn embed_image(&self, img: &DynamicImage) -> Result<Vec<f32>, BackupError> {
-        let data = preprocess_clip_image(img);
-        let tensor = Tensor::from_array((vec![1usize, 3, CLIP_IMAGE_SIZE as usize, CLIP_IMAGE_SIZE as usize], data))
+        let sz = self.pack.image_size();
+        let (mean, std) = self.pack.image_norm();
+        let data = preprocess_clip_image_for(img, sz, mean, std);
+        let tensor = Tensor::from_array((vec![1usize, 3, sz as usize, sz as usize], data))
             .map_err(|e| BackupError::Device(format!("Vision tensor failed: {e}")))?;
         let mut session = self
             .vision
@@ -191,9 +193,17 @@ impl MobileClipEngine {
 
 /// Shortest-edge bilinear resize to 256, center-crop 256x256, and CLIP-normalized NCHW `[1,3,256,256]`.
 pub fn preprocess_clip_image(img: &DynamicImage) -> Vec<f32> {
+    preprocess_clip_image_for(img, CLIP_IMAGE_SIZE, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+}
+
+pub fn preprocess_clip_image_for(
+    img: &DynamicImage,
+    target: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
     let w = img.width().max(1);
     let h = img.height().max(1);
-    let target = CLIP_IMAGE_SIZE;
 
     let (new_w, new_h) = if w < h {
         let scaled_h = ((h as f64) * (target as f64) / (w as f64)).round().max(target as f64) as u32;
@@ -214,9 +224,9 @@ pub fn preprocess_clip_image(img: &DynamicImage) -> Vec<f32> {
     let (g_plane, b_plane) = rest.split_at_mut(plane);
 
     for (i, px) in cropped.pixels().enumerate() {
-        r_plane[i] = px[0] as f32 / 255.0;
-        g_plane[i] = px[1] as f32 / 255.0;
-        b_plane[i] = px[2] as f32 / 255.0;
+        r_plane[i] = (px[0] as f32 / 255.0 - mean[0]) / std[0];
+        g_plane[i] = (px[1] as f32 / 255.0 - mean[1]) / std[1];
+        b_plane[i] = (px[2] as f32 / 255.0 - mean[2]) / std[2];
     }
     nchw
 }

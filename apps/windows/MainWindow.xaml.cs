@@ -161,8 +161,10 @@ public sealed partial class MainWindow : Window
     private string? _aiDbPackId;
     private bool _aiLightReady;
     private bool _aiAccurateReady;
+    private bool _aiUltraReady;
     private ulong _aiLightBytes;
     private ulong _aiAccurateBytes;
+    private ulong _aiUltraBytes;
     private bool _aiReady;
     private ulong _aiModelsBytes;
     private bool _aiDownloading;
@@ -271,7 +273,7 @@ public sealed partial class MainWindow : Window
                 if (doc.RootElement.TryGetProperty("ai_faces_enabled", out var af)) _aiFacesEnabled = af.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_videos_enabled", out var av)) _aiVideosEnabled = av.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_pack_id", out var ap) && ap.GetString() is string pid)
-                    _aiPackId = pid == "accurate" ? "accurate" : "light";
+                    _aiPackId = pid is "accurate" or "ultra" ? pid : "light";
             }
         }
         catch { }
@@ -801,8 +803,10 @@ public sealed partial class MainWindow : Window
             _aiDbPackId = root.TryGetProperty("db_pack_id", out var dp) ? dp.GetString() : null;
             _aiLightReady = root.TryGetProperty("light_ready", out var lr) ? lr.GetBoolean() : _aiLightReady;
             _aiAccurateReady = root.TryGetProperty("accurate_ready", out var ar) ? ar.GetBoolean() : _aiAccurateReady;
+            _aiUltraReady = root.TryGetProperty("ultra_ready", out var ur) ? ur.GetBoolean() : _aiUltraReady;
             _aiLightBytes = root.TryGetProperty("light_bytes", out var lb) ? lb.GetUInt64() : _aiLightBytes;
             _aiAccurateBytes = root.TryGetProperty("accurate_bytes", out var ab) ? ab.GetUInt64() : _aiAccurateBytes;
+            _aiUltraBytes = root.TryGetProperty("ultra_bytes", out var ub) ? ub.GetUInt64() : _aiUltraBytes;
             _aiIndexedCount = root.TryGetProperty("indexed_count", out var ic) ? ic.GetInt32() : 0;
             _aiTotalCount = root.TryGetProperty("total_count", out var tc) ? tc.GetInt32() : 0;
             _aiVideoIndexedCount = root.TryGetProperty("video_indexed_count", out var vic) ? vic.GetInt32() : 0;
@@ -1483,7 +1487,8 @@ public sealed partial class MainWindow : Window
             var aiPackBox = new ComboBox { Header = "AI Model Pack", HorizontalAlignment = HorizontalAlignment.Stretch };
             aiPackBox.Items.Add("Light / Fast (~128 MB)");
             aiPackBox.Items.Add("Accurate (~432 MB)");
-            aiPackBox.SelectedIndex = _aiPackId == "accurate" ? 1 : 0;
+            aiPackBox.Items.Add("Ultra (~823 MB)");
+            aiPackBox.SelectedIndex = _aiPackId == "ultra" ? 2 : (_aiPackId == "accurate" ? 1 : 0);
             var aiFacesSw = new ToggleSwitch { Header = "Detect Faces & People", IsOn = _aiFacesEnabled };
             var aiVideosSw = new ToggleSwitch { Header = "Index Video Keyframes", IsOn = _aiVideosEnabled };
             var aiDownloadBar = new ProgressBar { Maximum = 1.0, Value = _aiDownloadProgress, Visibility = _aiDownloading ? Visibility.Visible : Visibility.Collapsed };
@@ -1559,7 +1564,7 @@ public sealed partial class MainWindow : Window
             aiPackBox.SelectionChanged += async (_, _) =>
             {
                 if (packUpdating) return;
-                var target = aiPackBox.SelectedIndex == 1 ? "accurate" : "light";
+                var target = aiPackBox.SelectedIndex == 2 ? "ultra" : (aiPackBox.SelectedIndex == 1 ? "accurate" : "light");
                 if (target == _aiPackId) return;
                 var clearExisting = false;
                 if ((_aiIndexedCount > 0 || _aiDbBytes > 0) && !string.IsNullOrEmpty(_aiDbPackId) && _aiDbPackId != target)
@@ -1588,7 +1593,7 @@ public sealed partial class MainWindow : Window
                 {
                     _worker?.Send(new { type = "ai_clear_index", udid = _activeUdid, backup_dir = _backupDir });
                 }
-                var packReady = target == "accurate" ? _aiAccurateReady : _aiLightReady;
+                var packReady = target == "ultra" ? _aiUltraReady : (target == "accurate" ? _aiAccurateReady : _aiLightReady);
                 _aiReady = packReady;
                 if (_aiEnabled && !packReady)
                 {

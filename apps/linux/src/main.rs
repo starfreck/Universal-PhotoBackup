@@ -602,6 +602,7 @@ fn load_ai_pack_id() -> String {
         .join("uphotobackup")
         .join("ai_pack_id");
     match fs::read_to_string(p) {
+        Ok(s) if s.trim() == "ultra" => "ultra".to_string(),
         Ok(s) if s.trim() == "accurate" => "accurate".to_string(),
         _ => "light".to_string(),
     }
@@ -615,7 +616,12 @@ fn save_ai_pack_id(val: &str) {
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(p, if val == "accurate" { "accurate" } else { "light" });
+    let norm = match val {
+        "ultra" => "ultra",
+        "accurate" => "accurate",
+        _ => "light",
+    };
+    let _ = fs::write(p, norm);
 }
 
 fn worker_binary() -> PathBuf {
@@ -4103,11 +4109,11 @@ fn open_settings_dialog(
         .css_classes(["destructive-action"])
         .valign(gtk4::Align::Center)
         .build();
-    let ai_pack_list = gtk4::StringList::new(&["Light / Fast (~128 MB)", "Accurate (~432 MB)"]);
+    let ai_pack_list = gtk4::StringList::new(&["Light / Fast (~128 MB)", "Accurate (~432 MB)", "Ultra (~823 MB)"]);
     let ai_pack_row = adw::ComboRow::builder()
         .title("AI Model Pack")
         .model(&ai_pack_list)
-        .selected(if state.borrow().ai_pack_id == "accurate" { 1 } else { 0 })
+        .selected(match state.borrow().ai_pack_id.as_str() { "ultra" => 2, "accurate" => 1, _ => 0 })
         .build();
     let ai_unused_pack_btn = gtk4::Button::builder()
         .label("Remove Unused Pack")
@@ -4150,7 +4156,7 @@ fn open_settings_dialog(
             if pack_guard.get() {
                 return;
             }
-            let target = if row.selected() == 1 { "accurate" } else { "light" };
+            let target = match row.selected() { 2 => "ultra", 1 => "accurate", _ => "light" };
             let (curr, need_confirm) = {
                 let st = st_pk.borrow();
                 let need = st.selected_udid.as_ref().and_then(|u| st.sessions.get(u)).is_some_and(|s| {

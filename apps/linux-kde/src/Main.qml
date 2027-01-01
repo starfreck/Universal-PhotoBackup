@@ -689,9 +689,9 @@ Kirigami.ApplicationWindow {
             Controls.Switch { Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
             Controls.ComboBox {
                 Kirigami.FormData.label: "AI Model Pack:"
-                model: ["Light / Fast (~128 MB)", "Accurate (~432 MB)"]
-                currentIndex: bridge.aiPackId === "accurate" ? 1 : 0
-                onActivated: bridge.requestPackSwitch(currentIndex === 1 ? "accurate" : "light")
+                model: ["Light / Fast (~128 MB)", "Accurate (~432 MB)", "Ultra (~823 MB)"]
+                currentIndex: bridge.aiPackId === "ultra" ? 2 : (bridge.aiPackId === "accurate" ? 1 : 0)
+                onActivated: bridge.requestPackSwitch(currentIndex === 2 ? "ultra" : (currentIndex === 1 ? "accurate" : "light"))
             }
             Controls.Switch { Kirigami.FormData.label: "Detect Faces & People:"; checked: bridge.aiFacesEnabled; onToggled: bridge.aiFacesEnabled = checked }
             Controls.Switch { Kirigami.FormData.label: "Index Video Keyframes:"; checked: bridge.aiVideosEnabled; onToggled: bridge.aiVideosEnabled = checked }

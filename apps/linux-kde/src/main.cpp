@@ -458,7 +458,7 @@ public:
         if (clearIndex && !activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
             send({{"type", "ai_clear_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
         }
-        const bool packReady = (newPack == "accurate") ? aiAccurateReady_ : aiLightReady_;
+        const bool packReady = (newPack == "ultra") ? aiUltraReady_ : ((newPack == "accurate") ? aiAccurateReady_ : aiLightReady_);
         aiReady_ = packReady;
         if (aiEnabled_ && !packReady) {
             aiDownloading_ = true;
@@ -1213,7 +1213,7 @@ private:
         aiFacesEnabled_ = loadBoolPref("ai_faces_enabled", true);
         aiVideosEnabled_ = loadBoolPref("ai_videos_enabled", true);
         aiPackId_ = configs_["_prefs"].toObject()["ai_pack_id"].toString("light");
-        if (aiPackId_ != "accurate") aiPackId_ = QStringLiteral("light");
+        if (aiPackId_ != "accurate" && aiPackId_ != "ultra") aiPackId_ = QStringLiteral("light");
     }
 
     void saveStringPref(const QString& key, const QString& val) {
@@ -1536,8 +1536,10 @@ private:
             aiDbPackId_ = ev["db_pack_id"].toString();
             aiLightReady_ = ev["light_ready"].toBool(aiLightReady_);
             aiAccurateReady_ = ev["accurate_ready"].toBool(aiAccurateReady_);
+            aiUltraReady_ = ev["ultra_ready"].toBool(aiUltraReady_);
             aiLightBytes_ = ev["light_bytes"].toDouble(aiLightBytes_);
             aiAccurateBytes_ = ev["accurate_bytes"].toDouble(aiAccurateBytes_);
+            aiUltraBytes_ = ev["ultra_bytes"].toDouble(aiUltraBytes_);
             aiIndexedCount_ = ev["indexed_count"].toInt(0);
             aiTotalCount_ = ev["total_count"].toInt(0);
             aiVideoIndexedCount_ = ev["video_indexed_count"].toInt(0);
@@ -1772,8 +1774,10 @@ private:
     QString pendingPackSwitch_;
     bool aiLightReady_{false};
     bool aiAccurateReady_{false};
+    bool aiUltraReady_{false};
     double aiLightBytes_{0.0};
     double aiAccurateBytes_{0.0};
+    double aiUltraBytes_{0.0};
     bool aiPromptDismissed_{false};
     bool aiReady_{false};
     double aiModelsBytes_{0.0};

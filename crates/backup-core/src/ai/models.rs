@@ -21,6 +21,7 @@ pub enum ModelPack {
     #[default]
     Light,
     Accurate,
+    Ultra,
 }
 
 impl ModelPack {
@@ -28,12 +29,14 @@ impl ModelPack {
         match self {
             ModelPack::Light => "light",
             ModelPack::Accurate => "accurate",
+            ModelPack::Ultra => "ultra",
         }
     }
 
     pub fn from_id(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "accurate" => ModelPack::Accurate,
+            "ultra" => ModelPack::Ultra,
             _ => ModelPack::Light,
         }
     }
@@ -42,6 +45,7 @@ impl ModelPack {
         match self {
             ModelPack::Light => "mobileclip2-s0-onnx",
             ModelPack::Accurate => "mobileclip2-s2-onnx",
+            ModelPack::Ultra => "mobileclip2-l-14-onnx",
         }
     }
 
@@ -49,17 +53,38 @@ impl ModelPack {
         match self {
             ModelPack::Light => "Light / Fast",
             ModelPack::Accurate => "Accurate",
+            ModelPack::Ultra => "Ultra",
+        }
+    }
+
+    pub fn image_size(self) -> u32 {
+        match self {
+            ModelPack::Ultra => 224,
+            _ => 256,
+        }
+    }
+
+    pub fn image_norm(self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            ModelPack::Ultra => (
+                [0.48145466, 0.4578275, 0.40821073],
+                [0.26862954, 0.26130258, 0.27577711],
+            ),
+            _ => ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]),
         }
     }
 
     pub fn vision_file(self) -> &'static str {
-        "vision_model.onnx"
+        match self {
+            ModelPack::Ultra => "vision_model_int8.onnx",
+            _ => "vision_model.onnx",
+        }
     }
 
     pub fn text_file(self) -> &'static str {
         match self {
             ModelPack::Light => "text_model_quantized.onnx",
-            ModelPack::Accurate => "text_model_int8.onnx",
+            ModelPack::Accurate | ModelPack::Ultra => "text_model_int8.onnx",
         }
     }
 
@@ -71,6 +96,7 @@ impl ModelPack {
         match self {
             ModelPack::Light => "det_500m.onnx",
             ModelPack::Accurate => "det_10g.onnx",
+            ModelPack::Ultra => "scrfd_10g_bnkps.onnx",
         }
     }
 
@@ -78,6 +104,7 @@ impl ModelPack {
         match self {
             ModelPack::Light => "w600k_mbf.onnx",
             ModelPack::Accurate => "w600k_r50.onnx",
+            ModelPack::Ultra => "glintr100.onnx",
         }
     }
 
@@ -85,6 +112,7 @@ impl ModelPack {
         match self {
             ModelPack::Light => LIGHT_ASSETS,
             ModelPack::Accurate => ACCURATE_ASSETS,
+            ModelPack::Ultra => ULTRA_ASSETS,
         }
     }
 }
@@ -160,6 +188,39 @@ const ACCURATE_ASSETS: &[ModelAsset] = &[
         url: "https://huggingface.co/WePrompt/buffalo_l/resolve/main/w600k_r50.onnx",
         expected_bytes: 174_383_860,
         sha256: "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+    },
+];
+
+const ULTRA_ASSETS: &[ModelAsset] = &[
+    ModelAsset {
+        filename: "vision_model_int8.onnx",
+        url: "https://huggingface.co/AX1Y2JP/MobileCLIP2-L-14-ONNX/resolve/main/onnx/vision_model_int8.onnx",
+        expected_bytes: 347_764_569,
+        sha256: "f5b2652eaceab44b61922a15cbb4d69797cbe66a400376d767fe6f45c900ec89",
+    },
+    ModelAsset {
+        filename: "text_model_int8.onnx",
+        url: "https://huggingface.co/AX1Y2JP/MobileCLIP2-L-14-ONNX/resolve/main/onnx/text_model_int8.onnx",
+        expected_bytes: 196_200_776,
+        sha256: "596ab12dfbc3597f9fde0f7dc6eda54e7f155fc423ef76cfc912a16aee4c956b",
+    },
+    ModelAsset {
+        filename: "tokenizer.json",
+        url: "https://huggingface.co/AX1Y2JP/MobileCLIP2-L-14-ONNX/resolve/main/tokenizer.json",
+        expected_bytes: 1_878_452,
+        sha256: "d297d752c67fbf7a1248a461dc4c0505a92cc131a92142fd5b61dfa8911913ab",
+    },
+    ModelAsset {
+        filename: "scrfd_10g_bnkps.onnx",
+        url: "https://huggingface.co/DIAMONIK7777/antelopev2/resolve/main/scrfd_10g_bnkps.onnx",
+        expected_bytes: 16_923_827,
+        sha256: "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    },
+    ModelAsset {
+        filename: "glintr100.onnx",
+        url: "https://huggingface.co/DIAMONIK7777/antelopev2/resolve/main/glintr100.onnx",
+        expected_bytes: 260_665_334,
+        sha256: "4ab1d6435d639628a6f3e5008dd4f929edf4c4124b1a7169e1048f9fef534cdf",
     },
 ];
 
@@ -314,11 +375,15 @@ pub fn is_pack_face_ready(pack: ModelPack) -> bool {
 }
 
 pub fn is_ai_ready() -> bool {
-    is_pack_ready(ModelPack::Light) || is_pack_ready(ModelPack::Accurate)
+    is_pack_ready(ModelPack::Light)
+        || is_pack_ready(ModelPack::Accurate)
+        || is_pack_ready(ModelPack::Ultra)
 }
 
 pub fn is_face_ai_ready() -> bool {
-    is_pack_face_ready(ModelPack::Light) || is_pack_face_ready(ModelPack::Accurate)
+    is_pack_face_ready(ModelPack::Light)
+        || is_pack_face_ready(ModelPack::Accurate)
+        || is_pack_face_ready(ModelPack::Ultra)
 }
 
 fn dir_files_bytes(dir: &Path) -> u64 {

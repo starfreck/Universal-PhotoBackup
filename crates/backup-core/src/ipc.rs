@@ -442,6 +442,10 @@ pub enum WorkerEvent {
         light_bytes: u64,
         #[serde(default)]
         accurate_bytes: u64,
+        #[serde(default)]
+        ultra_ready: bool,
+        #[serde(default)]
+        ultra_bytes: u64,
     },
     AiDownloadProgress {
         udid: String,
@@ -459,6 +463,8 @@ pub enum WorkerEvent {
         light_ready: bool,
         #[serde(default)]
         accurate_ready: bool,
+        #[serde(default)]
+        ultra_ready: bool,
     },
     AiIndexProgress {
         udid: String,

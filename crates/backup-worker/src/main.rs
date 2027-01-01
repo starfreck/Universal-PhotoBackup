@@ -68,6 +68,8 @@ fn emit_ai_status(
         accurate_ready: is_pack_ready(ModelPack::Accurate),
         light_bytes: pack_disk_usage_bytes(ModelPack::Light),
         accurate_bytes: pack_disk_usage_bytes(ModelPack::Accurate),
+        ultra_ready: is_pack_ready(ModelPack::Ultra),
+        ultra_bytes: pack_disk_usage_bytes(ModelPack::Ultra),
     });
 }
 
@@ -881,6 +883,7 @@ async fn main() {
                                 pack_id: pack.id().to_string(),
                                 light_ready: is_pack_ready(ModelPack::Light),
                                 accurate_ready: is_pack_ready(ModelPack::Accurate),
+                                ultra_ready: is_pack_ready(ModelPack::Ultra),
                             });
                             emit_ai_status(&udid_ev, backup_dir.as_deref(), false, pack);
                         }
@@ -977,6 +980,7 @@ async fn main() {
                         pack_id: pack.id().to_string(),
                         light_ready: is_pack_ready(ModelPack::Light),
                         accurate_ready: is_pack_ready(ModelPack::Accurate),
+                        ultra_ready: is_pack_ready(ModelPack::Ultra),
                     });
                 }
 

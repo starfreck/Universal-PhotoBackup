@@ -449,8 +449,10 @@ final class DeviceSession: ObservableObject {
     @Published var aiDbPackId: String?
     @Published var aiLightReady: Bool = false
     @Published var aiAccurateReady: Bool = false
+    @Published var aiUltraReady: Bool = false
     @Published var aiLightBytes: UInt64 = 0
     @Published var aiAccurateBytes: UInt64 = 0
+    @Published var aiUltraBytes: UInt64 = 0
     @Published var aiDownloading: Bool = false
     @Published var aiDownloadProgress: Double = 0
     @Published var aiDownloadDetail: String = ""
@@ -1755,8 +1757,10 @@ final class AppStore: ObservableObject {
     }
     @Published var aiLightReady: Bool = false
     @Published var aiAccurateReady: Bool = false
+    @Published var aiUltraReady: Bool = false
     @Published var aiLightBytes: UInt64 = 0
     @Published var aiAccurateBytes: UInt64 = 0
+    @Published var aiUltraBytes: UInt64 = 0
     @Published var pendingPackSwitch: String?
     @Published var aiReady: Bool = false
     @Published var aiModelsBytes: UInt64 = 0
@@ -1788,8 +1792,10 @@ final class AppStore: ObservableObject {
             aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
             aiLightReady = event["light_ready"] as? Bool ?? aiLightReady
             aiAccurateReady = event["accurate_ready"] as? Bool ?? aiAccurateReady
+            aiUltraReady = event["ultra_ready"] as? Bool ?? aiUltraReady
             aiLightBytes = (event["light_bytes"] as? NSNumber)?.uint64Value ?? aiLightBytes
             aiAccurateBytes = (event["accurate_bytes"] as? NSNumber)?.uint64Value ?? aiAccurateBytes
+            aiUltraBytes = (event["ultra_bytes"] as? NSNumber)?.uint64Value ?? aiUltraBytes
             aiDownloading = false
         case "ai_download_progress":
             let dl = (event["downloaded_bytes"] as? NSNumber)?.doubleValue ?? 0
@@ -1853,7 +1859,7 @@ final class AppStore: ObservableObject {
 
     private func applyPackSwitch(to newPack: String, activeUdid: String?, clearFolderIndex: Bool) {
         aiPackId = newPack
-        let packReady = (newPack == "accurate") ? aiAccurateReady : aiLightReady
+        let packReady = newPack == "ultra" ? aiUltraReady : (newPack == "accurate" ? aiAccurateReady : aiLightReady)
         aiReady = packReady
         if let udid = activeUdid, let sess = sessions[udid], let cfg = configs[udid] {
             if clearFolderIndex && !cfg.backupDir.isEmpty {
@@ -1886,7 +1892,7 @@ final class AppStore: ObservableObject {
         aiEnabled = enabled
         if enabled {
             aiPromptDismissed = false
-            let packReady = (aiPackId == "accurate") ? aiAccurateReady : aiLightReady
+            let packReady = aiPackId == "ultra" ? aiUltraReady : (aiPackId == "accurate" ? aiAccurateReady : aiLightReady)
             if let udid = activeUdid, let sess = sessions[udid] {
                 if !packReady {
                     sess.downloadAiModels(cfg: configs[udid], packId: aiPackId)

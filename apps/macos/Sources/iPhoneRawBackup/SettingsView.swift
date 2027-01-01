@@ -181,8 +181,9 @@ struct SettingsView: View {
                     get: { store.aiPackId },
                     set: { store.requestPackSwitch(to: $0, activeUdid: activeSettingsUdid) }
                 )) {
-                    Text("Light / Fast (~128 MB)").tag("light")
+                    Text("Light (~128 MB)").tag("light")
                     Text("Accurate (~432 MB)").tag("accurate")
+                    Text("Ultra (~823 MB)").tag("ultra")
                 }
                 .pickerStyle(.segmented)
                 if store.aiEnabled {
@@ -202,7 +203,7 @@ struct SettingsView: View {
                     }
                 } else if store.aiReady {
                     let modelSize = ByteCountFormatter.string(fromByteCount: Int64(store.aiModelsBytes), countStyle: .file)
-                    let activeLabel = store.aiPackId == "accurate" ? "Accurate" : "Light / Fast"
+                    let activeLabel = store.aiPackId == "ultra" ? "Ultra" : (store.aiPackId == "accurate" ? "Accurate" : "Light / Fast")
                     LabeledContent("Downloaded Models & Runtime", value: "\(activeLabel) • \(modelSize)")
                 } else {
                     LabeledContent("Models & Runtime", value: "Not downloaded")
@@ -298,7 +299,7 @@ struct SettingsView: View {
                     store.pendingPackSwitch = nil
                 }
             } message: {
-                let targetName = store.pendingPackSwitch == "accurate" ? "Accurate (~432 MB)" : "Light / Fast (~128 MB)"
+                let targetName = store.pendingPackSwitch == "ultra" ? "Ultra (~823 MB)" : (store.pendingPackSwitch == "accurate" ? "Accurate (~432 MB)" : "Light / Fast (~128 MB)")
                 Text("Switching to \(targetName) will clear this folder's existing AI index and face clusters so vectors from different models never mix. You can re-index right after.")
             }
             Section("Safety & Deduplication") {

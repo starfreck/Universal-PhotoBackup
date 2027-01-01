@@ -40,7 +40,7 @@
     { "key": "organize_by_month", "type": "bool", "default": false, "description": "Organize newly backed-up files into YYYY/MM/ subfolders" },
     { "key": "allow_wifi", "type": "bool", "default": false, "description": "Discover paired iOS devices over local Wi-Fi via usbmuxd" },
     { "key": "ai_enabled", "type": "bool", "default": false, "description": "Opt-in on-device semantic search stored in .uphotobackup/ai.db (full opt-out deletes index and downloaded models/runtime)" },
-    { "key": "ai_pack_id", "type": "string", "default": "light", "description": "Selectable AI model pack stored under <cache>/uphotobackup/ai/<pack_id>/ ('light' MobileCLIP2-S0 + buffalo_sc ~128 MB, 'accurate' MobileCLIP2-S2 + buffalo_l ~432 MB)" },
+    { "key": "ai_pack_id", "type": "string", "default": "light", "description": "Selectable AI model pack stored under <cache>/uphotobackup/ai/<pack_id>/ ('light' MobileCLIP2-S0 + buffalo_sc ~128 MB, 'accurate' MobileCLIP2-S2 + buffalo_l ~432 MB, 'ultra' MobileCLIP2-L-14 + antelopev2 ~823 MB)" },
     { "key": "ai_faces_enabled", "type": "bool", "default": true, "description": "Detect faces and cluster people into .uphotobackup/ai.db during AI indexing" },
     { "key": "ai_videos_enabled", "type": "bool", "default": true, "description": "Extract up to 8 keyframes per backed-up video and index for semantic video search" }
   ],
