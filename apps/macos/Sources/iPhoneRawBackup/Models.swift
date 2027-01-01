@@ -502,6 +502,7 @@ final class DeviceSession: ObservableObject {
     var onAiGlobalEvent: (([String: Any]) -> Void)?
 
     var mockSourceDir: String?
+    private var didRescanForPlaces: Bool = false
     private var worker: WorkerClient?
     private var lastConfig: DeviceConfig?
     private var inspectorLoadTask: Task<Void, Never>?
@@ -1717,6 +1718,14 @@ final class DeviceSession: ObservableObject {
                     let c = d["count"] as? Int ?? 0
                     return PlaceSummary(name: n, count: c)
                 }
+            }
+            if !self.places.isEmpty,
+               !self.items.isEmpty,
+               !self.items.contains(where: { $0.location != nil }),
+               !self.didRescanForPlaces,
+               let cfg = self.lastConfig {
+                self.didRescanForPlaces = true
+                self.scan(cfg: cfg)
             }
         case "error":
             let wasAiBusy = self.aiDownloading || self.aiIndexing
