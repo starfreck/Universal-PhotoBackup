@@ -1332,8 +1332,9 @@ private:
             }
             if (!q.isEmpty()) {
                 const bool nameHit = m["file_name"].toString().toLower().contains(q);
+                const bool locHit = m["location"].toString().toLower().contains(q);
                 const bool aiHit = useAi && aiSearchScores_.contains(rp);
-                if (!nameHit && !aiHit) continue;
+                if (!nameHit && !locHit && !aiHit) continue;
             }
             m["thumb_path"] = thumbs_.value(rp);
             m["match_timestamp_ms"] = aiSearchTimestamps_.contains(rp) ? QVariant::fromValue(aiSearchTimestamps_.value(rp)) : QVariant(-1);
@@ -1571,6 +1572,7 @@ private:
             if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
                 send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"pack_id", aiPackId_}});
                 send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+            send({{"type", "index_places"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
             }
             emit aiChanged();
         } else if (type == "ai_index_progress") {
@@ -1608,6 +1610,7 @@ private:
             }
             if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
                 send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+            send({{"type", "index_places"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
             }
             emit aiChanged();
         } else if (type == "ai_people_list") {

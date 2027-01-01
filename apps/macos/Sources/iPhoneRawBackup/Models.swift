@@ -124,6 +124,7 @@ struct MediaItemInfo: Codable, Identifiable, Hashable {
     var liveVideoPath: String?
     var isScreenshot: Bool?
     var yearMonth: String?
+    var location: String?
 
     var id: String { remotePath }
     var isAae: Bool { fileName.lowercased().hasSuffix(".aae") }
@@ -139,7 +140,14 @@ struct MediaItemInfo: Codable, Identifiable, Hashable {
         case liveVideoPath = "live_video_path"
         case isScreenshot = "is_screenshot"
         case yearMonth = "year_month"
+        case location
     }
+}
+
+struct PlaceSummary: Identifiable, Hashable {
+    let name: String
+    let count: Int
+    var id: String { name }
 }
 
 struct AiSkippedItem: Identifiable, Hashable {
@@ -477,6 +485,8 @@ final class DeviceSession: ObservableObject {
     @Published var aiDuplicateGroups: [AiDuplicateGroup] = []
     @Published var showDuplicatesSheet: Bool = false
     @Published var lastSelectedAnchorId: String?
+    @Published var places: [PlaceSummary] = []
+    @Published var selectedPlace: String? { didSet { rebuildFilteredItems() } }
     @Published var aiSearchScores: [String: Double] = [:]
     @Published var aiSearchTimestamps: [String: UInt64] = [:]
     @Published var aiSearchQuery: String = ""
@@ -534,6 +544,9 @@ final class DeviceSession: ObservableObject {
         if let mockSourceDir { cmd["mock_source_dir"] = mockSourceDir }
         worker?.send(cmd)
         refreshAiStatus(cfg: cfg)
+        if !cfg.backupDir.isEmpty {
+            worker?.send(["type": "index_places", "udid": device.udid, "backup_dir": cfg.backupDir])
+        }
     }
 
     func refreshAiStatus(cfg: DeviceConfig, packId: String? = nil) {
@@ -632,10 +645,14 @@ final class DeviceSession: ObservableObject {
             if hasPersonFilter && !personFilterPaths.contains(item.remotePath) {
                 continue
             }
+            if let selPlace = selectedPlace, item.location != selPlace {
+                continue
+            }
             if !query.isEmpty {
                 let nameHit = item.fileName.localizedCaseInsensitiveContains(query)
+                let locHit = item.location?.localizedCaseInsensitiveContains(query) ?? false
                 let aiHit = useAi && aiSearchScores[item.remotePath] != nil
-                if !nameHit && !aiHit { continue }
+                if !nameHit && !locHit && !aiHit { continue }
             }
             matches.append(item)
         }
@@ -1693,6 +1710,14 @@ final class DeviceSession: ObservableObject {
             let exported = event["exported_count"] as? Int ?? 0
             let failed = event["failed_count"] as? Int ?? 0
             self.statusLine = "Exported \(exported) file(s)\(failed > 0 ? " (\(failed) failed)" : "")"
+        case "places_list":
+            if let arr = event["places"] as? [[String: Any]] {
+                self.places = arr.compactMap { d in
+                    guard let n = d["name"] as? String else { return nil }
+                    let c = d["count"] as? Int ?? 0
+                    return PlaceSummary(name: n, count: c)
+                }
+            }
         case "error":
             let wasAiBusy = self.aiDownloading || self.aiIndexing
             self.aiDownloading = false

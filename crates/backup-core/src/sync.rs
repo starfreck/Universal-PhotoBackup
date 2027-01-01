@@ -390,6 +390,7 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
     let existing_files = existing_res.unwrap_or_default();
 
     index.upsert_dir_cache(&updated_dirs)?;
+    let loc_map = index.load_locations_by_hash().unwrap_or_default();
     let mut on_device = HashSet::with_capacity(remote_files.len());
     let mut items: Vec<MediaItemInfo> = remote_files
         .into_iter()
@@ -401,6 +402,10 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
             } else {
                 FileStatus::Pending
             };
+            let location = known
+                .get(&rf.remote_path)
+                .and_then(|k| loc_map.get(&k.blake3_hex))
+                .cloned();
             MediaItemInfo {
                 remote_path: rf.remote_path,
                 file_name: rf.file_name,
@@ -412,6 +417,7 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
                 live_video_path: None,
                 is_screenshot: false,
                 year_month: None,
+                location,
             }
         })
         .collect();
@@ -421,6 +427,7 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
         if !on_device.contains(remote_path)
             && existing_files.contains(&entry.dest_name.replace('\\', "/"))
         {
+            let location = loc_map.get(&entry.blake3_hex).cloned();
             items.push(MediaItemInfo {
                 remote_path: remote_path.clone(),
                 file_name: entry.dest_name.clone(),
@@ -432,6 +439,7 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
                 live_video_path: None,
                 is_screenshot: false,
                 year_month: None,
+                location,
             });
         }
     }
@@ -450,6 +458,7 @@ pub fn scan_offline_folder(
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
+    let loc_map = index.load_locations_by_hash().unwrap_or_default();
     let existing_files = collect_existing_rel_paths(backup_dir);
     let mut items = Vec::with_capacity(known.len());
 
@@ -465,6 +474,7 @@ pub fn scan_offline_folder(
             .and_then(|n| n.to_str())
             .unwrap_or(&entry.dest_name)
             .to_string();
+        let location = loc_map.get(&entry.blake3_hex).cloned();
         items.push(MediaItemInfo {
             remote_path,
             file_name: leaf,
@@ -476,12 +486,57 @@ pub fn scan_offline_folder(
             live_video_path: None,
             is_screenshot: false,
             year_month: None,
+            location,
         });
     }
 
     items.sort_by(|a, b| a.file_name.cmp(&b.file_name));
     annotate_media_metadata(&mut items);
     Ok((meta_dir, items))
+}
+
+/// Incrementally parses EXIF GPS headers on un-scanned backed-up photos and maps them to nearest offline city.
+pub fn index_backup_places(udid: &str, backup_dir: &Path) -> Result<Vec<(String, usize)>, BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let mut index = BackupIndex::open(&meta_dir)?;
+    let known = index.load_known_map()?;
+    let scanned = index.scanned_location_hashes().unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut batch: Vec<(String, f64, f64, String, String)> = Vec::new();
+
+    for entry in known.values() {
+        if scanned.contains(&entry.blake3_hex) || !seen.insert(entry.blake3_hex.clone()) {
+            continue;
+        }
+        let lower = entry.dest_name.to_ascii_lowercase();
+        let is_img = lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".heic")
+            || lower.ends_with(".heif")
+            || lower.ends_with(".tiff")
+            || lower.ends_with(".tif");
+        if !is_img {
+            continue;
+        }
+        let full = backup_dir.join(&entry.dest_name);
+        if let Some((lat, lon)) = crate::geo::parse_exif_gps_from_path(&full) {
+            if let Some((city, country)) = crate::geo::nearest_city(lat, lon) {
+                batch.push((entry.blake3_hex.clone(), lat, lon, city.to_string(), country.to_string()));
+            } else {
+                batch.push((entry.blake3_hex.clone(), lat, lon, String::new(), String::new()));
+            }
+        } else {
+            batch.push((entry.blake3_hex.clone(), 0.0, 0.0, String::new(), String::new()));
+        }
+        if batch.len() >= 250 {
+            let _ = index.upsert_locations_batch(&batch);
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        index.upsert_locations_batch(&batch)?;
+    }
+    index.list_places()
 }
 
 /// Annotates Live Photo pairs (`IMG_1234.HEIC` + sibling `.MOV`), screenshot heuristic, and `YYYY-MM`.
@@ -736,6 +791,7 @@ where
             live_video_path: None,
             is_screenshot: false,
             year_month: None,
+            location: None,
         });
     }
     emit(WorkerEvent::ScanComplete {

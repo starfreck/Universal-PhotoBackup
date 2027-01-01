@@ -232,6 +232,10 @@ fn item_matches_filter(
         .file_name
         .to_ascii_lowercase()
         .contains(&q.to_ascii_lowercase())
+        || item
+            .location
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(&q.to_ascii_lowercase()))
     {
         return true;
     }
@@ -370,6 +374,10 @@ impl DeviceSession {
                 pack_id: Some(load_ai_pack_id()),
             });
             w.send(&WorkerCommand::AiListPeople {
+                udid: udid.clone(),
+                backup_dir: bdir.clone(),
+            });
+            w.send(&WorkerCommand::IndexPlaces {
                 udid,
                 backup_dir: bdir,
             });

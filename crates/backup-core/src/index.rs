@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use crate::BackupError;
 use crate::lock::INDEX_DB_NAME;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Summary metrics persisted in `.iphone-backup/index.db`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -100,6 +100,18 @@ impl BackupIndex {
                  );
                  INSERT OR IGNORE INTO backup_stats(key, value_int)
                  SELECT 'last_backup_at', COALESCE(MAX(backed_up_at), 0) FROM backed_up_files;",
+            )?;
+        }
+
+        if current_ver < 3 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS media_locations (
+                     blake3_hex TEXT PRIMARY KEY,
+                     lat        REAL NOT NULL,
+                     lon        REAL NOT NULL,
+                     city       TEXT NOT NULL,
+                     country    TEXT NOT NULL
+                 );",
             )?;
         }
 
@@ -329,5 +341,80 @@ impl BackupIndex {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn scanned_location_hashes(&self) -> Result<std::collections::HashSet<String>, BackupError> {
+        let mut stmt = self.conn.prepare("SELECT blake3_hex FROM media_locations")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_locations_batch(
+        &mut self,
+        items: &[(String, f64, f64, String, String)],
+    ) -> Result<(), BackupError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO media_locations (blake3_hex, lat, lon, city, country)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(blake3_hex) DO UPDATE SET
+                    lat = excluded.lat,
+                    lon = excluded.lon,
+                    city = excluded.city,
+                    country = excluded.country",
+            )?;
+            for (hash, lat, lon, city, country) in items {
+                stmt.execute(params![hash, lat, lon, city, country])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Maps `blake3_hex -> "City, CC"` for all geotagged files.
+    pub fn load_locations_by_hash(&self) -> Result<HashMap<String, String>, BackupError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blake3_hex, city, country FROM media_locations WHERE city != ''")?;
+        let rows = stmt.query_map([], |row| {
+            let h: String = row.get(0)?;
+            let c: String = row.get(1)?;
+            let cc: String = row.get(2)?;
+            Ok((h, format!("{c}, {cc}")))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (h, label) = row?;
+            out.insert(h, label);
+        }
+        Ok(out)
+    }
+
+    /// Lists discovered cities `"City, CC"` with backed-up photo counts, sorted descending.
+    pub fn list_places(&self) -> Result<Vec<(String, usize)>, BackupError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.city || ', ' || m.country AS place, COUNT(*) AS cnt
+             FROM backed_up_files b
+             JOIN media_locations m ON m.blake3_hex = b.blake3_hex
+             WHERE m.city != ''
+             GROUP BY place
+             ORDER BY cnt DESC, place ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }

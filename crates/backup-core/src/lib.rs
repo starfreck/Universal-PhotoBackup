@@ -2,6 +2,7 @@
 pub mod ai;
 pub mod android;
 pub mod device;
+pub mod geo;
 pub mod index;
 pub mod ipc;
 pub mod lock;

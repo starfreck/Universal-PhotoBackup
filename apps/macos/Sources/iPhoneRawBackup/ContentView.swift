@@ -515,39 +515,58 @@ struct DeviceDetailView: View {
                     .padding(.vertical, 7)
                 }
 
-                if store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0 && session.activeSection == .photos {
+                if (!session.places.isEmpty || (store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0)) && session.activeSection == .photos {
                     Divider()
                     HStack(spacing: 8) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach([
-                                    ("Screenshots", "iphone", "screenshot phone screen app interface text"),
-                                    ("Documents", "doc.text", "document receipt invoice paper text page"),
-                                    ("Selfies", "person.crop.square", "selfie close up face portrait smiling"),
-                                    ("Night", "moon.stars", "night dark evening city lights sky"),
-                                ], id: \.0) { label, icon, query in
-                                    let isActive = session.searchText == query
-                                    if isActive {
-                                        Button {
-                                            session.searchText = ""
-                                        } label: {
-                                            Label(label, systemImage: icon)
+                                if !session.places.isEmpty {
+                                    Menu {
+                                        Button("All Places") {
+                                            session.selectedPlace = nil
                                         }
-                                        .controlSize(.small)
-                                        .buttonStyle(.borderedProminent)
-                                    } else {
-                                        Button {
-                                            session.searchText = query
-                                        } label: {
-                                            Label(label, systemImage: icon)
+                                        Divider()
+                                        ForEach(session.places.prefix(40)) { pl in
+                                            Button("\(pl.name) (\(pl.count))") {
+                                                session.selectedPlace = pl.name
+                                            }
                                         }
-                                        .controlSize(.small)
-                                        .buttonStyle(.bordered)
+                                    } label: {
+                                        Label(session.selectedPlace ?? "Places", systemImage: "mappin.and.ellipse")
+                                    }
+                                    .controlSize(.small)
+                                }
+                                if store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0 {
+                                    ForEach([
+                                        ("Screenshots", "iphone", "screenshot phone screen app interface text"),
+                                        ("Documents", "doc.text", "document receipt invoice paper text page"),
+                                        ("Selfies", "person.crop.square", "selfie close up face portrait smiling"),
+                                        ("Night", "moon.stars", "night dark evening city lights sky"),
+                                    ], id: \.0) { label, icon, query in
+                                        let isActive = session.searchText == query
+                                        if isActive {
+                                            Button {
+                                                session.searchText = ""
+                                            } label: {
+                                                Label(label, systemImage: icon)
+                                            }
+                                            .controlSize(.small)
+                                            .buttonStyle(.borderedProminent)
+                                        } else {
+                                            Button {
+                                                session.searchText = query
+                                            } label: {
+                                                Label(label, systemImage: icon)
+                                            }
+                                            .controlSize(.small)
+                                            .buttonStyle(.bordered)
+                                        }
                                     }
                                 }
-                                if !session.searchText.isEmpty {
+                                if !session.searchText.isEmpty || session.selectedPlace != nil {
                                     Button("Clear") {
                                         session.searchText = ""
+                                        session.selectedPlace = nil
                                     }
                                     .controlSize(.small)
                                 }
@@ -1045,6 +1064,11 @@ struct DeviceDetailView: View {
                         .foregroundStyle(.secondary)
                     Text(item.status.label)
                         .font(.caption.weight(.medium))
+                    if let loc = item.location, !loc.isEmpty {
+                        Label(loc, systemImage: "mappin.and.ellipse")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if let dest = item.destName {
                         let fullURL = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)

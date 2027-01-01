@@ -28,7 +28,8 @@
     "ai_list_skipped",
     "ai_find_duplicates",
     "mirror_backup",
-    "export_files"
+    "export_files",
+    "index_places"
   ],
   "settings": [
     { "key": "backup_dir", "type": "path", "default": "", "description": "Dedicated locked folder per device UDID" },

@@ -17,15 +17,16 @@ use backup_core::device::{
 };
 use backup_core::index::BackupIndex;
 use backup_core::ipc::{
-    AiPersonDto, AiSearchMatchDto, AiSkippedDto, FileStatus, WorkerCommand, WorkerEvent,
+    AiPersonDto, AiSearchMatchDto, AiSkippedDto, FileStatus, PlaceSummaryDto, WorkerCommand,
+    WorkerEvent,
 };
 use backup_core::lock::ensure_folder_lock;
 use backup_core::power::SleepGuard;
 use backup_core::sync::{
     MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
-    export_backed_up_files, import_existing_backup_with_report, migrate_backup_layout,
-    mirror_backup_folder, run_backup_with_layout, scan_device, scan_offline_folder,
-    verify_backup_sampled_with_progress,
+    export_backed_up_files, import_existing_backup_with_report, index_backup_places,
+    migrate_backup_layout, mirror_backup_folder, run_backup_with_layout, scan_device,
+    scan_offline_folder, verify_backup_sampled_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_face_avatars_streaming,
@@ -1364,6 +1365,20 @@ async fn main() {
                             avatar_path,
                         });
                     });
+                });
+            }
+            WorkerCommand::IndexPlaces { udid, backup_dir } => {
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(places) = index_backup_places(&udid, &backup_dir) {
+                        let dtos = places
+                            .into_iter()
+                            .map(|(name, count)| PlaceSummaryDto { name, count })
+                            .collect();
+                        emit_event(&WorkerEvent::PlacesList { udid, places: dtos });
+                    }
                 });
             }
             WorkerCommand::AiListSkipped { udid, backup_dir } => {

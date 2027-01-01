@@ -225,6 +225,11 @@ pub enum WorkerCommand {
         #[serde(default)]
         max_window_secs: Option<i64>,
     },
+    /// Incrementally index EXIF GPS locations into `.uphotobackup/index.db` and emit `PlacesList`.
+    IndexPlaces {
+        udid: String,
+        backup_dir: PathBuf,
+    },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
     /// Terminate the worker process.
@@ -258,6 +263,15 @@ pub struct MediaItemInfo {
     pub is_screenshot: bool,
     #[serde(default)]
     pub year_month: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+/// Discovered city/country summary from EXIF GPS metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaceSummaryDto {
+    pub name: String,
+    pub count: usize,
 }
 
 /// Unreadable/corrupt item skipped during AI indexing.
@@ -528,6 +542,10 @@ pub enum WorkerEvent {
         exported_count: usize,
         failed_count: usize,
         dest_dir: PathBuf,
+    },
+    PlacesList {
+        udid: String,
+        places: Vec<PlaceSummaryDto>,
     },
     Error {
         udid: String,

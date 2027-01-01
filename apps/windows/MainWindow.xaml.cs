@@ -23,8 +23,9 @@ public sealed class MediaItemView : INotifyPropertyChanged
     private ImageSource? _thumbImage;
     private string _status;
     private string? _destName;
+    private string? _location;
 
-    public MediaItemView(string remotePath, string name, string type, ulong size, long mtimeSecs, string status, string? destName)
+    public MediaItemView(string remotePath, string name, string type, ulong size, long mtimeSecs, string status, string? destName, string? location = null)
     {
         RemotePath = remotePath;
         Name = name;
@@ -33,6 +34,7 @@ public sealed class MediaItemView : INotifyPropertyChanged
         MtimeSecs = mtimeSecs;
         _status = status;
         _destName = destName;
+        _location = location;
     }
 
     public string RemotePath { get; }
@@ -40,6 +42,7 @@ public sealed class MediaItemView : INotifyPropertyChanged
     public string Type { get; }
     public ulong Size { get; }
     public long MtimeSecs { get; }
+    public string? Location => _location;
     public string SizeLabel => $"{Size:N0} B";
 
     public string Status
@@ -575,7 +578,10 @@ public sealed partial class MainWindow : Window
                 string? destName = it.TryGetProperty("dest_name", out var dn) && dn.ValueKind == JsonValueKind.String
                     ? dn.GetString()
                     : null;
-                _items.Add(new MediaItemView(remotePath, name, ext, size, mtime, status, destName));
+                string? loc = it.TryGetProperty("location", out var lc) && lc.ValueKind == JsonValueKind.String
+                    ? lc.GetString()
+                    : null;
+                _items.Add(new MediaItemView(remotePath, name, ext, size, mtime, status, destName, loc));
             }
             _totalPendingBytes = root.TryGetProperty("total_pending_bytes", out var tpb) ? tpb.GetDouble() : 0;
             _dedupSavedBytes = root.TryGetProperty("dedup_saved_bytes", out var dsb) ? dsb.GetUInt64() : 0;
@@ -1155,6 +1161,7 @@ public sealed partial class MainWindow : Window
             if (inPersonDetail && !_personFilterPaths.Contains(i.RemotePath)) return false;
             if (string.IsNullOrEmpty(query)) return true;
             if (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!string.IsNullOrEmpty(i.Location) && i.Location.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
             return useAi && _aiSearchScores.ContainsKey(i.RemotePath);
         });
         _filtered = useAi
@@ -1346,7 +1353,8 @@ public sealed partial class MainWindow : Window
             if (InspMovePersonBtn is not null) InspMovePersonBtn.Visibility = inPersonDetail && _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             if (InspNotPersonBtn is not null) InspNotPersonBtn.Visibility = inPersonDetail ? Visibility.Visible : Visibility.Collapsed;
             InspName.Text = _selectedItem.Name;
-            InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}";
+            var locSuffix = !string.IsNullOrEmpty(_selectedItem.Location) ? $" • {_selectedItem.Location}" : "";
+            InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}{locSuffix}";
             if (_backupDir is not null && _selectedItem.DestName is { Length: > 0 } dest)
             {
                 var fullPath = Path.Combine(_backupDir, dest);
@@ -2287,6 +2295,7 @@ public sealed partial class MainWindow : Window
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
         _worker?.Send(new { type = "ai_status", udid = _activeUdid, backup_dir = _backupDir });
         _worker?.Send(new { type = "ai_list_people", udid = _activeUdid, backup_dir = _backupDir });
+        _worker?.Send(new { type = "index_places", udid = _activeUdid, backup_dir = _backupDir });
     }
 
     private void UpdateRetryFailedButton()
