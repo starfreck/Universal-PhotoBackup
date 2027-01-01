@@ -19,7 +19,8 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(minWidth: 540, idealWidth: 580, maxWidth: 820, minHeight: 480, idealHeight: 680, maxHeight: .infinity)
+        .frame(minWidth: 540, idealWidth: 580, maxWidth: .infinity, minHeight: 460, idealHeight: 680, maxHeight: .infinity)
+        .background(ResizableSettingsWindowAccessor())
         .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
@@ -331,5 +332,27 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+}
+
+private struct ResizableSettingsWindowAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            guard let win = view.window else { return }
+            win.styleMask.insert(.resizable)
+            win.minSize = NSSize(width: 540, height: 460)
+            win.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            guard let win = nsView.window else { return }
+            if !win.styleMask.contains(.resizable) {
+                win.styleMask.insert(.resizable)
+            }
+        }
     }
 }
