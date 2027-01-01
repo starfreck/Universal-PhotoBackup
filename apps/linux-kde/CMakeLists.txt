@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(universal-photobackup-kde VERSION 0.5.0 LANGUAGES CXX)
+project(universal-photobackup-kde VERSION 0.5.1 LANGUAGES CXX)
 if(DEFINED APP_VERSION_OVERRIDE)
     set(APP_VERSION "${APP_VERSION_OVERRIDE}")
 else()

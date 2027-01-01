@@ -141,7 +141,7 @@ public:
 #ifdef APP_VERSION
         return QStringLiteral(APP_VERSION);
 #else
-        return QStringLiteral("0.5.0");
+        return QStringLiteral("0.5.1");
 #endif
     }
     bool updateChecking() const { return updateChecking_; }
@@ -2024,7 +2024,7 @@ int main(int argc, char** argv) {
 #ifdef APP_VERSION
     app.setApplicationVersion(QStringLiteral(APP_VERSION));
 #else
-    app.setApplicationVersion(QStringLiteral("0.5.0"));
+    app.setApplicationVersion(QStringLiteral("0.5.1"));
 #endif
     QQuickStyle::setStyle("org.kde.desktop");
 

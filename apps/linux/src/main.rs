@@ -2175,7 +2175,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             };
             {
                 let mut st = state.borrow_mut();
-                if let Some(sess) = st.active_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
+                if let Some(sess) = st.selected_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
                     sess.sort_mode = mode;
                 }
             }
@@ -2203,7 +2203,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             if let Some(yr) = target_year {
                 let st = state.borrow();
                 let ai_on = st.ai_enabled;
-                if let Some(sess) = st.active_udid.as_ref().and_then(|u| st.sessions.get(u)) {
+                if let Some(sess) = st.selected_udid.as_ref().and_then(|u| st.sessions.get(u)) {
                     let list = filtered_items(sess, ai_on);
                     if let Some(idx) = list.iter().position(|it| unix_year(it.mtime_secs) == yr) {
                         if sess.view_mode == ViewMode::Table {
@@ -2237,7 +2237,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let sel = dd.selected();
             {
                 let mut st = state.borrow_mut();
-                if let Some(sess) = st.active_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
+                if let Some(sess) = st.selected_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
                     sess.selected_place = if sel == 0 {
                         None
                     } else {
