@@ -19,7 +19,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(minWidth: 540, idealWidth: 580, maxWidth: .infinity, minHeight: 460, idealHeight: 680, maxHeight: .infinity)
+        .frame(minWidth: 680, idealWidth: 715, maxWidth: .infinity, minHeight: 520, idealHeight: 680, maxHeight: .infinity)
         .background(ResizableSettingsWindowAccessor())
         .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
@@ -341,7 +341,8 @@ private struct ResizableSettingsWindowAccessor: NSViewRepresentable {
         DispatchQueue.main.async {
             guard let win = view.window else { return }
             win.styleMask.insert(.resizable)
-            win.minSize = NSSize(width: 540, height: 460)
+            win.minSize = NSSize(width: 680, height: 520)
+            win.setContentSize(NSSize(width: 715, height: 680))
             win.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         }
         return view
