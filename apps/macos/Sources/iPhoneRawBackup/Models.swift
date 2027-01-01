@@ -788,7 +788,7 @@ final class DeviceSession: ObservableObject {
     nonisolated private static func cropFaceAvatarSync(url: URL, person: AiPersonInfo) -> CGImage? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 768,
             kCGImageSourceShouldCacheImmediately: true,
@@ -1185,7 +1185,7 @@ final class DeviceSession: ObservableObject {
             return (try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)))?.image
         }
         let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: 256,
             kCGImageSourceShouldCacheImmediately: true,

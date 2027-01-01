@@ -132,7 +132,9 @@ where
         // Fetch 128 KiB EXIF prefix over USB; only download full image (<= 50 MiB) when EXIF thumbnail missing.
         // Never stream multi-GB .MOV/.MP4 videos over USB just to generate a thumbnail.
         let prefix = src.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
-        if extract_exif_thumbnail(&prefix).is_some() {
+        if extract_exif_thumbnail(&prefix).is_some()
+            && read_exif_thumbnail_orientation(&prefix).is_some()
+        {
             jobs.push(DecodeJob::Bytes {
                 remote_path: remote_path.clone(),
                 bytes: prefix,
@@ -184,8 +186,9 @@ where
                 } => {
                     let orientation = read_exif_orientation(&bytes[..bytes.len().min(PREFIX_READ_BYTES)]);
                     if is_prefix_only
+                        && let Some(t_orient) = read_exif_thumbnail_orientation(&bytes[..bytes.len().min(PREFIX_READ_BYTES)])
                         && let Some(exif_bytes) = extract_exif_thumbnail(&bytes)
-                        && resize_and_save_jpeg_oriented(&exif_bytes, &out_path, orientation).is_ok()
+                        && resize_and_save_jpeg_oriented(&exif_bytes, &out_path, t_orient).is_ok()
                     {
                         Some((remote_path, out_path))
                     } else if matches!(
@@ -275,7 +278,7 @@ pub fn device_thumb_cache_dir(udid: &str) -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
         .collect();
-    base.join("iphone-backup").join("thumbs_v2").join(safe_udid)
+    base.join("iphone-backup").join("thumbs_v3").join(safe_udid)
 }
 
 /// Computes a deterministic cache file path for a remote media item.
@@ -330,11 +333,11 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
         }
     }
 
-    // Fast path 2: Fetch first 128 KiB over USB for embedded EXIF JPEG thumbnail.
+    // Fast path 2: Fetch first 128 KiB over USB for embedded EXIF JPEG thumbnail when orientation is unambiguous.
     let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
-    let prefix_orientation = read_exif_orientation(&prefix);
-    if let Some(thumb_bytes) = extract_exif_thumbnail(&prefix)
-        && resize_and_save_jpeg_oriented(&thumb_bytes, &out_path, prefix_orientation).is_ok()
+    if let Some(t_orient) = read_exif_thumbnail_orientation(&prefix)
+        && let Some(thumb_bytes) = extract_exif_thumbnail(&prefix)
+        && resize_and_save_jpeg_oriented(&thumb_bytes, &out_path, t_orient).is_ok()
     {
         return Ok(Some(out_path));
     }
@@ -399,8 +402,9 @@ fn thumbnail_from_local_file(local_path: &Path, out_path: &Path, ext: &str) -> b
     ) {
         if let Some(head) = read_file_prefix(local_path, PREFIX_READ_BYTES) {
             let orient = read_exif_orientation(&head);
-            if let Some(exif_thumb) = extract_exif_thumbnail(&head)
-                && resize_and_save_jpeg_oriented(&exif_thumb, out_path, orient).is_ok()
+            if let Some(t_orient) = read_exif_thumbnail_orientation(&head)
+                && let Some(exif_thumb) = extract_exif_thumbnail(&head)
+                && resize_and_save_jpeg_oriented(&exif_thumb, out_path, t_orient).is_ok()
             {
                 return true;
             }
@@ -587,6 +591,23 @@ fn read_exif_orientation(prefix: &[u8]) -> u32 {
         .ok()
         .and_then(|e| e.get_field(exif::Tag::Orientation, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0)))
         .unwrap_or(1)
+}
+
+fn read_exif_thumbnail_orientation(prefix: &[u8]) -> Option<u32> {
+    let exif = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(prefix))
+        .ok()?;
+    let primary = exif
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1);
+    if let Some(thumb) = exif
+        .get_field(exif::Tag::Orientation, exif::In::THUMBNAIL)
+        .and_then(|f| f.value.get_uint(0))
+    {
+        return Some(thumb);
+    }
+    (primary == 1).then_some(1)
 }
 
 fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
