@@ -1320,6 +1320,22 @@ public sealed partial class MainWindow : Window
         LayoutToggleIcon.Glyph = isTable ? "\uE80A" : "\uE8FD";
     }
 
+    private void OnPreviewClick(object sender, RoutedEventArgs e)
+    {
+        if (_backupDir is not null && _selectedItem?.DestName is { Length: > 0 } dest)
+        {
+            var path = Path.Combine(_backupDir, dest);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+                }
+                catch { }
+            }
+        }
+    }
+
     private void OnRevealClick(object sender, RoutedEventArgs e)
     {
         if (_backupDir is not null && _selectedItem?.DestName is { Length: > 0 } dest)

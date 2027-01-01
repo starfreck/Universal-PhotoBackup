@@ -839,41 +839,66 @@ struct DeviceDetailView: View {
 
                     if let dest = item.destName {
                         let fullURL = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
-                        Button("Quick Look") {
-                            QuickLookCoordinator.shared.preview(url: fullURL)
-                        }
-                        .frame(maxWidth: .infinity)
-
-                        Button("Reveal in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([fullURL])
-                        }
-                        .frame(maxWidth: .infinity)
-
-                        if session.activeSection == .people, let selCid = session.selectedPersonClusterId {
-                            if session.aiPeople.count > 1 {
-                                Button("Move to Another Person...") {
-                                    session.reassignRequest = ReassignPersonRequest(sourceClusterId: selCid, remotePaths: [item.remotePath])
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    QuickLookCoordinator.shared.preview(url: fullURL)
+                                } label: {
+                                    Label("Quick Look", systemImage: "eye")
+                                        .frame(maxWidth: .infinity)
                                 }
-                                .frame(maxWidth: .infinity)
-                            }
-                            Button("Not This Person", role: .destructive) {
-                                session.unassignPhotosFromPerson(clusterId: selCid, remotePaths: [item.remotePath], cfg: cfg)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
+                                .controlSize(.regular)
 
-                        Button("Delete from Disk", role: .destructive) {
-                            session.showDeleteConfirm = true
-                        }
-                        .frame(maxWidth: .infinity)
-                        .confirmationDialog(
-                            "Delete \(item.fileName) from backup disk?",
-                            isPresented: $session.showDeleteConfirm
-                        ) {
-                            Button("Delete", role: .destructive) {
-                                session.deleteFromDisk(item: item, cfg: cfg)
+                                Button {
+                                    NSWorkspace.shared.activateFileViewerSelecting([fullURL])
+                                } label: {
+                                    Label("Reveal", systemImage: "folder")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .controlSize(.regular)
+                                .help("Reveal in Finder")
                             }
-                            Button("Cancel", role: .cancel) {}
+
+                            if session.activeSection == .people, let selCid = session.selectedPersonClusterId {
+                                Divider()
+                                    .padding(.vertical, 2)
+                                if session.aiPeople.count > 1 {
+                                    Button {
+                                        session.reassignRequest = ReassignPersonRequest(sourceClusterId: selCid, remotePaths: [item.remotePath])
+                                    } label: {
+                                        Label("Move to Person...", systemImage: "person.2")
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .controlSize(.regular)
+                                }
+                                Button(role: .destructive) {
+                                    session.unassignPhotosFromPerson(clusterId: selCid, remotePaths: [item.remotePath], cfg: cfg)
+                                } label: {
+                                    Label("Not This Person", systemImage: "person.crop.circle.badge.minus")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .controlSize(.regular)
+                            }
+
+                            Divider()
+                                .padding(.vertical, 2)
+
+                            Button(role: .destructive) {
+                                session.showDeleteConfirm = true
+                            } label: {
+                                Label("Delete from Disk", systemImage: "trash")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .controlSize(.regular)
+                            .confirmationDialog(
+                                "Delete \(item.fileName) from backup disk?",
+                                isPresented: $session.showDeleteConfirm
+                            ) {
+                                Button("Delete", role: .destructive) {
+                                    session.deleteFromDisk(item: item, cfg: cfg)
+                                }
+                                Button("Cancel", role: .cancel) {}
+                            }
                         }
                     }
                     Spacer()

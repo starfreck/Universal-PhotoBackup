@@ -67,10 +67,33 @@
                             </Border>
                             <TextBlock x:Name="InspName" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
                             <TextBlock x:Name="InspMeta" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                            <Button Content="Reveal in Explorer" HorizontalAlignment="Stretch" Click="OnRevealClick" />
-                            <Button x:Name="InspMovePersonBtn" Content="Move to Another Person..." Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspMovePersonClick" />
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button Grid.Column="0" HorizontalAlignment="Stretch" Click="OnPreviewClick" ToolTipService.ToolTip="Open Preview">
+                                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                        <FontIcon Glyph="&#xE890;" FontSize="13" />
+                                        <TextBlock Text="Preview" />
+                                    </StackPanel>
+                                </Button>
+                                <Button Grid.Column="1" HorizontalAlignment="Stretch" Click="OnRevealClick" ToolTipService.ToolTip="Reveal in Explorer">
+                                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                        <FontIcon Glyph="&#xE838;" FontSize="13" />
+                                        <TextBlock Text="Reveal" />
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+                            <MenuFlyoutSeparator />
+                            <Button x:Name="InspMovePersonBtn" Content="Move to Person..." Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspMovePersonClick" />
                             <Button x:Name="InspNotPersonBtn" Content="Not This Person" Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspNotPersonClick" />
-                            <Button Content="Delete from Disk" HorizontalAlignment="Stretch" Click="OnDeleteClick" />
+                            <Button HorizontalAlignment="Stretch" Click="OnDeleteClick">
+                                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                                    <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                                    <TextBlock Text="Delete from Disk" />
+                                </StackPanel>
+                            </Button>
                         </StackPanel>
                     </Border>
                 </SplitView.Pane>

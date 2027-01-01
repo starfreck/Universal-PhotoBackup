@@ -586,15 +586,32 @@ Kirigami.ApplicationWindow {
                 }
                 opacity: 0.75
             }
-            RowLayout {
-                Controls.Button {
-                    text: "Reveal on Disk"
-                    enabled: Boolean(bridge.selectedItem.dest_name)
-                    onClicked: bridge.revealSelected()
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Controls.Button {
+                        Layout.fillWidth: true
+                        text: "Preview"
+                        icon.name: "quickopen"
+                        enabled: Boolean(bridge.selectedItem.dest_name)
+                        onClicked: bridge.previewSelected()
+                    }
+                    Controls.Button {
+                        Layout.fillWidth: true
+                        text: "Reveal"
+                        icon.name: "folder-open"
+                        enabled: Boolean(bridge.selectedItem.dest_name)
+                        onClicked: bridge.revealSelected()
+                    }
                 }
                 Controls.Button {
+                    Layout.fillWidth: true
                     visible: bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0 && bridge.aiPeople.length > 1
-                    text: "Move to Another Person..."
+                    text: "Move to Person..."
+                    icon.name: "user-group-properties"
                     onClicked: {
                         reassignPhotoCombo.model = bridge.mergeTargetLabels()
                         reassignPhotoCombo.currentIndex = 0
@@ -604,15 +621,20 @@ Kirigami.ApplicationWindow {
                     }
                 }
                 Controls.Button {
+                    Layout.fillWidth: true
                     visible: bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0
                     text: "Not This Person"
+                    icon.name: "list-remove-user"
                     onClicked: {
                         bridge.unassignPhotosFromPerson([bridge.selectedItem.remote_path])
                         inspectorSheet.close()
                     }
                 }
+                Kirigami.Separator { Layout.fillWidth: true }
                 Controls.Button {
+                    Layout.fillWidth: true
                     text: "Delete from Disk"
+                    icon.name: "edit-delete"
                     enabled: Boolean(bridge.selectedItem.dest_name)
                     onClicked: {
                         bridge.deleteSelected()

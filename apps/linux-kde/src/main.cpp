@@ -1115,10 +1115,19 @@ public:
         send({{"type", "delete_from_disk"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"remote_path", rp}, {"dest_name", dn}, {"remove_orphan_aae", pruneAae_}});
     }
 
+    Q_INVOKABLE void previewSelected() {
+        const QString dn = selectedItem_["dest_name"].toString();
+        if (!backupDir_.isEmpty() && !dn.isEmpty()) {
+            const QString full = backupDir_ + "/" + dn;
+            if (QFileInfo::exists(full)) QDesktopServices::openUrl(QUrl::fromLocalFile(full));
+        }
+    }
+
     Q_INVOKABLE void revealSelected() {
         const QString dn = selectedItem_["dest_name"].toString();
         if (!backupDir_.isEmpty() && !dn.isEmpty()) {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(backupDir_ + "/" + dn));
+            const QFileInfo fi(backupDir_ + "/" + dn);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(fi.exists() ? fi.absolutePath() : backupDir_));
         } else {
             revealBackupDir();
         }

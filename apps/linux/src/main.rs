@@ -1101,9 +1101,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .halign(gtk4::Align::Start)
         .css_classes(["caption", "dim-label"])
         .build();
-    let insp_reveal = gtk4::Button::with_label("Reveal in Files");
+    let insp_actions_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .homogeneous(true)
+        .build();
+    let insp_preview = gtk4::Button::builder()
+        .label("Preview")
+        .tooltip_text("Open with default viewer")
+        .build();
+    let insp_reveal = gtk4::Button::builder()
+        .label("Reveal")
+        .tooltip_text("Reveal in Files")
+        .build();
+    insp_actions_row.append(&insp_preview);
+    insp_actions_row.append(&insp_reveal);
     let insp_move_person = gtk4::Button::builder()
-        .label("Move to Another Person...")
+        .label("Move to Person...")
         .visible(false)
         .build();
     let insp_not_person = gtk4::Button::builder()
@@ -1111,6 +1125,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .css_classes(["destructive-action"])
         .visible(false)
         .build();
+    let insp_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     let insp_delete = gtk4::Button::builder()
         .label("Delete from Disk")
         .css_classes(["destructive-action"])
@@ -1133,9 +1148,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     inspector_box.append(&insp_image);
     inspector_box.append(&insp_name);
     inspector_box.append(&insp_meta);
-    inspector_box.append(&insp_reveal);
+    inspector_box.append(&insp_actions_row);
     inspector_box.append(&insp_move_person);
     inspector_box.append(&insp_not_person);
+    inspector_box.append(&insp_sep);
     inspector_box.append(&insp_delete);
 
     let main_split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -2272,12 +2288,36 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
     {
         let st = Rc::clone(&state);
+        insp_preview.connect_clicked(move |_| {
+            let st = st.borrow();
+            if let Some(udid) = &st.selected_udid
+                && let Some(cfg) = st.configs.get(udid)
+                && let Some(sess) = st.sessions.get(udid)
+                && let Some(item) = &sess.selected_item
+                && let Some(dest) = &item.dest_name
+            {
+                let path = cfg.backup_dir.join(dest);
+                if path.exists() {
+                    let _ = Command::new("xdg-open").arg(&path).spawn();
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
         insp_reveal.connect_clicked(move |_| {
             let st = st.borrow();
             if let Some(udid) = &st.selected_udid
                 && let Some(cfg) = st.configs.get(udid)
             {
-                let _ = Command::new("xdg-open").arg(&cfg.backup_dir).spawn();
+                let target = st
+                    .sessions
+                    .get(udid)
+                    .and_then(|s| s.selected_item.as_ref())
+                    .and_then(|it| it.dest_name.as_ref())
+                    .and_then(|dn| cfg.backup_dir.join(dn).parent().map(|p| p.to_path_buf()))
+                    .unwrap_or_else(|| cfg.backup_dir.clone());
+                let _ = Command::new("xdg-open").arg(&target).spawn();
             }
         });
     }
