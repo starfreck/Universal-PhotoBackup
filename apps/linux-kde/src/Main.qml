@@ -694,8 +694,20 @@ Kirigami.ApplicationWindow {
     Kirigami.OverlaySheet {
         id: settingsSheet
         title: "Settings"
+        ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+            Controls.TabBar {
+                id: settingsTabBar
+                Layout.fillWidth: true
+                Controls.TabButton { text: "Devices" }
+                Controls.TabButton { text: "General" }
+                Controls.TabButton { text: "AI" }
+                Controls.TabButton { text: "About" }
+            }
         Kirigami.FormLayout {
+            Layout.fillWidth: true
             RowLayout {
+                visible: settingsTabBar.currentIndex === 0
                 Kirigami.FormData.label: "Locked Folder:"
                 Controls.Label { text: bridge.backupDir.length ? bridge.backupDir : "Not selected" }
                 Controls.Button { text: "Choose..."; onClicked: folderDialog.open() }
@@ -706,47 +718,52 @@ Kirigami.ApplicationWindow {
                     onClicked: removeFolderDialog.open()
                 }
             }
-            Controls.Switch { Kirigami.FormData.label: "Auto-Backup on Connect:"; checked: bridge.autoBackup; onToggled: bridge.autoBackup = checked }
-            Controls.Switch { Kirigami.FormData.label: "Include Videos:"; checked: bridge.includeVideos; onToggled: bridge.includeVideos = checked }
-            Controls.Switch { visible: !bridge.isAndroid; Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
-            Controls.Switch { visible: !bridge.isAndroid; Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
-            Controls.Switch { Kirigami.FormData.label: "Date Prefix (YYYY-MM-DD_):"; checked: bridge.datePrefix; onToggled: bridge.datePrefix = checked }
-            Controls.Switch { Kirigami.FormData.label: "Organize by Month (YYYY/MM/):"; checked: bridge.organizeByMonth; onToggled: bridge.organizeByMonth = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0; Kirigami.FormData.label: "Auto-Backup on Connect:"; checked: bridge.autoBackup; onToggled: bridge.autoBackup = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0; Kirigami.FormData.label: "Include Videos:"; checked: bridge.includeVideos; onToggled: bridge.includeVideos = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0 && !bridge.isAndroid; Kirigami.FormData.label: "Include .AAE Edits:"; checked: bridge.includeAae; onToggled: bridge.includeAae = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0 && !bridge.isAndroid; Kirigami.FormData.label: "Prune Orphan .AAE:"; checked: bridge.pruneAae; onToggled: bridge.pruneAae = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0; Kirigami.FormData.label: "Date Prefix (YYYY-MM-DD_):"; checked: bridge.datePrefix; onToggled: bridge.datePrefix = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 0; Kirigami.FormData.label: "Organize by Month (YYYY/MM/):"; checked: bridge.organizeByMonth; onToggled: bridge.organizeByMonth = checked }
             Controls.Button {
+                visible: settingsTabBar.currentIndex === 0
                 Kirigami.FormData.label: "Existing Files:"
                 text: "Reorganize Existing Files"
                 enabled: bridge.backupDir.length > 0
                 onClicked: bridge.migrateLayout()
             }
-            Controls.Switch { Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
-            Controls.Switch { Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 1; Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 2; Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
             Controls.ComboBox {
+                visible: settingsTabBar.currentIndex === 2
                 Kirigami.FormData.label: "AI Model Pack:"
                 model: ["Light / Fast (~128 MB)", "Accurate (~432 MB)", "Ultra (~823 MB)"]
                 currentIndex: bridge.aiPackId === "ultra" ? 2 : (bridge.aiPackId === "accurate" ? 1 : 0)
                 onActivated: bridge.requestPackSwitch(currentIndex === 2 ? "ultra" : (currentIndex === 1 ? "accurate" : "light"))
             }
-            Controls.Switch { Kirigami.FormData.label: "Detect Faces & People:"; checked: bridge.aiFacesEnabled; onToggled: bridge.aiFacesEnabled = checked }
-            Controls.Switch { Kirigami.FormData.label: "Index Video Keyframes:"; checked: bridge.aiVideosEnabled; onToggled: bridge.aiVideosEnabled = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 2; Kirigami.FormData.label: "Detect Faces & People:"; checked: bridge.aiFacesEnabled; onToggled: bridge.aiFacesEnabled = checked }
+            Controls.Switch { visible: settingsTabBar.currentIndex === 2; Kirigami.FormData.label: "Index Video Keyframes:"; checked: bridge.aiVideosEnabled; onToggled: bridge.aiVideosEnabled = checked }
             Controls.Label {
+                visible: settingsTabBar.currentIndex === 2
                 Kirigami.FormData.label: "AI Models:"
                 text: bridge.aiModelsText
                 opacity: 0.75
             }
             Controls.ProgressBar {
+                visible: settingsTabBar.currentIndex === 2 && bridge.aiDownloading
                 Kirigami.FormData.label: "Download:"
-                visible: bridge.aiDownloading
                 from: 0
                 to: 1
                 value: bridge.aiDownloadFraction
                 Layout.fillWidth: true
             }
             Controls.Label {
+                visible: settingsTabBar.currentIndex === 2
                 Kirigami.FormData.label: "Folder AI Index:"
                 text: bridge.aiFolderText
                 opacity: 0.75
             }
             RowLayout {
+                visible: settingsTabBar.currentIndex === 2
                 Kirigami.FormData.label: "AI Controls:"
                 spacing: Kirigami.Units.smallSpacing
                 Controls.Button {
@@ -771,21 +788,25 @@ Kirigami.ApplicationWindow {
                 }
             }
             Controls.Label {
+                visible: settingsTabBar.currentIndex === 3
                 Kirigami.FormData.label: "Summary:"
                 text: bridge.summaryLine.length ? bridge.summaryLine : "No duplicate savings recorded yet"
                 opacity: 0.75
             }
             Controls.Label {
+                visible: settingsTabBar.currentIndex === 3
                 Kirigami.FormData.label: "iPhone Tip:"
                 text: "Settings → Photos → Transfer to Mac or PC → Keep Originals"
                 opacity: 0.75
             }
             Controls.Label {
+                visible: settingsTabBar.currentIndex === 3
                 Kirigami.FormData.label: "Android Tip:"
                 text: "Plug in via USB and choose File Transfer / MTP (no USB Debugging needed)"
                 opacity: 0.75
             }
             RowLayout {
+                visible: settingsTabBar.currentIndex === 3
                 Kirigami.FormData.label: "About:"
                 spacing: Kirigami.Units.largeSpacing
                 Image {
@@ -801,6 +822,7 @@ Kirigami.ApplicationWindow {
                     Controls.Label { text: "Version 0.1.3 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
                 }
             }
+        }
         }
     }
 

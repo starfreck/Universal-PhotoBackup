@@ -1913,8 +1913,10 @@ public sealed partial class MainWindow : Window
             devicesPanel.Children.Add(migrateBtn);
             devicesPanel.Children.Add(summaryText);
 
+            var generalPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
+            generalPanel.Children.Add(wifiSw);
+
             var aiPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
-            aiPanel.Children.Add(wifiSw);
             aiPanel.Children.Add(aiSw);
             aiPanel.Children.Add(aiPackBox);
             aiPanel.Children.Add(aiFacesSw);
@@ -1929,9 +1931,10 @@ public sealed partial class MainWindow : Window
             aboutPanel.Children.Add(tipBanner);
             aboutPanel.Children.Add(androidTipBanner);
 
-            var pivot = new Pivot { MinWidth = 500 };
-            pivot.Items.Add(new PivotItem { Header = "Devices & Rules", Content = new ScrollViewer { Content = devicesPanel, MaxHeight = 420 } });
-            pivot.Items.Add(new PivotItem { Header = "General & AI", Content = new ScrollViewer { Content = aiPanel, MaxHeight = 420 } });
+            var pivot = new Pivot { MinWidth = 520 };
+            pivot.Items.Add(new PivotItem { Header = "Devices", Content = new ScrollViewer { Content = devicesPanel, MaxHeight = 420 } });
+            pivot.Items.Add(new PivotItem { Header = "General", Content = new ScrollViewer { Content = generalPanel, MaxHeight = 420 } });
+            pivot.Items.Add(new PivotItem { Header = "AI", Content = new ScrollViewer { Content = aiPanel, MaxHeight = 420 } });
             pivot.Items.Add(new PivotItem { Header = "About", Content = new ScrollViewer { Content = aboutPanel, MaxHeight = 420 } });
 
             var dlg = new ContentDialog { Title = "Settings", Content = pivot, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };

@@ -180,7 +180,7 @@ struct DeviceSession {
     ai_search_scores: HashMap<String, f32>,
     ai_search_timestamps: HashMap<String, u64>,
     ai_search_gen: u64,
-    places: Vec<backup_core::ipc::PlaceSummary>,
+    places: Vec<backup_core::ipc::PlaceSummaryDto>,
     selected_place: Option<String>,
     did_rescan_for_places: bool,
 }
@@ -4295,6 +4295,10 @@ fn open_settings_dialog(
     conn_group.add(&sw_wifi);
     general_page.add(&conn_group);
 
+    let ai_page = adw::PreferencesPage::builder()
+        .title("AI")
+        .icon_name("system-search-symbolic")
+        .build();
     let ai_group = adw::PreferencesGroup::builder()
         .title("On-Device AI Search (Opt-In)")
         .description("100% offline semantic search, face clustering, and video keyframe indexing (~165 MB download). Disable or remove models anytime to reclaim space.")
@@ -4657,7 +4661,7 @@ fn open_settings_dialog(
     ai_group.add(&ai_models_row);
     ai_group.add(&ai_dl_progress);
     ai_group.add(&ai_folder_row);
-    general_page.add(&ai_group);
+    ai_page.add(&ai_group);
 
     let dialog_alive = Rc::new(std::cell::Cell::new(true));
     {
@@ -4831,6 +4835,7 @@ fn open_settings_dialog(
 
     dialog.add(&devices_page);
     dialog.add(&general_page);
+    dialog.add(&ai_page);
     dialog.add(&about_page);
     dialog.present(Some(parent));
 }

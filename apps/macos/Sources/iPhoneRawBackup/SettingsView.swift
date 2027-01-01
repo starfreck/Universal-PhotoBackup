@@ -16,6 +16,9 @@ struct SettingsView: View {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
 
+            aiTab
+                .tabItem { Label("AI", systemImage: "sparkles") }
+
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
@@ -172,6 +175,27 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section("Safety & Deduplication") {
+                LabeledContent("Folder Lock", value: "1 Device = 1 Folder")
+                LabeledContent("Duplicate Handling", value: "Automatic (BLAKE3)")
+                LabeledContent("Database", value: "Portable per-folder SQLite")
+            }
+            Section("Thumbnail Cache") {
+                LabeledContent("Cache Limit", value: "512 MB (LRU)")
+                Button("Clear Thumbnail Cache") {
+                    if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                        let thumbDir = caches.appendingPathComponent("iphone-backup/thumbs")
+                        try? FileManager.default.removeItem(at: thumbDir)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollEdgeEffectStyle(.hard, for: .top)
+    }
+
+    private var aiTab: some View {
+        Form {
             Section("On-Device AI Search & People (Opt-In)") {
                 Toggle("Enable On-Device AI Search", isOn: Binding(
                     get: { store.aiEnabled },
@@ -273,20 +297,6 @@ struct SettingsView: View {
             } message: {
                 let targetName = store.pendingPackSwitch == "ultra" ? "Ultra (~823 MB)" : (store.pendingPackSwitch == "accurate" ? "Accurate (~432 MB)" : "Light / Fast (~128 MB)")
                 Text("Switching to \(targetName) will clear this folder's existing AI index and face clusters so vectors from different models never mix. You can re-index right after.")
-            }
-            Section("Safety & Deduplication") {
-                LabeledContent("Folder Lock", value: "1 Device = 1 Folder")
-                LabeledContent("Duplicate Handling", value: "Automatic (BLAKE3)")
-                LabeledContent("Database", value: "Portable per-folder SQLite")
-            }
-            Section("Thumbnail Cache") {
-                LabeledContent("Cache Limit", value: "512 MB (LRU)")
-                Button("Clear Thumbnail Cache") {
-                    if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                        let thumbDir = caches.appendingPathComponent("iphone-backup/thumbs")
-                        try? FileManager.default.removeItem(at: thumbDir)
-                    }
-                }
             }
         }
         .formStyle(.grouped)
