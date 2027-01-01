@@ -1544,6 +1544,43 @@ public sealed partial class MainWindow : Window
             InspName.Text = _selectedItem.Name;
             var locSuffix = !string.IsNullOrEmpty(_selectedItem.Location) ? $" • {_selectedItem.Location}" : "";
             InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}{locSuffix}";
+            if (InspMetadataPanel is not null)
+            {
+                InspMetadataPanel.Children.Clear();
+                void AddMetaRow(string label, string value)
+                {
+                    var grid = new Grid { ColumnSpacing = 8 };
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+                    grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    var lbl = new TextBlock
+                    {
+                        Text = label,
+                        Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                        Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush
+                    };
+                    var val = new TextBlock
+                    {
+                        Text = value,
+                        Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true
+                    };
+                    Grid.SetColumn(val, 1);
+                    grid.Children.Add(lbl);
+                    grid.Children.Add(val);
+                    InspMetadataPanel.Children.Add(grid);
+                }
+                if (_selectedItem.MtimeSecs > 0)
+                {
+                    var dt = DateTimeOffset.FromUnixTimeSeconds(_selectedItem.MtimeSecs).ToLocalTime();
+                    AddMetaRow("Date", dt.ToString("MMM d, yyyy h:mm tt"));
+                }
+                AddMetaRow("Type", _selectedItem.Type);
+                AddMetaRow("Size", _selectedItem.SizeLabel);
+                AddMetaRow("Status", _selectedItem.StatusLabel);
+                if (!string.IsNullOrEmpty(_selectedItem.Location)) AddMetaRow("Location", _selectedItem.Location);
+                if (!string.IsNullOrEmpty(_selectedItem.DestName)) AddMetaRow("Path", _selectedItem.DestName);
+            }
             if (_backupDir is not null && _selectedItem.DestName is { Length: > 0 } dest)
             {
                 var fullPath = Path.Combine(_backupDir, dest);

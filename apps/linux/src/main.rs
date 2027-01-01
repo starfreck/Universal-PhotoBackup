@@ -1310,7 +1310,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     insp_inner.append(&insp_move_person);
     insp_inner.append(&insp_not_person);
     insp_inner.append(&insp_sep);
+    let insp_meta_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+    let insp_meta_title = gtk4::Label::builder()
+        .label("Metadata")
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption", "heading", "dim-label"])
+        .build();
+    let insp_meta_detail = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .selectable(true)
+        .css_classes(["caption"])
+        .build();
     insp_inner.append(&insp_delete);
+    insp_inner.append(&insp_meta_sep);
+    insp_inner.append(&insp_meta_title);
+    insp_inner.append(&insp_meta_detail);
     let insp_scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -1532,6 +1548,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let insp_image = insp_image.clone();
         let insp_name = insp_name.clone();
         let insp_meta = insp_meta.clone();
+        let insp_meta_detail = insp_meta_detail.clone();
         let ai_prompt_bar = ai_prompt_bar.clone();
         let ai_prompt_label = ai_prompt_label.clone();
         let ai_prompt_accept_btn = ai_prompt_accept_btn.clone();
@@ -2068,6 +2085,44 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     })
                     .unwrap_or_default();
                 insp_meta.set_text(&format!("{} bytes{loc_note}{ts_note}", sel.size));
+                let ext = Path::new(&sel.file_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let mut mlines = Vec::new();
+                if sel.mtime_secs > 0 {
+                    let y = unix_year(sel.mtime_secs);
+                    let dt = format!("Year {y} (unix {})", sel.mtime_secs);
+                    mlines.push(format!("Date: {dt}"));
+                }
+                if !ext.is_empty() {
+                    mlines.push(format!("Type: {ext}"));
+                }
+                mlines.push(format!("Size: {} bytes", sel.size));
+                if let Some(loc) = sel.location.as_deref().filter(|l| !l.is_empty()) {
+                    mlines.push(format!("Location: {loc}"));
+                }
+                if let Some(p) = st
+                    .configs
+                    .get(&thumb_udid)
+                    .zip(sel.dest_name.as_ref())
+                    .map(|(c, dn)| c.backup_dir.join(dn))
+                    .filter(|p| p.exists())
+                {
+                    if let Some(meta_ts) = backup_core::sync::read_media_capture_unix_secs_from_path(&p) {
+                        mlines.push(format!("EXIF Date: Year {} (unix {})", unix_year(meta_ts), meta_ts));
+                    } else {
+                        mlines.push("EXIF Date: None".to_string());
+                    }
+                    if let Some((lat, lon)) = backup_core::geo::parse_exif_gps_from_path(&p) {
+                        mlines.push(format!("GPS: {lat:.4}, {lon:.4}"));
+                    }
+                }
+                if let Some(dn) = sel.dest_name.as_deref().filter(|d| !d.is_empty()) {
+                    mlines.push(format!("Path: {dn}"));
+                }
+                insp_meta_detail.set_text(&mlines.join("\n"));
                 insp_move_person.set_visible(in_person_detail && sess.ai_people.len() > 1);
                 insp_not_person.set_visible(in_person_detail);
                 let full_path = st

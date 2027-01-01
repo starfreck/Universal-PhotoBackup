@@ -704,6 +704,39 @@ Kirigami.ApplicationWindow {
                         inspectorSheet.close()
                     }
                 }
+                Kirigami.Separator { Layout.fillWidth: true }
+                Controls.Label {
+                    text: "Metadata"
+                    font.bold: true
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                    opacity: 0.75
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                    text: {
+                        var lines = []
+                        var mt = bridge.selectedItem.mtime_secs || 0
+                        if (mt > 0) {
+                            lines.push("Date: " + new Date(mt * 1000).toLocaleString())
+                        }
+                        var fn = bridge.selectedItem.file_name || ""
+                        var dot = fn.lastIndexOf(".")
+                        if (dot >= 0 && dot + 1 < fn.length) {
+                            lines.push("Type: " + fn.substring(dot + 1).toUpperCase())
+                        }
+                        lines.push("Size: " + (bridge.selectedItem.size || 0) + " bytes")
+                        lines.push("Status: " + (bridge.selectedItem.status || ""))
+                        if (bridge.selectedItem.location) {
+                            lines.push("Location: " + bridge.selectedItem.location)
+                        }
+                        if (bridge.selectedItem.dest_name) {
+                            lines.push("Path: " + bridge.selectedItem.dest_name)
+                        }
+                        return lines.join("\n")
+                    }
+                }
             }
         }
     }

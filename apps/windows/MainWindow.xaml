@@ -94,6 +94,9 @@
                                     <TextBlock Text="Delete from Disk" />
                                 </StackPanel>
                             </Button>
+                            <MenuFlyoutSeparator />
+                            <TextBlock Text="Metadata" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <StackPanel x:Name="InspMetadataPanel" Spacing="4" />
                         </StackPanel>
                         </ScrollViewer>
                     </Border>
