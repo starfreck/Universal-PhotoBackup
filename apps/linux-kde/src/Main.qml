@@ -196,6 +196,13 @@ Kirigami.ApplicationWindow {
                     textRole: "text"
                     onActivated: bridge.filterMode = model[currentIndex].val
                 }
+
+                Controls.ComboBox {
+                    visible: bridge.activeSection === "photos" && bridge.places.length > 0
+                    model: bridge.places
+                    textRole: "label"
+                    onActivated: bridge.selectedPlace = model[currentIndex].name
+                }
             }
 
             ColumnLayout {
@@ -594,8 +601,13 @@ Kirigami.ApplicationWindow {
                 asynchronous: true
             }
             Controls.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
                 text: {
                     var base = (bridge.selectedItem.size || 0) + " bytes  •  " + (bridge.selectedItem.status || "")
+                    if (bridge.selectedItem.location) {
+                        base += "  •  " + bridge.selectedItem.location
+                    }
                     var ts = bridge.selectedItem.match_timestamp_ms
                     if (ts !== undefined && ts >= 0) {
                         var secs = Math.floor(ts / 1000)

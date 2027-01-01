@@ -43,6 +43,8 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool isAndroid READ isAndroid NOTIFY settingsChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
+    Q_PROPERTY(QVariantList places READ places NOTIFY placesChanged)
+    Q_PROPERTY(QString selectedPlace READ selectedPlace WRITE setSelectedPlace NOTIFY placesChanged)
     Q_PROPERTY(QString searchText READ searchText WRITE setSearchText NOTIFY filterChanged)
     Q_PROPERTY(QString backupDir READ backupDir WRITE setBackupDir NOTIFY settingsChanged)
     Q_PROPERTY(bool autoBackup READ autoBackup WRITE setAutoBackup NOTIFY settingsChanged)
@@ -371,6 +373,9 @@ public:
     }
 
     void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
+    QVariantList places() const { return places_; }
+    QString selectedPlace() const { return selectedPlace_; }
+    void setSelectedPlace(const QString& p) { selectedPlace_ = p; emit placesChanged(); rebuildFiltered(); }
     void setSearchText(const QString& q) {
         searchText_ = q;
         emit filterChanged();
@@ -583,6 +588,9 @@ public:
         activeSection_ = QStringLiteral("photos");
         selectedPersonClusterId_ = -1;
         loadingPersonClusterId_ = -1;
+        places_.clear();
+        selectedPlace_.clear();
+        didRescanForPlaces_ = false;
         personFilterPaths_.clear();
         personPathsCache_.clear();
         faceAvatars_.clear();
@@ -949,6 +957,9 @@ public:
         activeSection_ = QStringLiteral("photos");
         selectedPersonClusterId_ = -1;
         loadingPersonClusterId_ = -1;
+        places_.clear();
+        selectedPlace_.clear();
+        didRescanForPlaces_ = false;
         personFilterPaths_.clear();
         personPathsCache_.clear();
         faceAvatars_.clear();
@@ -1167,6 +1178,7 @@ signals:
     void runningChanged();
     void progressChanged();
     void filterChanged();
+    void placesChanged();
     void settingsChanged();
     void aiChanged();
 
@@ -1319,6 +1331,7 @@ private:
             const QString status = m["status"].toString();
             const QString rp = m["remote_path"].toString();
             if (inPersonDetail && !personFilterPaths_.contains(rp)) continue;
+            if (!inPersonDetail && !selectedPlace_.isEmpty() && m["location"].toString() != selectedPlace_) continue;
             const bool isAae = m["file_name"].toString().endsWith(QStringLiteral(".aae"), Qt::CaseInsensitive);
             if (inPersonDetail) {
                 if (isAae) continue;
@@ -1702,6 +1715,42 @@ private:
             }
             importAlertText_ = lines.isEmpty() ? QStringLiteral("No unreadable files recorded.") : lines.join("\n");
             emit statusChanged();
+        } else if (type == "places_list") {
+            places_.clear();
+            const QJsonArray arr = ev["places"].toArray();
+            if (!arr.isEmpty()) {
+                QVariantMap allOpt;
+                allOpt["label"] = QStringLiteral("All Places");
+                allOpt["name"] = QString();
+                places_.append(allOpt);
+                bool foundSel = selectedPlace_.isEmpty();
+                for (const auto& v : arr) {
+                    const QJsonObject o = v.toObject();
+                    const QString name = o["name"].toString();
+                    const int count = o["count"].toInt(0);
+                    if (name.isEmpty()) continue;
+                    QVariantMap opt;
+                    opt["label"] = QString("%1 (%2)").arg(name).arg(count);
+                    opt["name"] = name;
+                    places_.append(opt);
+                    if (name == selectedPlace_) foundSel = true;
+                }
+                if (!foundSel) selectedPlace_.clear();
+            } else {
+                selectedPlace_.clear();
+            }
+            emit placesChanged();
+            bool anyLoc = false;
+            for (const auto& v : items_) {
+                if (!v.toMap()["location"].toString().isEmpty()) {
+                    anyLoc = true;
+                    break;
+                }
+            }
+            if (!arr.isEmpty() && !items_.isEmpty() && !anyLoc && !didRescanForPlaces_) {
+                didRescanForPlaces_ = true;
+                scan();
+            }
         } else if (type == "ai_duplicates_list") {
             QStringList lines;
             for (const auto& g : ev["groups"].toArray()) {
@@ -1749,6 +1798,9 @@ private:
     QString summaryLine_;
     QString importAlertText_;
     QString filterMode_{"all"};
+    QVariantList places_;
+    QString selectedPlace_;
+    bool didRescanForPlaces_{false};
     QString searchText_;
     QSet<QString> lastRunFailedPaths_;
     bool isRunning_{false};

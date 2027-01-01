@@ -68,7 +68,7 @@
     "search": { "macos": "Cmd+F", "windows": "Ctrl+F", "linux_gnome": "Ctrl+F", "linux_kde": "Ctrl+F" },
     "scan": { "macos": "Cmd+R", "windows": "F5", "linux_gnome": "F5", "linux_kde": "F5" },
     "settings": { "macos": "Cmd+,", "windows": "Ctrl+,", "linux_gnome": "Ctrl+,", "linux_kde": "Ctrl+," },
-    "close_inspector": { "macos": "Esc", "windows": "Esc", "linux_gnome": "Close button", "linux_kde": "Esc" }
+    "close_inspector": { "macos": "Esc", "windows": "Esc", "linux_gnome": "Esc", "linux_kde": "Esc" }
   },
   "platform_notes": {
     "android_mtp": {

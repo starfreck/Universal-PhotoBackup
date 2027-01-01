@@ -47,9 +47,9 @@
                 <SplitView.Pane>
                     <Border Background="{ThemeResource LayerFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}"
-                            BorderThickness="1,0,0,0"
-                            Padding="16">
-                        <StackPanel Spacing="12">
+                            BorderThickness="1,0,0,0">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="12" Padding="16">
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -88,13 +88,14 @@
                             <MenuFlyoutSeparator />
                             <Button x:Name="InspMovePersonBtn" Content="Move to Person..." Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspMovePersonClick" />
                             <Button x:Name="InspNotPersonBtn" Content="Not This Person" Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspNotPersonClick" />
-                            <Button HorizontalAlignment="Stretch" Click="OnDeleteClick">
+                            <Button HorizontalAlignment="Stretch" Click="OnDeleteClick" Foreground="{ThemeResource SystemFillColorCriticalBrush}">
                                 <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                                     <FontIcon Glyph="&#xE74D;" FontSize="13" />
                                     <TextBlock Text="Delete from Disk" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
+                        </ScrollViewer>
                     </Border>
                 </SplitView.Pane>
 
@@ -228,6 +229,8 @@
                             <ComboBoxItem Content="Failed" />
                             <ComboBoxItem x:Name="AaeFilterItem" Content=".AAE" />
                         </ComboBox>
+
+                        <ComboBox x:Name="PlacesBox" Grid.Column="2" Visibility="Collapsed" SelectionChanged="OnPlaceChanged" MinWidth="156" HorizontalAlignment="Left" />
 
                         <TextBox x:Name="SearchBox" Grid.Column="3" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
                         <ToggleButton x:Name="LayoutToggle" Grid.Column="4" Click="OnLayoutToggle" ToolTipService.ToolTip="Switch Grid / Table View">

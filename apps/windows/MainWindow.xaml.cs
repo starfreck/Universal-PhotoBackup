@@ -193,6 +193,9 @@ public sealed partial class MainWindow : Window
     private long? _loadingPersonClusterId;
     private readonly HashSet<string> _personFilterPaths = new();
     private readonly Dictionary<long, HashSet<string>> _personPathsCache = new();
+    private readonly List<(string Name, int Count)> _places = new();
+    private string? _selectedPlace;
+    private bool _didRescanForPlaces;
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
@@ -339,6 +342,10 @@ public sealed partial class MainWindow : Window
             _datePrefix = false;
             _organizeByMonth = false;
         }
+        _places.Clear();
+        _selectedPlace = null;
+        _didRescanForPlaces = false;
+        RefreshPlacesBox();
         UpdateFolderGateUI();
     }
 
@@ -802,6 +809,29 @@ public sealed partial class MainWindow : Window
             }
             OnScanClick(this, new RoutedEventArgs());
         }
+        else if (type == "places_list")
+        {
+            _places.Clear();
+            if (root.TryGetProperty("places", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var pl in arr.EnumerateArray())
+                {
+                    var name = pl.TryGetProperty("name", out var n) ? n.GetString() : null;
+                    var count = pl.TryGetProperty("count", out var c) ? c.GetInt32() : 0;
+                    if (!string.IsNullOrEmpty(name)) _places.Add((name!, count));
+                }
+            }
+            if (_selectedPlace is not null && !_places.Any(p => p.Name == _selectedPlace))
+            {
+                _selectedPlace = null;
+            }
+            RefreshPlacesBox();
+            if (_places.Count > 0 && _items.Count > 0 && !_items.Any(i => !string.IsNullOrEmpty(i.Location)) && !_didRescanForPlaces)
+            {
+                _didRescanForPlaces = true;
+                OnScanClick(this, new RoutedEventArgs());
+            }
+        }
         else if (type == "ai_status")
         {
             _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
@@ -1158,6 +1188,7 @@ public sealed partial class MainWindow : Window
                 _ => !isAae
             };
             if (!statusOk) return false;
+            if (!inPersonDetail && _selectedPlace is not null && i.Location != _selectedPlace) return false;
             if (inPersonDetail && !_personFilterPaths.Contains(i.RemotePath)) return false;
             if (string.IsNullOrEmpty(query)) return true;
             if (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
@@ -1272,6 +1303,38 @@ public sealed partial class MainWindow : Window
 
     private void OnFilterChanged(object sender, SelectionChangedEventArgs e)
     {
+        RefreshViews();
+        RequestMissingThumbnails();
+    }
+
+    private void RefreshPlacesBox()
+    {
+        if (PlacesBox is null) return;
+        if (_places.Count == 0 || _activeSection != "photos")
+        {
+            PlacesBox.Visibility = Visibility.Collapsed;
+            return;
+        }
+        PlacesBox.SelectionChanged -= OnPlaceChanged;
+        PlacesBox.Items.Clear();
+        PlacesBox.Items.Add("All Places");
+        int selIdx = 0;
+        for (int idx = 0; idx < _places.Count; idx++)
+        {
+            var p = _places[idx];
+            PlacesBox.Items.Add($"{p.Name} ({p.Count})");
+            if (_selectedPlace == p.Name) selIdx = idx + 1;
+        }
+        PlacesBox.SelectedIndex = selIdx;
+        PlacesBox.Visibility = Visibility.Visible;
+        PlacesBox.SelectionChanged += OnPlaceChanged;
+    }
+
+    private void OnPlaceChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (PlacesBox is null) return;
+        var idx = PlacesBox.SelectedIndex;
+        _selectedPlace = (idx > 0 && idx - 1 < _places.Count) ? _places[idx - 1].Name : null;
         RefreshViews();
         RequestMissingThumbnails();
     }
@@ -1836,33 +1899,42 @@ public sealed partial class MainWindow : Window
             aboutText.Children.Add(new TextBlock { Text = "Version 0.1.12 • Rust + AFC / MTP + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
 
-            var panel = new StackPanel { Spacing = 8 };
-            panel.Children.Add(folderRow);
-            panel.Children.Add(autoSw);
-            panel.Children.Add(vidSw);
+            var devicesPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
+            devicesPanel.Children.Add(folderRow);
+            devicesPanel.Children.Add(autoSw);
+            devicesPanel.Children.Add(vidSw);
             if (!IsActiveAndroid())
             {
-                panel.Children.Add(aaeSw);
-                panel.Children.Add(pruneSw);
+                devicesPanel.Children.Add(aaeSw);
+                devicesPanel.Children.Add(pruneSw);
             }
-            panel.Children.Add(dateSw);
-            panel.Children.Add(monthSw);
-            panel.Children.Add(migrateBtn);
-            panel.Children.Add(wifiSw);
-            panel.Children.Add(aiSw);
-            panel.Children.Add(aiPackBox);
-            panel.Children.Add(aiFacesSw);
-            panel.Children.Add(aiVideosSw);
-            panel.Children.Add(aiDownloadBar);
-            panel.Children.Add(aiStatusText);
-            panel.Children.Add(aiFolderText);
-            panel.Children.Add(aiBtnRow);
-            panel.Children.Add(summaryText);
-            panel.Children.Add(tipBanner);
-            panel.Children.Add(androidTipBanner);
-            panel.Children.Add(aboutRow);
+            devicesPanel.Children.Add(dateSw);
+            devicesPanel.Children.Add(monthSw);
+            devicesPanel.Children.Add(migrateBtn);
+            devicesPanel.Children.Add(summaryText);
 
-            var dlg = new ContentDialog { Title = "Settings", Content = new ScrollViewer { Content = panel, MaxHeight = 460 }, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
+            var aiPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
+            aiPanel.Children.Add(wifiSw);
+            aiPanel.Children.Add(aiSw);
+            aiPanel.Children.Add(aiPackBox);
+            aiPanel.Children.Add(aiFacesSw);
+            aiPanel.Children.Add(aiVideosSw);
+            aiPanel.Children.Add(aiDownloadBar);
+            aiPanel.Children.Add(aiStatusText);
+            aiPanel.Children.Add(aiFolderText);
+            aiPanel.Children.Add(aiBtnRow);
+
+            var aboutPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
+            aboutPanel.Children.Add(aboutRow);
+            aboutPanel.Children.Add(tipBanner);
+            aboutPanel.Children.Add(androidTipBanner);
+
+            var pivot = new Pivot { MinWidth = 500 };
+            pivot.Items.Add(new PivotItem { Header = "Devices & Rules", Content = new ScrollViewer { Content = devicesPanel, MaxHeight = 420 } });
+            pivot.Items.Add(new PivotItem { Header = "General & AI", Content = new ScrollViewer { Content = aiPanel, MaxHeight = 420 } });
+            pivot.Items.Add(new PivotItem { Header = "About", Content = new ScrollViewer { Content = aboutPanel, MaxHeight = 420 } });
+
+            var dlg = new ContentDialog { Title = "Settings", Content = pivot, CloseButtonText = "Done", XamlRoot = Content.XamlRoot };
             activeDlg = dlg;
             await dlg.ShowAsync();
             _aiSettingsRefreshUi = null;
@@ -2076,6 +2148,7 @@ public sealed partial class MainWindow : Window
     private void OnSectionPhotosClick(object sender, RoutedEventArgs e)
     {
         _activeSection = "photos";
+        RefreshPlacesBox();
         UpdateFolderGateUI();
         RefreshViews();
     }
@@ -2083,6 +2156,7 @@ public sealed partial class MainWindow : Window
     private void OnSectionPeopleClick(object sender, RoutedEventArgs e)
     {
         _activeSection = "people";
+        RefreshPlacesBox();
         UpdateFolderGateUI();
         if (_selectedPersonClusterId is null) RefreshPeopleGrid();
         else RefreshViews();

@@ -180,6 +180,9 @@ struct DeviceSession {
     ai_search_scores: HashMap<String, f32>,
     ai_search_timestamps: HashMap<String, u64>,
     ai_search_gen: u64,
+    places: Vec<backup_core::ipc::PlaceSummary>,
+    selected_place: Option<String>,
+    did_rescan_for_places: bool,
 }
 
 fn person_display_name(p: &AiPersonDto) -> String {
@@ -198,10 +201,17 @@ fn item_matches_filter(
     ai_active: bool,
     ai_scores: &HashMap<String, f32>,
     person_paths: Option<&HashSet<String>>,
+    selected_place: Option<&str>,
 ) -> bool {
     let in_person = person_paths.is_some();
     if let Some(paths) = person_paths
         && !paths.contains(&item.remote_path)
+    {
+        return false;
+    }
+    if !in_person
+        && let Some(place) = selected_place
+        && item.location.as_deref() != Some(place)
     {
         return false;
     }
@@ -273,7 +283,15 @@ fn filtered_items<'a>(sess: &'a DeviceSession, ai_enabled: bool) -> Vec<&'a Medi
         .items
         .iter()
         .filter(|item| {
-            item_matches_filter(item, sess.filter, q, ai_active, &sess.ai_search_scores, person_paths)
+            item_matches_filter(
+                item,
+                sess.filter,
+                q,
+                ai_active,
+                &sess.ai_search_scores,
+                person_paths,
+                sess.selected_place.as_deref(),
+            )
         })
         .collect();
     if ai_active {
@@ -352,6 +370,9 @@ impl DeviceSession {
             ai_search_scores: HashMap::new(),
             ai_search_timestamps: HashMap::new(),
             ai_search_gen: 0,
+            places: Vec::new(),
+            selected_place: None,
+            did_rescan_for_places: false,
         }
     }
 
@@ -974,6 +995,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     section_box.append(&sec_people);
     header.pack_start(&section_box);
 
+    let places_dd = gtk4::DropDown::from_strings(&["All Places"]);
+    places_dd.set_tooltip_text(Some("Filter by city / place"));
+    places_dd.set_visible(false);
+    let places_syncing = Rc::new(std::cell::Cell::new(false));
+    let places_rendered: Rc<RefCell<Vec<(String, usize)>>> = Rc::new(RefCell::new(Vec::new()));
+
     let search_entry = gtk4::SearchEntry::builder()
         .placeholder_text("Search photos...")
         .width_request(180)
@@ -990,6 +1017,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     subbar.append(&status_copy_btn);
     subbar.append(&search_entry);
     subbar.append(&filter_box);
+    subbar.append(&places_dd);
     subbar.append(&layout_box);
 
     let progress_bar = gtk4::ProgressBar::builder()
@@ -1115,27 +1143,36 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
     // Right Inspector pane
     let inspector_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(0)
+        .visible(false)
+        .build();
+    let insp_inner = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(10)
-        .width_request(260)
+        .width_request(268)
         .margin_start(12)
         .margin_end(12)
         .margin_top(12)
         .margin_bottom(12)
-        .visible(false)
         .build();
     let insp_image = gtk4::Picture::builder()
         .content_fit(gtk4::ContentFit::Contain)
         .can_shrink(true)
         .hexpand(true)
+        .height_request(220)
         .visible(false)
         .build();
     let insp_name = gtk4::Label::builder()
         .halign(gtk4::Align::Start)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
         .css_classes(["heading"])
         .build();
     let insp_meta = gtk4::Label::builder()
         .halign(gtk4::Align::Start)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
         .css_classes(["caption", "dim-label"])
         .build();
     let insp_actions_row = gtk4::Box::builder()
@@ -1176,20 +1213,28 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .build();
     let insp_close = gtk4::Button::builder()
         .icon_name("window-close-symbolic")
-        .tooltip_text("Close Details")
+        .tooltip_text("Close Details (Esc)")
         .css_classes(["flat", "circular"])
         .build();
     insp_header.append(&insp_title);
     insp_header.append(&insp_close);
-    inspector_box.append(&insp_header);
-    inspector_box.append(&insp_image);
-    inspector_box.append(&insp_name);
-    inspector_box.append(&insp_meta);
-    inspector_box.append(&insp_actions_row);
-    inspector_box.append(&insp_move_person);
-    inspector_box.append(&insp_not_person);
-    inspector_box.append(&insp_sep);
-    inspector_box.append(&insp_delete);
+    insp_inner.append(&insp_header);
+    insp_inner.append(&insp_image);
+    insp_inner.append(&insp_name);
+    insp_inner.append(&insp_meta);
+    insp_inner.append(&insp_actions_row);
+    insp_inner.append(&insp_move_person);
+    insp_inner.append(&insp_not_person);
+    insp_inner.append(&insp_sep);
+    insp_inner.append(&insp_delete);
+    let insp_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vexpand(true)
+        .child(&insp_inner)
+        .build();
+    inspector_box.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    inspector_box.append(&insp_scroll);
 
     let main_split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     main_split.append(&stack);
@@ -1419,6 +1464,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let sec_photos = sec_photos.clone();
         let sec_people = sec_people.clone();
         let filter_box = filter_box.clone();
+        let places_dd = places_dd.clone();
+        let places_syncing = Rc::clone(&places_syncing);
+        let places_rendered = Rc::clone(&places_rendered);
         let layout_box = layout_box.clone();
         let people_count_label = people_count_label.clone();
         let people_flow = people_flow.clone();
@@ -1917,6 +1965,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             if let Some(sel) = &sess.selected_item {
                 inspector_box.set_visible(true);
                 insp_name.set_text(&sel.file_name);
+                let loc_note = sel
+                    .location
+                    .as_deref()
+                    .map(|l| format!(" • {l}"))
+                    .unwrap_or_default();
                 let ts_note = sess
                     .ai_search_timestamps
                     .get(&sel.remote_path)
@@ -1925,7 +1978,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         format!(" • match @ {:02}:{:02}", secs / 60, secs % 60)
                     })
                     .unwrap_or_default();
-                insp_meta.set_text(&format!("{} bytes{ts_note}", sel.size));
+                insp_meta.set_text(&format!("{} bytes{loc_note}{ts_note}", sel.size));
                 insp_move_person.set_visible(in_person_detail && sess.ai_people.len() > 1);
                 insp_not_person.set_visible(in_person_detail);
                 let full_path = st
@@ -1944,8 +1997,58 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 inspector_box.set_visible(false);
                 insp_image.set_visible(false);
             }
+
+            let show_places = !sess.places.is_empty() && sess.active_section == LibrarySection::Photos;
+            places_dd.set_visible(show_places);
+            if show_places {
+                let current_vec: Vec<(String, usize)> = sess
+                    .places
+                    .iter()
+                    .map(|p| (p.name.clone(), p.count))
+                    .collect();
+                if *places_rendered.borrow() != current_vec {
+                    places_syncing.set(true);
+                    let mut labels = Vec::with_capacity(current_vec.len() + 1);
+                    labels.push("All Places".to_string());
+                    let mut sel_idx: u32 = 0;
+                    for (idx, (name, count)) in current_vec.iter().enumerate() {
+                        labels.push(format!("{name} ({count})"));
+                        if sess.selected_place.as_deref() == Some(name.as_str()) {
+                            sel_idx = (idx + 1) as u32;
+                        }
+                    }
+                    let str_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                    places_dd.set_model(Some(&gtk4::StringList::new(&str_refs)));
+                    places_dd.set_selected(sel_idx);
+                    *places_rendered.borrow_mut() = current_vec;
+                    places_syncing.set(false);
+                }
+            }
         })
     };
+
+    {
+        let state = Rc::clone(&state);
+        let refresh_ui = Rc::clone(&refresh_ui);
+        let places_syncing = Rc::clone(&places_syncing);
+        places_dd.connect_selected_notify(move |dd| {
+            if places_syncing.get() {
+                return;
+            }
+            let sel = dd.selected();
+            {
+                let mut st = state.borrow_mut();
+                if let Some(sess) = st.active_udid.clone().and_then(|u| st.sessions.get_mut(&u)) {
+                    sess.selected_place = if sel == 0 {
+                        None
+                    } else {
+                        sess.places.get((sel - 1) as usize).map(|p| p.name.clone())
+                    };
+                }
+            }
+            refresh_ui();
+        });
+    }
 
     // Wire toolbar buttons
     {
@@ -3689,6 +3792,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             };
                             pending_import_alert = Some((format!("Near-Duplicate Groups ({})", groups.len()), body));
                         }
+                        WorkerEvent::PlacesList { places, .. } => {
+                            sess.places = places.clone();
+                            if let Some(sel) = &sess.selected_place
+                                && !sess.places.iter().any(|p| &p.name == sel)
+                            {
+                                sess.selected_place = None;
+                            }
+                            if !sess.places.is_empty()
+                                && !sess.items.is_empty()
+                                && !sess.items.iter().any(|i| i.location.is_some())
+                                && !sess.did_rescan_for_places
+                                && let Some(cfg) = st.configs.get(&udid).cloned()
+                            {
+                                sess.did_rescan_for_places = true;
+                                sess.scan(&cfg);
+                            }
+                        }
                         WorkerEvent::Error { message, .. } => {
                             let was_ai = sess.ai_indexing;
                             sess.ai_indexing = false;
@@ -3768,11 +3888,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         glib::ControlFlow::Continue
     });
 
-    // Keyboard shortcuts: Ctrl+F search, Ctrl+, settings, F5 scan
+    // Keyboard shortcuts: Ctrl+F search, Ctrl+, settings, F5 scan, Esc close inspector
     let key_ctrl = gtk4::EventControllerKey::new();
     let search_ref = search_entry.clone();
     let settings_ref = settings_btn.clone();
     let scan_ref = scan_btn.clone();
+    let insp_box_ref = inspector_box.clone();
+    let insp_close_ref = insp_close.clone();
     key_ctrl.connect_key_pressed(move |_, key, _, mods| {
         if mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK) {
             if key == gtk4::gdk::Key::f || key == gtk4::gdk::Key::F {
@@ -3786,6 +3908,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         }
         if key == gtk4::gdk::Key::F5 {
             scan_ref.emit_clicked();
+            return glib::Propagation::Stop;
+        }
+        if key == gtk4::gdk::Key::Escape && insp_box_ref.is_visible() {
+            insp_close_ref.emit_clicked();
             return glib::Propagation::Stop;
         }
         glib::Propagation::Proceed
