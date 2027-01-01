@@ -20,7 +20,8 @@ struct SettingsView: View {
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
         .frame(minWidth: 540, idealWidth: 580, maxWidth: 820, minHeight: 480, idealHeight: 680, maxHeight: .infinity)
-        .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
+        .toolbarBackground(Color(nsColor: .windowBackgroundColor), for: .windowToolbar)
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
             get: { store.pendingSettingsRemoveUdid != nil },
             set: { if !$0 { store.pendingSettingsRemoveUdid = nil } }
@@ -141,7 +142,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.hard, for: .top)
     }
 
     private var generalTab: some View {
@@ -287,7 +288,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .scrollEdgeEffectStyle(.hard, for: .top)
     }
 
     private var aboutTab: some View {
