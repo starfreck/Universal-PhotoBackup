@@ -16,6 +16,7 @@ struct iPhoneRawBackupApp: App {
         Settings {
             SettingsView(store: store)
         }
+        .windowResizability(.contentMinSize)
         MenuBarExtra("Universal PhotoBackup", systemImage: "photo.on.rectangle.angled") {
             if store.devices.isEmpty {
                 Text("No Devices Connected")

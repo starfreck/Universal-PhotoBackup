@@ -19,7 +19,7 @@ struct SettingsView: View {
             aboutTab
                 .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 560, height: 480)
+        .frame(minWidth: 540, idealWidth: 580, maxWidth: 820, minHeight: 480, idealHeight: 680, maxHeight: .infinity)
         .containerBackground(Color(nsColor: .windowBackgroundColor), for: .window)
         .alert("Remove Backup Folder from List?", isPresented: Binding(
             get: { store.pendingSettingsRemoveUdid != nil },
