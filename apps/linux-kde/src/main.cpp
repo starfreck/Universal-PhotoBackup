@@ -280,10 +280,10 @@ public:
             QJsonArray entry;
             entry.append(cid);
             entry.append(dn);
-            entry.append(m["cover_x"].toDouble(0.0));
-            entry.append(m["cover_y"].toDouble(0.0));
-            entry.append(m["cover_w"].toDouble(0.0));
-            entry.append(m["cover_h"].toDouble(0.0));
+            entry.append(m["cover_x"].toDouble());
+            entry.append(m["cover_y"].toDouble());
+            entry.append(m["cover_w"].toDouble());
+            entry.append(m["cover_h"].toDouble());
             req.append(entry);
             if (req.size() >= 120) break;
         }

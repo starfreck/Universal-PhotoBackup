@@ -364,12 +364,12 @@ public sealed partial class MainWindow : Window
         }
         var inPersonDetail = _activeSection == "people" && _selectedPersonClusterId is not null;
         var inPeopleGrid = _activeSection == "people" && _selectedPersonClusterId is null;
-        FilterBar.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
-        FilterBox.Visibility = hasFolder && _activeSection == "photos" ? Visibility.Visible : Visibility.Collapsed;
-        LayoutToggle.Visibility = hasFolder && !inPeopleGrid ? Visibility.Visible : Visibility.Collapsed;
+        if (FilterBar is not null) FilterBar.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
+        if (FilterBox is not null) FilterBox.Visibility = hasFolder && _activeSection == "photos" ? Visibility.Visible : Visibility.Collapsed;
+        if (LayoutToggle is not null) LayoutToggle.Visibility = hasFolder && !inPeopleGrid ? Visibility.Visible : Visibility.Collapsed;
         if (PeoplePanel is not null) PeoplePanel.Visibility = hasFolder && inPeopleGrid ? Visibility.Visible : Visibility.Collapsed;
-        PhotoGrid.Visibility = hasFolder && !inPeopleGrid && LayoutToggle.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
-        PhotoTable.Visibility = hasFolder && !inPeopleGrid && LayoutToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (PhotoGrid is not null) PhotoGrid.Visibility = hasFolder && !inPeopleGrid && LayoutToggle?.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
+        if (PhotoTable is not null) PhotoTable.Visibility = hasFolder && !inPeopleGrid && LayoutToggle?.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         RefreshPeopleBar();
         UpdateEmptyState();
     }
