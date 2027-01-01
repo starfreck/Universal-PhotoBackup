@@ -74,6 +74,44 @@ public sealed class MediaItemView : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
 }
 
+public sealed class PersonCardView : INotifyPropertyChanged
+{
+    private ImageSource? _avatarImage;
+
+    public PersonCardView(long clusterId, string name, int photoCount, string? coverDest, float coverX, float coverY, float coverW, float coverH)
+    {
+        ClusterId = clusterId;
+        Name = name;
+        PhotoCount = photoCount;
+        CoverDest = coverDest;
+        CoverX = coverX;
+        CoverY = coverY;
+        CoverW = coverW;
+        CoverH = coverH;
+    }
+
+    public long ClusterId { get; }
+    public string Name { get; set; }
+    public int PhotoCount { get; set; }
+    public string? CoverDest { get; }
+    public float CoverX { get; }
+    public float CoverY { get; }
+    public float CoverW { get; }
+    public float CoverH { get; }
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? $"Person #{ClusterId}" : Name;
+    public string CountLabel => $"{PhotoCount} photos";
+
+    public ImageSource? AvatarImage
+    {
+        get => _avatarImage;
+        set { _avatarImage = value; OnPropertyChanged(); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnPropertyChanged([CallerMemberName] string? prop = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
+}
+
 public sealed class DeviceConfigModel
 {
     public string backup_dir { get; set; } = "";
@@ -136,12 +174,13 @@ public sealed partial class MainWindow : Window
     private bool _aiUnindexedDismissed;
     private string _aiSearchQuery = "";
     private readonly Dictionary<string, double> _aiSearchScores = new();
-    private readonly List<(long ClusterId, string Name, int PhotoCount)> _aiPeople = new();
+    private readonly List<PersonCardView> _aiPeople = new();
+    private readonly Dictionary<long, string> _avatarPaths = new();
+    private string _activeSection = "photos";
     private long? _selectedPersonClusterId;
     private long? _loadingPersonClusterId;
     private readonly HashSet<string> _personFilterPaths = new();
     private readonly Dictionary<long, HashSet<string>> _personPathsCache = new();
-    private bool _suppressPersonEvent;
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
@@ -323,9 +362,15 @@ public sealed partial class MainWindow : Window
             BackupSelectedBtn.Visibility = Visibility.Collapsed;
             RetryFailedBtn.Visibility = Visibility.Collapsed;
         }
+        var inPersonDetail = _activeSection == "people" && _selectedPersonClusterId is not null;
+        var inPeopleGrid = _activeSection == "people" && _selectedPersonClusterId is null;
         FilterBar.Visibility = hasFolder ? Visibility.Visible : Visibility.Collapsed;
-        PhotoGrid.Visibility = hasFolder && LayoutToggle.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
-        PhotoTable.Visibility = hasFolder && LayoutToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        FilterBox.Visibility = hasFolder && _activeSection == "photos" ? Visibility.Visible : Visibility.Collapsed;
+        LayoutToggle.Visibility = hasFolder && !inPeopleGrid ? Visibility.Visible : Visibility.Collapsed;
+        if (PeoplePanel is not null) PeoplePanel.Visibility = hasFolder && inPeopleGrid ? Visibility.Visible : Visibility.Collapsed;
+        PhotoGrid.Visibility = hasFolder && !inPeopleGrid && LayoutToggle.IsChecked != true ? Visibility.Visible : Visibility.Collapsed;
+        PhotoTable.Visibility = hasFolder && !inPeopleGrid && LayoutToggle.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RefreshPeopleBar();
         UpdateEmptyState();
     }
 
@@ -803,11 +848,53 @@ public sealed partial class MainWindow : Window
                     var cid = p.GetProperty("cluster_id").GetInt64();
                     var name = p.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
                     var cnt = p.TryGetProperty("photo_count", out var c) ? c.GetInt32() : 0;
-                    _aiPeople.Add((cid, name, cnt));
+                    var dest = p.TryGetProperty("cover_dest_name", out var cd) ? cd.GetString() : null;
+                    var cx = p.TryGetProperty("cover_x", out var vx) ? (float)vx.GetDouble() : 0f;
+                    var cy = p.TryGetProperty("cover_y", out var vy) ? (float)vy.GetDouble() : 0f;
+                    var cw = p.TryGetProperty("cover_w", out var vw) ? (float)vw.GetDouble() : 0f;
+                    var ch = p.TryGetProperty("cover_h", out var vh) ? (float)vh.GetDouble() : 0f;
+                    var card = new PersonCardView(cid, name, cnt, dest, cx, cy, cw, ch);
+                    if (_avatarPaths.TryGetValue(cid, out var av) && File.Exists(av))
+                    {
+                        var bmp = new BitmapImage { DecodePixelWidth = 192 };
+                        bmp.UriSource = new Uri(av);
+                        card.AvatarImage = bmp;
+                    }
+                    _aiPeople.Add(card);
                 }
             }
             _aiPeopleCount = _aiPeople.Count;
+            if (_selectedPersonClusterId is long sel && !_aiPeople.Any(p => p.ClusterId == sel))
+            {
+                _selectedPersonClusterId = null;
+                _personFilterPaths.Clear();
+            }
             RefreshPeopleBar();
+            if (_activeSection == "people" && _selectedPersonClusterId is null)
+            {
+                RefreshPeopleGrid();
+            }
+        }
+        else if (type == "ai_face_avatar_ready")
+        {
+            if (root.TryGetProperty("cluster_id", out var c)
+                && root.TryGetProperty("avatar_path", out var ap))
+            {
+                var cid = c.GetInt64();
+                var path = ap.GetString();
+                if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                {
+                    _avatarPaths[cid] = path;
+                    var bmp = new BitmapImage { DecodePixelWidth = 192 };
+                    bmp.UriSource = new Uri(path);
+                    var card = _aiPeople.FirstOrDefault(p => p.ClusterId == cid);
+                    if (card is not null) card.AvatarImage = bmp;
+                    if (_selectedPersonClusterId == cid && PersonDetailAvatar is not null)
+                    {
+                        PersonDetailAvatar.Source = bmp;
+                    }
+                }
+            }
         }
         else if (type == "ai_person_photos")
         {
@@ -930,10 +1017,11 @@ public sealed partial class MainWindow : Window
         var query = (SearchBox?.Text ?? "").Trim();
         var useAi = _aiEnabled && _aiReady && (_aiIndexedCount + _aiVideoIndexedCount) > 0 && query.Length >= 2
             && _aiSearchQuery == query && _aiSearchScores.Count > 0;
+        var inPersonDetail = _activeSection == "people" && _selectedPersonClusterId is not null;
         var matches = _items.Where(i =>
         {
             var isAae = i.Name.EndsWith(".aae", StringComparison.OrdinalIgnoreCase);
-            var statusOk = filterIdx switch
+            var statusOk = inPersonDetail ? !isAae : filterIdx switch
             {
                 1 => !isAae && i.Status == "pending",
                 2 => !isAae && i.Status == "backed_up",
@@ -943,7 +1031,7 @@ public sealed partial class MainWindow : Window
                 _ => !isAae
             };
             if (!statusOk) return false;
-            if (_selectedPersonClusterId is not null && !_personFilterPaths.Contains(i.RemotePath)) return false;
+            if (inPersonDetail && !_personFilterPaths.Contains(i.RemotePath)) return false;
             if (string.IsNullOrEmpty(query)) return true;
             if (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
             return useAi && _aiSearchScores.ContainsKey(i.RemotePath);
@@ -962,6 +1050,11 @@ public sealed partial class MainWindow : Window
     private void UpdateEmptyState()
     {
         if (EmptyState is null) return;
+        if (_activeSection == "people" && _selectedPersonClusterId is null && !string.IsNullOrEmpty(_backupDir))
+        {
+            EmptyState.Visibility = Visibility.Collapsed;
+            return;
+        }
         if (_activeUdid is null)
         {
             EmptyState.Visibility = Visibility.Visible;
@@ -1121,11 +1214,16 @@ public sealed partial class MainWindow : Window
         var count = listControl.SelectedItems.Count;
         BackupSelectedBtn.Visibility = count > 0 && !_isRunning && !string.IsNullOrEmpty(_backupDir) ? Visibility.Visible : Visibility.Collapsed;
         if (count > 0) BackupSelectedBtn.Content = $"Back Up Selected ({count})";
+        var inPersonDetail = _activeSection == "people" && _selectedPersonClusterId is not null;
+        if (PersonMoveSelBtn is not null) PersonMoveSelBtn.Visibility = inPersonDetail && count > 0 && _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        if (PersonUnassignSelBtn is not null) PersonUnassignSelBtn.Visibility = inPersonDetail && count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var idx = listControl.SelectedIndex;
         if (idx >= 0 && idx < _filtered.Count)
         {
             _selectedItem = _filtered[idx];
+            if (InspMovePersonBtn is not null) InspMovePersonBtn.Visibility = inPersonDetail && _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (InspNotPersonBtn is not null) InspNotPersonBtn.Visibility = inPersonDetail ? Visibility.Visible : Visibility.Collapsed;
             InspName.Text = _selectedItem.Name;
             InspMeta.Text = $"{_selectedItem.Type} • {_selectedItem.SizeLabel} • {_selectedItem.StatusLabel}";
             if (_backupDir is not null && _selectedItem.DestName is { Length: > 0 } dest)
@@ -1626,53 +1724,101 @@ public sealed partial class MainWindow : Window
 
     private void RefreshPeopleBar()
     {
-        if (PeopleBar is null || PeopleFilterCombo is null) return;
-        var visible = _aiEnabled && _aiPeople.Count > 0;
-        PeopleBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (!visible) return;
-
-        _suppressPersonEvent = true;
-        PeopleFilterCombo.Items.Clear();
-        PeopleFilterCombo.Items.Add("All People");
-        int selIdx = 0;
-        var maxCount = Math.Min(_aiPeople.Count, 200);
-        for (int i = 0; i < maxCount; i++)
+        if (SectionSwitcher is null || PersonDetailBar is null) return;
+        var hasPeople = _aiEnabled && _aiFacesEnabled && _aiPeople.Count > 0 && !string.IsNullOrEmpty(_backupDir);
+        SectionSwitcher.Visibility = hasPeople ? Visibility.Visible : Visibility.Collapsed;
+        if (!hasPeople && _activeSection == "people")
         {
-            var p = _aiPeople[i];
-            var label = string.IsNullOrWhiteSpace(p.Name) ? $"Person #{p.ClusterId}" : p.Name;
-            PeopleFilterCombo.Items.Add($"{label} ({p.PhotoCount})");
-            if (_selectedPersonClusterId == p.ClusterId) selIdx = i + 1;
+            _activeSection = "photos";
         }
-        PeopleFilterCombo.SelectedIndex = selIdx;
-        _suppressPersonEvent = false;
-
-        var hasSel = _selectedPersonClusterId is not null;
-        PersonRenameBtn.Visibility = hasSel ? Visibility.Visible : Visibility.Collapsed;
-        PersonMergeBtn.Visibility = hasSel && _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
-        PersonHideBtn.Visibility = hasSel ? Visibility.Visible : Visibility.Collapsed;
+        if (SectionPhotosBtn is not null && SectionPeopleBtn is not null)
+        {
+            SectionPeopleBtn.Content = $"People ({_aiPeople.Count})";
+            SectionPhotosBtn.Style = _activeSection == "photos" ? (Style)Application.Current.Resources["AccentButtonStyle"] : null;
+            SectionPeopleBtn.Style = _activeSection == "people" ? (Style)Application.Current.Resources["AccentButtonStyle"] : null;
+        }
+        var inPersonDetail = hasPeople && _activeSection == "people" && _selectedPersonClusterId is not null;
+        PersonDetailBar.Visibility = inPersonDetail ? Visibility.Visible : Visibility.Collapsed;
+        if (inPersonDetail && _selectedPersonClusterId is long cid)
+        {
+            var p = _aiPeople.FirstOrDefault(x => x.ClusterId == cid);
+            if (PersonDetailTitle is not null)
+            {
+                PersonDetailTitle.Text = p is null ? $"Person #{cid}" : $"{p.DisplayName} ({p.PhotoCount} photos)";
+            }
+            if (PersonDetailAvatar is not null)
+            {
+                PersonDetailAvatar.Source = p?.AvatarImage;
+            }
+            if (PersonMergeBtn is not null) PersonMergeBtn.Visibility = _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
-    private void OnPersonSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void RefreshPeopleGrid()
     {
-        if (_suppressPersonEvent || PeopleFilterCombo is null || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-        var idx = PeopleFilterCombo.SelectedIndex;
-        if (idx <= 0 || idx - 1 >= Math.Min(_aiPeople.Count, 200))
+        if (PeopleGrid is null) return;
+        var q = (PeopleSearchBox?.Text ?? "").Trim();
+        var showSingle = PeopleSinglePhotoCheck?.IsChecked == true;
+        var shown = _aiPeople.Where(p =>
+            (showSingle || p.PhotoCount >= 2 || !string.IsNullOrWhiteSpace(p.Name))
+            && (string.IsNullOrEmpty(q) || p.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase))
+        ).ToList();
+        PeopleGrid.ItemsSource = shown;
+        if (PeopleCountText is not null) PeopleCountText.Text = $"{shown.Count} of {_aiPeople.Count} shown";
+
+        if (_activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
         {
-            _loadingPersonClusterId = null;
-            _selectedPersonClusterId = null;
-            _personFilterPaths.Clear();
-            RefreshPeopleBar();
-            RefreshViews();
-            return;
+            var req = shown
+                .Where(p => p.AvatarImage is null && !string.IsNullOrEmpty(p.CoverDest))
+                .Take(120)
+                .Select(p => new object[] { p.ClusterId, p.CoverDest!, p.CoverX, p.CoverY, p.CoverW, p.CoverH })
+                .ToList();
+            if (req.Count > 0)
+            {
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "ai_generate_face_thumbs", udid = _activeUdid, backup_dir = _backupDir, items = req });
+            }
         }
-        var person = _aiPeople[idx - 1];
+    }
+
+    private void OnSectionPhotosClick(object sender, RoutedEventArgs e)
+    {
+        _activeSection = "photos";
+        UpdateFolderGateUI();
+        RefreshViews();
+    }
+
+    private void OnSectionPeopleClick(object sender, RoutedEventArgs e)
+    {
+        _activeSection = "people";
+        UpdateFolderGateUI();
+        if (_selectedPersonClusterId is null) RefreshPeopleGrid();
+        else RefreshViews();
+    }
+
+    private void OnBackToPeopleClick(object sender, RoutedEventArgs e)
+    {
+        _loadingPersonClusterId = null;
+        _selectedPersonClusterId = null;
+        _personFilterPaths.Clear();
+        UpdateFolderGateUI();
+        RefreshPeopleGrid();
+    }
+
+    private void OnPeopleSearchChanged(object sender, TextChangedEventArgs e) => RefreshPeopleGrid();
+    private void OnPeopleFilterToggle(object sender, RoutedEventArgs e) => RefreshPeopleGrid();
+
+    private void OnPersonCardClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not PersonCardView person || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        _activeSection = "people";
         if (_personPathsCache.TryGetValue(person.ClusterId, out var cached))
         {
             _loadingPersonClusterId = null;
             _selectedPersonClusterId = person.ClusterId;
             _personFilterPaths.Clear();
             foreach (var s in cached) _personFilterPaths.Add(s);
-            RefreshPeopleBar();
+            UpdateFolderGateUI();
             RefreshViews();
             return;
         }
@@ -1680,10 +1826,10 @@ public sealed partial class MainWindow : Window
         _worker?.Send(new { type = "ai_person_photos", udid = _activeUdid, backup_dir = _backupDir, cluster_id = person.ClusterId });
     }
 
-    private async void OnRenamePersonClick(object sender, RoutedEventArgs e)
+    private async Task RenameClusterAsync(long cid)
     {
-        if (_selectedPersonClusterId is not long cid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-        var current = _aiPeople.FirstOrDefault(p => p.ClusterId == cid).Name ?? "";
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var current = _aiPeople.FirstOrDefault(p => p.ClusterId == cid)?.Name ?? "";
         var box = new TextBox { Text = current, PlaceholderText = "Enter name" };
         var dlg = new ContentDialog { Title = "Rename Person", Content = box, PrimaryButtonText = "Save", CloseButtonText = "Cancel", XamlRoot = Content.XamlRoot };
         if (await dlg.ShowAsync() == ContentDialogResult.Primary)
@@ -1692,17 +1838,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnMergePersonClick(object sender, RoutedEventArgs e)
+    private async Task MergeClusterAsync(long srcCid)
     {
-        if (_selectedPersonClusterId is not long srcCid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
         var others = _aiPeople.Where(p => p.ClusterId != srcCid).Take(200).ToList();
         if (others.Count == 0) return;
         var combo = new ComboBox { MinWidth = 220 };
-        foreach (var o in others)
-        {
-            var label = string.IsNullOrWhiteSpace(o.Name) ? $"Person #{o.ClusterId}" : o.Name;
-            combo.Items.Add($"{label} ({o.PhotoCount})");
-        }
+        foreach (var o in others) combo.Items.Add($"{o.DisplayName} ({o.PhotoCount})");
         combo.SelectedIndex = 0;
         var dlg = new ContentDialog { Title = "Merge Into Person", Content = combo, PrimaryButtonText = "Merge", CloseButtonText = "Cancel", XamlRoot = Content.XamlRoot };
         if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
@@ -1716,16 +1858,97 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void HideCluster(long cid)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        _personPathsCache.Remove(cid);
+        if (_selectedPersonClusterId == cid)
+        {
+            _loadingPersonClusterId = null;
+            _selectedPersonClusterId = null;
+            _personFilterPaths.Clear();
+        }
+        _worker?.Send(new { type = "ai_hide_person", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, hidden = true });
+        UpdateFolderGateUI();
+        RefreshPeopleGrid();
+    }
+
+    private async void OnRenamePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedPersonClusterId is long cid) await RenameClusterAsync(cid);
+    }
+
+    private async void OnMergePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedPersonClusterId is long cid) await MergeClusterAsync(cid);
+    }
+
     private void OnHidePersonClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedPersonClusterId is not long cid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        if (_selectedPersonClusterId is long cid) HideCluster(cid);
+    }
+
+    private async void OnPersonFlyoutRenameClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuFlyoutItem { Tag: long cid }) await RenameClusterAsync(cid);
+    }
+
+    private async void OnPersonFlyoutMergeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuFlyoutItem { Tag: long cid }) await MergeClusterAsync(cid);
+    }
+
+    private void OnPersonFlyoutHideClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuFlyoutItem { Tag: long cid }) HideCluster(cid);
+    }
+
+    private List<string> ActivePersonSelectedPaths()
+    {
+        var listControl = LayoutToggle.IsChecked == true ? (ListViewBase)PhotoTable : PhotoGrid;
+        var paths = listControl.SelectedItems.OfType<MediaItemView>().Select(m => m.RemotePath).ToList();
+        if (paths.Count == 0 && _selectedItem is not null) paths.Add(_selectedItem.RemotePath);
+        return paths;
+    }
+
+    private void UnassignPaths(List<string> paths)
+    {
+        if (_selectedPersonClusterId is not long cid || paths.Count == 0 || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
         _personPathsCache.Remove(cid);
-        _loadingPersonClusterId = null;
-        _selectedPersonClusterId = null;
-        _personFilterPaths.Clear();
-        _worker?.Send(new { type = "ai_hide_person", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, hidden = true });
-        RefreshPeopleBar();
+        foreach (var p in paths) _personFilterPaths.Remove(p);
+        _worker?.Send(new { type = "ai_unassign_face", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, remote_paths = paths });
         RefreshViews();
+    }
+
+    private async Task ReassignPathsAsync(List<string> paths)
+    {
+        if (_selectedPersonClusterId is not long srcCid || paths.Count == 0 || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var others = _aiPeople.Where(p => p.ClusterId != srcCid).Take(200).ToList();
+        if (others.Count == 0) return;
+        var combo = new ComboBox { MinWidth = 220 };
+        foreach (var o in others) combo.Items.Add($"{o.DisplayName} ({o.PhotoCount})");
+        combo.SelectedIndex = 0;
+        var dlg = new ContentDialog { Title = $"Move {paths.Count} Photo(s) To", Content = combo, PrimaryButtonText = "Move", CloseButtonText = "Cancel", XamlRoot = Content.XamlRoot };
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
+        {
+            var dstCid = others[combo.SelectedIndex].ClusterId;
+            _personPathsCache.Remove(srcCid);
+            _personPathsCache.Remove(dstCid);
+            foreach (var p in paths) _personFilterPaths.Remove(p);
+            _worker?.Send(new { type = "ai_reassign_face", udid = _activeUdid, backup_dir = _backupDir, source_cluster_id = srcCid, target_cluster_id = dstCid, remote_paths = paths });
+            RefreshViews();
+        }
+    }
+
+    private async void OnMoveSelectedPersonClick(object sender, RoutedEventArgs e) => await ReassignPathsAsync(ActivePersonSelectedPaths());
+    private void OnUnassignSelectedPersonClick(object sender, RoutedEventArgs e) => UnassignPaths(ActivePersonSelectedPaths());
+    private async void OnInspMovePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedItem is not null) await ReassignPathsAsync(new List<string> { _selectedItem.RemotePath });
+    }
+    private void OnInspNotPersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedItem is not null) UnassignPaths(new List<string> { _selectedItem.RemotePath });
     }
 
     private void OnAiPromptAcceptClick(object sender, RoutedEventArgs e)

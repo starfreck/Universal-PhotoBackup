@@ -201,9 +201,26 @@ struct DeviceDetailView: View {
         return String(format: "%d:%02d", secs / 60, secs % 60)
     }
 
+    private var filteredPeople: [AiPersonInfo] {
+        let q = session.peopleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return session.aiPeople.filter { p in
+            if !session.peopleShowSinglePhoto && p.photoCount < 2 && p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
+            if q.isEmpty { return true }
+            return p.displayName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
     var body: some View {
         Group {
-            if filteredItems.isEmpty {
+            if session.activeSection == .people && session.selectedPersonClusterId == nil {
+                PeopleGridView(
+                    session: session,
+                    people: filteredPeople,
+                    cfg: cfg
+                )
+            } else if filteredItems.isEmpty {
                 Group {
                     if session.isRunning && session.items.isEmpty {
                         if session.isImporting {
@@ -314,6 +331,25 @@ struct DeviceDetailView: View {
                                 thumbStore: session.thumbStore,
                                 isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
                             )
+                            .contextMenu {
+                                if let selCid = session.selectedPersonClusterId {
+                                    let targetPaths = session.selectedIds.contains(item.id) ? Array(session.selectedIds) : [item.remotePath]
+                                    if session.aiPeople.count > 1 {
+                                        Button("Move to Another Person...") {
+                                            session.reassignRequest = ReassignPersonRequest(sourceClusterId: selCid, remotePaths: targetPaths)
+                                        }
+                                    }
+                                    Button("Not This Person", role: .destructive) {
+                                        session.unassignPhotosFromPerson(clusterId: selCid, remotePaths: targetPaths, cfg: cfg)
+                                    }
+                                    Divider()
+                                }
+                                if let dest = item.destName {
+                                    let url = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
+                                    Button("Quick Look") { QuickLookCoordinator.shared.preview(url: url) }
+                                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                }
+                            }
                             .onAppear {
                                 session.requestThumbnails(for: [item], cfg: cfg)
                             }
@@ -352,147 +388,158 @@ struct DeviceDetailView: View {
             VStack(spacing: 6) {
                 GlassEffectContainer(spacing: 10) {
                     HStack(spacing: 10) {
-                        HStack(spacing: 2) {
-                            ForEach(FilterMode.allCases.filter { !session.device.isAndroid || $0 != .aae }) { mode in
-                                let isActive = session.filter == mode
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        session.filter = mode
-                                    }
-                                } label: {
-                                    Text(mode.rawValue)
-                                        .font(.subheadline.weight(isActive ? .semibold : .regular))
-                                        .foregroundStyle(isActive ? Color.white : Color.primary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 5)
-                                        .background {
-                                            if isActive {
-                                                Capsule().fill(Color.accentColor)
-                                            }
+                        if store.aiEnabled && store.aiFacesEnabled && !session.aiPeople.isEmpty {
+                            HStack(spacing: 2) {
+                                ForEach(LibrarySection.allCases) { sec in
+                                    let isActive = session.activeSection == sec
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            session.activeSection = sec
                                         }
-                                        .contentShape(Capsule())
+                                    } label: {
+                                        Text(sec == .people ? "People (\(session.aiPeople.count))" : sec.rawValue)
+                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                            .foregroundStyle(isActive ? Color.white : Color.primary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background {
+                                                if isActive {
+                                                    Capsule().fill(Color.accentColor)
+                                                }
+                                            }
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                                .buttonStyle(.plain)
                             }
+                            .padding(3)
+                            .glassEffect(.regular, in: .capsule)
                         }
-                        .padding(3)
-                        .glassEffect(.regular, in: .capsule)
+
+                        if session.activeSection == .photos {
+                            HStack(spacing: 2) {
+                                ForEach(FilterMode.allCases.filter { !session.device.isAndroid || $0 != .aae }) { mode in
+                                    let isActive = session.filter == mode
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            session.filter = mode
+                                        }
+                                    } label: {
+                                        Text(mode.rawValue)
+                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                            .foregroundStyle(isActive ? Color.white : Color.primary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5)
+                                            .background {
+                                                if isActive {
+                                                    Capsule().fill(Color.accentColor)
+                                                }
+                                            }
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(3)
+                            .glassEffect(.regular, in: .capsule)
+                        }
 
                         Spacer()
 
-                        HStack(spacing: 2) {
-                            ForEach([
-                                (ViewMode.grid, "square.grid.2x2", "Grid View"),
-                                (ViewMode.table, "list.bullet", "Table View")
-                            ], id: \.0) { mode, icon, helpText in
-                                let isActive = session.viewMode == mode
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        session.viewMode = mode
-                                    }
-                                } label: {
-                                    Image(systemName: icon)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(isActive ? Color.white : Color.primary)
-                                        .frame(width: 32, height: 26)
-                                        .background {
-                                            if isActive {
-                                                Capsule().fill(Color.accentColor)
-                                            }
+                        if session.activeSection == .photos || session.selectedPersonClusterId != nil {
+                            HStack(spacing: 2) {
+                                ForEach([
+                                    (ViewMode.grid, "square.grid.2x2", "Grid View"),
+                                    (ViewMode.table, "list.bullet", "Table View")
+                                ], id: \.0) { mode, icon, helpText in
+                                    let isActive = session.viewMode == mode
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                            session.viewMode = mode
                                         }
-                                        .contentShape(Capsule())
+                                    } label: {
+                                        Image(systemName: icon)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(isActive ? Color.white : Color.primary)
+                                            .frame(width: 32, height: 26)
+                                            .background {
+                                                if isActive {
+                                                    Capsule().fill(Color.accentColor)
+                                                }
+                                            }
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(helpText)
                                 }
-                                .buttonStyle(.plain)
-                                .help(helpText)
                             }
+                            .padding(3)
+                            .glassEffect(.regular, in: .capsule)
                         }
-                        .padding(3)
-                        .glassEffect(.regular, in: .capsule)
                     }
                 }
 
-                if store.aiEnabled && !session.aiPeople.isEmpty {
-                    HStack(spacing: 8) {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 6) {
-                                Button {
-                                    session.selectPerson(nil, cfg: cfg)
-                                } label: {
-                                    Label("All People", systemImage: "person.2")
-                                        .font(.caption.weight(session.selectedPersonClusterId == nil ? .semibold : .regular))
-                                        .foregroundStyle(session.selectedPersonClusterId == nil ? Color.white : Color.primary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
-                                        .background(session.selectedPersonClusterId == nil ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
-                                }
-                                .buttonStyle(.plain)
-
-                                ForEach(session.quickPeople) { person in
-                                    let active = session.selectedPersonClusterId == person.clusterId
-                                    Button {
-                                        session.selectPerson(active ? nil : person.clusterId, cfg: cfg)
-                                    } label: {
-                                        Text("\(person.displayName) (\(person.photoCount))")
-                                            .font(.caption.weight(active ? .semibold : .regular))
-                                            .foregroundStyle(active ? Color.white : Color.primary)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 4)
-                                            .background(active ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
-                                        Button("Rename...") {
-                                            session.renamePersonDraft = person.name
-                                            session.renamingPerson = person
-                                        }
-                                        if session.aiPeople.count > 1 {
-                                            Button("Merge Into...") {
-                                                session.mergingPerson = person
-                                            }
-                                        }
-                                        Button("Hide Person", role: .destructive) {
-                                            session.hidePerson(clusterId: person.clusterId, cfg: cfg)
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.horizontal, 2)
+                if session.activeSection == .people,
+                   let selId = session.selectedPersonClusterId,
+                   let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
+                    HStack(spacing: 10) {
+                        Button {
+                            session.selectPerson(nil, cfg: cfg)
+                        } label: {
+                            Label("All People", systemImage: "chevron.left")
                         }
-                        .frame(maxWidth: .infinity)
+                        .controlSize(.small)
 
-                        if session.loadingPersonClusterId != nil {
-                            ProgressView().controlSize(.small)
-                        }
-
-                        if let selId = session.selectedPersonClusterId,
-                           let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
-                            Button {
-                                session.renamePersonDraft = selPerson.name
-                                session.renamingPerson = selPerson
-                            } label: {
-                                Label("Rename", systemImage: "pencil")
-                            }
-                            .controlSize(.small)
-                            if session.aiPeople.count > 1 {
-                                Button("Merge...") {
-                                    session.mergingPerson = selPerson
-                                }
-                                .controlSize(.small)
-                            }
-                            Button("Hide", role: .destructive) {
-                                session.hidePerson(clusterId: selId, cfg: cfg)
-                            }
-                            .controlSize(.small)
+                        PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: selId, size: 34)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(selPerson.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(filteredItems.count) photos")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
 
                         Button {
-                            session.showPeopleSheet = true
+                            session.renamePersonDraft = selPerson.name
+                            session.renamingPerson = selPerson
                         } label: {
-                            Label("People (\(session.aiPeople.count))", systemImage: "person.crop.rectangle.stack")
+                            Label("Rename", systemImage: "pencil")
                         }
                         .controlSize(.small)
+
+                        if session.aiPeople.count > 1 {
+                            Button("Merge Into...") {
+                                session.mergingPerson = selPerson
+                            }
+                            .controlSize(.small)
+                        }
+
+                        Button("Hide", role: .destructive) {
+                            session.hidePerson(clusterId: selId, cfg: cfg)
+                        }
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        if !session.selectedIds.isEmpty {
+                            let picked = Array(session.selectedIds)
+                            if session.aiPeople.count > 1 {
+                                Button("Move Selected (\(picked.count))...") {
+                                    session.reassignRequest = ReassignPersonRequest(sourceClusterId: selId, remotePaths: picked)
+                                }
+                                .controlSize(.small)
+                            }
+                            Button("Not This Person (\(picked.count))", role: .destructive) {
+                                session.unassignPhotosFromPerson(clusterId: selId, remotePaths: picked, cfg: cfg)
+                            }
+                            .controlSize(.small)
+                        }
                     }
-                    .frame(height: 28)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
                 }
 
                 if store.aiDownloading || session.aiDownloading {
@@ -667,6 +714,9 @@ struct DeviceDetailView: View {
         .sheet(item: $session.mergingPerson) { source in
             MergePersonSheet(session: session, source: source, cfg: cfg)
         }
+        .sheet(item: $session.reassignRequest) { req in
+            ReassignPersonSheet(session: session, request: req, cfg: cfg)
+        }
         .onChange(of: session.searchText) { _, newQuery in
             if store.aiEnabled {
                 session.scheduleAiSearch(query: newQuery, cfg: cfg)
@@ -832,6 +882,19 @@ struct DeviceDetailView: View {
                         }
                         .frame(maxWidth: .infinity)
 
+                        if session.activeSection == .people, let selCid = session.selectedPersonClusterId {
+                            if session.aiPeople.count > 1 {
+                                Button("Move to Another Person...") {
+                                    session.reassignRequest = ReassignPersonRequest(sourceClusterId: selCid, remotePaths: [item.remotePath])
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            Button("Not This Person", role: .destructive) {
+                                session.unassignPhotosFromPerson(clusterId: selCid, remotePaths: [item.remotePath], cfg: cfg)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+
                         Button("Delete from Disk", role: .destructive) {
                             session.showDeleteConfirm = true
                         }
@@ -893,6 +956,180 @@ struct ThumbRowImage: View {
                 .frame(width: 24, height: 24)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+struct PersonAvatarThumbView: View {
+    @ObservedObject var thumbStore: ThumbnailStore
+    let clusterId: Int64
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let img = thumbStore.avatarImage(for: clusterId) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.secondary.opacity(0.18)
+                    Image(systemName: "person.fill")
+                        .font(.system(size: size * 0.42))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.24))
+    }
+}
+
+struct PeopleGridView: View {
+    @ObservedObject var session: DeviceSession
+    let people: [AiPersonInfo]
+    let cfg: DeviceConfig
+
+    private let columns = [GridItem(.adaptive(minimum: 136, maximum: 176), spacing: 12)]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    TextField("Search people by name or #...", text: $session.peopleSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 260)
+                    Toggle("Show 1-Photo Faces", isOn: $session.peopleShowSinglePhoto)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    Text("\(people.count) of \(session.aiPeople.count) shown")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14)
+
+                if people.isEmpty {
+                    ContentUnavailableView(
+                        "No People Match",
+                        systemImage: "person.slash",
+                        description: Text("Try clearing search or turn on Show 1-Photo Faces.")
+                    )
+                    .padding(.top, 40)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(people) { person in
+                            VStack(spacing: 6) {
+                                PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: person.clusterId, size: 124)
+                                    .overlay(alignment: .topTrailing) {
+                                        Menu {
+                                            Button("Rename...") {
+                                                session.renamePersonDraft = person.name
+                                                session.renamingPerson = person
+                                            }
+                                            if session.aiPeople.count > 1 {
+                                                Button("Merge Into...") {
+                                                    session.mergingPerson = person
+                                                }
+                                            }
+                                            Button("Hide Person", role: .destructive) {
+                                                session.hidePerson(clusterId: person.clusterId, cfg: cfg)
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis.circle.fill")
+                                                .font(.body)
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, .black.opacity(0.55))
+                                        }
+                                        .menuStyle(.borderlessButton)
+                                        .fixedSize()
+                                        .padding(6)
+                                    }
+                                Text(person.displayName)
+                                    .font(.caption.weight(person.name.isEmpty ? .regular : .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Text("\(person.photoCount) photos")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                            .contentShape(RoundedRectangle(cornerRadius: 12))
+                            .onAppear {
+                                session.requestFaceAvatars(for: [person], cfg: cfg)
+                            }
+                            .onTapGesture {
+                                session.selectPerson(person.clusterId, cfg: cfg)
+                            }
+                            .contextMenu {
+                                Button("Rename...") {
+                                    session.renamePersonDraft = person.name
+                                    session.renamingPerson = person
+                                }
+                                if session.aiPeople.count > 1 {
+                                    Button("Merge Into...") {
+                                        session.mergingPerson = person
+                                    }
+                                }
+                                Button("Hide Person", role: .destructive) {
+                                    session.hidePerson(clusterId: person.clusterId, cfg: cfg)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 16)
+                }
+            }
+            .padding(.top, 8)
+        }
+    }
+}
+
+struct ReassignPersonSheet: View {
+    @ObservedObject var session: DeviceSession
+    let request: ReassignPersonRequest
+    let cfg: DeviceConfig
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var search = PeopleSearchBox()
+
+    private var targets: [AiPersonInfo] {
+        let q = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pool = session.aiPeople.filter { $0.clusterId != request.sourceClusterId }
+        if q.isEmpty { return Array(pool.prefix(200)) }
+        return pool.filter { $0.displayName.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Move \(request.remotePaths.count) Photo(s) To").font(.headline)
+                Spacer()
+                Button("Cancel") { dismiss() }
+            }
+            TextField("Search target person...", text: $search.query)
+                .textFieldStyle(.roundedBorder)
+            List(targets) { target in
+                Button {
+                    session.reassignPhotosPerson(
+                        sourceClusterId: request.sourceClusterId,
+                        targetClusterId: target.clusterId,
+                        remotePaths: request.remotePaths,
+                        cfg: cfg
+                    )
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: target.clusterId, size: 32)
+                        Text(target.displayName)
+                        Spacer()
+                        Text("\(target.photoCount) photos").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 420, minHeight: 400)
     }
 }
 

@@ -68,6 +68,8 @@
                             <TextBlock x:Name="InspName" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
                             <TextBlock x:Name="InspMeta" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                             <Button Content="Reveal in Explorer" HorizontalAlignment="Stretch" Click="OnRevealClick" />
+                            <Button x:Name="InspMovePersonBtn" Content="Move to Another Person..." Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspMovePersonClick" />
+                            <Button x:Name="InspNotPersonBtn" Content="Not This Person" Visibility="Collapsed" HorizontalAlignment="Stretch" Click="OnInspNotPersonClick" />
                             <Button Content="Delete from Disk" HorizontalAlignment="Stretch" Click="OnDeleteClick" />
                         </StackPanel>
                     </Border>
@@ -162,12 +164,18 @@
                     <Grid x:Name="FilterBar" Grid.Row="1" ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <ComboBox x:Name="FilterBox" SelectedIndex="0" SelectionChanged="OnFilterChanged" MinWidth="136">
+                        <StackPanel x:Name="SectionSwitcher" Orientation="Horizontal" Spacing="4" Visibility="Collapsed">
+                            <Button x:Name="SectionPhotosBtn" Content="Photos" Style="{StaticResource AccentButtonStyle}" Click="OnSectionPhotosClick" />
+                            <Button x:Name="SectionPeopleBtn" Content="People" Click="OnSectionPeopleClick" />
+                        </StackPanel>
+
+                        <ComboBox x:Name="FilterBox" Grid.Column="1" SelectedIndex="0" SelectionChanged="OnFilterChanged" MinWidth="136">
                             <ComboBoxItem Content="All" />
                             <ComboBoxItem Content="Pending" />
                             <ComboBoxItem Content="Backed Up" />
@@ -176,8 +184,8 @@
                             <ComboBoxItem x:Name="AaeFilterItem" Content=".AAE" />
                         </ComboBox>
 
-                        <TextBox x:Name="SearchBox" Grid.Column="2" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
-                        <ToggleButton x:Name="LayoutToggle" Grid.Column="3" Click="OnLayoutToggle" ToolTipService.ToolTip="Switch Grid / Table View">
+                        <TextBox x:Name="SearchBox" Grid.Column="3" PlaceholderText="Search photos (Ctrl+F)" Width="210" TextChanged="OnSearchChanged" />
+                        <ToggleButton x:Name="LayoutToggle" Grid.Column="4" Click="OnLayoutToggle" ToolTipService.ToolTip="Switch Grid / Table View">
                             <FontIcon x:Name="LayoutToggleIcon" Glyph="&#xE8FD;" FontSize="14" />
                         </ToggleButton>
                     </Grid>
@@ -216,13 +224,22 @@
                                 <Button x:Name="AiWorkActionBtn" Grid.Column="2" Content="Pause" Click="OnAiWorkActionClick" />
                             </Grid>
                         </Border>
-                        <StackPanel x:Name="PeopleBar" Orientation="Horizontal" Spacing="6" Visibility="Collapsed">
-                            <FontIcon Glyph="&#xE716;" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <ComboBox x:Name="PeopleFilterCombo" MinWidth="180" SelectionChanged="OnPersonSelectionChanged" />
-                            <Button x:Name="PersonRenameBtn" Content="Rename" Visibility="Collapsed" Click="OnRenamePersonClick" />
-                            <Button x:Name="PersonMergeBtn" Content="Merge Into..." Visibility="Collapsed" Click="OnMergePersonClick" />
-                            <Button x:Name="PersonHideBtn" Content="Hide" Visibility="Collapsed" Click="OnHidePersonClick" />
-                        </StackPanel>
+                        <Border x:Name="PersonDetailBar" Visibility="Collapsed" CornerRadius="8" Padding="10,6"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="All People" Click="OnBackToPeopleClick" />
+                                <Border Width="32" Height="32" CornerRadius="8" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                    <Image x:Name="PersonDetailAvatar" Width="32" Height="32" Stretch="UniformToFill" />
+                                </Border>
+                                <TextBlock x:Name="PersonDetailTitle" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                <Button Content="Rename" Click="OnRenamePersonClick" />
+                                <Button x:Name="PersonMergeBtn" Content="Merge Into..." Click="OnMergePersonClick" />
+                                <Button x:Name="PersonHideBtn" Content="Hide" Click="OnHidePersonClick" />
+                                <Button x:Name="PersonMoveSelBtn" Content="Move Selected..." Visibility="Collapsed" Click="OnMoveSelectedPersonClick" />
+                                <Button x:Name="PersonUnassignSelBtn" Content="Not This Person" Visibility="Collapsed" Click="OnUnassignSelectedPersonClick" />
+                            </StackPanel>
+                        </Border>
                         <InfoBar x:Name="StatusBanner" IsOpen="False" IsClosable="True" />
                     </StackPanel>
 
@@ -235,6 +252,49 @@
                             <Button x:Name="EmptyAddFolderBtn" Content="Add Backup Folder..." Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed" Click="OnAddExistingFolderClick" />
                         </StackPanel>
                     </Border>
+
+                    <Grid x:Name="PeoplePanel" Grid.Row="3" Visibility="Collapsed" RowSpacing="10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <TextBox x:Name="PeopleSearchBox" PlaceholderText="Search people..." Width="220" TextChanged="OnPeopleSearchChanged" />
+                            <CheckBox x:Name="PeopleSinglePhotoCheck" Content="Show 1-Photo Faces" Checked="OnPeopleFilterToggle" Unchecked="OnPeopleFilterToggle" />
+                            <TextBlock x:Name="PeopleCountText" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <GridView x:Name="PeopleGrid" Grid.Row="1" SelectionMode="None" IsItemClickEnabled="True" ItemClick="OnPersonCardClick">
+                            <GridView.ItemTemplate>
+                                <DataTemplate x:DataType="local:PersonCardView">
+                                    <Border Width="148" Height="174" CornerRadius="10"
+                                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                        <Border.ContextFlyout>
+                                            <MenuFlyout>
+                                                <MenuFlyoutItem Text="Rename..." Tag="{x:Bind ClusterId}" Click="OnPersonFlyoutRenameClick" />
+                                                <MenuFlyoutItem Text="Merge Into..." Tag="{x:Bind ClusterId}" Click="OnPersonFlyoutMergeClick" />
+                                                <MenuFlyoutItem Text="Hide Person" Tag="{x:Bind ClusterId}" Click="OnPersonFlyoutHideClick" />
+                                            </MenuFlyout>
+                                        </Border.ContextFlyout>
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="*" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <Grid CornerRadius="9,9,0,0" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                                <FontIcon Glyph="&#xE77B;" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <Image Source="{x:Bind AvatarImage, Mode=OneWay}" Stretch="UniformToFill" />
+                                            </Grid>
+                                            <StackPanel Grid.Row="1" Padding="8,6" Spacing="1">
+                                                <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
+                                                <TextBlock Text="{x:Bind CountLabel, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </GridView.ItemTemplate>
+                        </GridView>
+                    </Grid>
 
                     <GridView x:Name="PhotoGrid" Grid.Row="3" SelectionMode="Extended" SelectionChanged="OnPhotoSelectionChanged">
                         <GridView.ItemTemplate>

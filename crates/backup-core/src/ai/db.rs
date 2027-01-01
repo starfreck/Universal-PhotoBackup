@@ -32,6 +32,10 @@ pub struct PersonClusterSummary {
     pub name: String,
     pub photo_count: usize,
     pub cover_dest_name: Option<String>,
+    pub cover_x: f32,
+    pub cover_y: f32,
+    pub cover_w: f32,
+    pub cover_h: f32,
     pub hidden: bool,
 }
 
@@ -465,7 +469,15 @@ impl AiDatabase {
         }
         let _guard = AttachedIndex::attach(&self.conn, &idx_path)?;
         let mut stmt = self.conn.prepare(
-            "SELECT c.cluster_id, c.name, COUNT(DISTINCT f.blake3_hex) AS cnt, MIN(b.dest_name) AS cover
+            "SELECT c.cluster_id,
+                    c.name,
+                    COUNT(DISTINCT f.blake3_hex) AS cnt,
+                    b.dest_name,
+                    f.x,
+                    f.y,
+                    f.w,
+                    f.h,
+                    MAX((CASE WHEN f.id = c.cover_face_id THEN 1000000 ELSE 0 END) + CAST(f.confidence * 1000 AS INTEGER))
              FROM face_clusters c
              JOIN faces f ON f.cluster_id = c.cluster_id
              JOIN idx_db.backed_up_files b ON b.blake3_hex = f.blake3_hex
@@ -481,6 +493,10 @@ impl AiDatabase {
                 name: row.get(1)?,
                 photo_count: row.get::<_, i64>(2)?.max(0) as usize,
                 cover_dest_name: row.get(3)?,
+                cover_x: row.get::<_, f64>(4)? as f32,
+                cover_y: row.get::<_, f64>(5)? as f32,
+                cover_w: row.get::<_, f64>(6)? as f32,
+                cover_h: row.get::<_, f64>(7)? as f32,
                 hidden: false,
             });
         }
@@ -529,6 +545,99 @@ impl AiDatabase {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn unassign_photos_from_person(
+        &mut self,
+        backup_dir: &Path,
+        cluster_id: i64,
+        remote_paths: &[String],
+    ) -> Result<usize, BackupError> {
+        self.update_faces_for_remote_paths(backup_dir, cluster_id, None, remote_paths)
+    }
+
+    pub fn reassign_photos_person(
+        &mut self,
+        backup_dir: &Path,
+        source_cluster_id: i64,
+        target_cluster_id: i64,
+        remote_paths: &[String],
+    ) -> Result<usize, BackupError> {
+        if source_cluster_id == target_cluster_id {
+            return Ok(0);
+        }
+        self.update_faces_for_remote_paths(
+            backup_dir,
+            source_cluster_id,
+            Some(target_cluster_id),
+            remote_paths,
+        )
+    }
+
+    fn update_faces_for_remote_paths(
+        &mut self,
+        backup_dir: &Path,
+        source_cluster_id: i64,
+        target_cluster_id: Option<i64>,
+        remote_paths: &[String],
+    ) -> Result<usize, BackupError> {
+        if remote_paths.is_empty() {
+            return Ok(0);
+        }
+        let idx_path = backup_dir.join(META_DIR_NAME).join(INDEX_DB_NAME);
+        if !idx_path.exists() {
+            return Ok(0);
+        }
+        let hashes: Vec<String> = {
+            let _guard = AttachedIndex::attach(&self.conn, &idx_path)?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT blake3_hex FROM idx_db.backed_up_files WHERE remote_path = ?1")?;
+            let mut out = Vec::with_capacity(remote_paths.len());
+            for rp in remote_paths {
+                if let Ok(h) = stmt.query_row(params![rp], |r| r.get::<_, String>(0)) {
+                    out.push(h);
+                }
+            }
+            out
+        };
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE faces SET cluster_id = ?1 WHERE cluster_id = ?2 AND blake3_hex = ?3",
+            )?;
+            for hash in &hashes {
+                updated += stmt.execute(params![target_cluster_id, source_cluster_id, hash])?;
+            }
+        }
+        tx.execute(
+            "UPDATE face_clusters
+             SET cover_face_id = (SELECT id FROM faces WHERE cluster_id = ?1 ORDER BY confidence DESC LIMIT 1)
+             WHERE cluster_id = ?1",
+            params![source_cluster_id],
+        )?;
+        tx.execute(
+            "DELETE FROM face_clusters
+             WHERE cluster_id = ?1 AND NOT EXISTS (SELECT 1 FROM faces WHERE cluster_id = ?1)",
+            params![source_cluster_id],
+        )?;
+        if let Some(target_cid) = target_cluster_id {
+            tx.execute(
+                "UPDATE face_clusters
+                 SET cover_face_id = COALESCE(
+                     cover_face_id,
+                     (SELECT id FROM faces WHERE cluster_id = ?1 ORDER BY confidence DESC LIMIT 1)
+                 )
+                 WHERE cluster_id = ?1",
+                params![target_cid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn remote_paths_for_person(
@@ -748,11 +857,20 @@ mod tests {
         db.rename_person(people[0].cluster_id, "Alice").unwrap();
         let paths = db.remote_paths_for_person(tmp.path(), people[0].cluster_id).unwrap();
         assert!(!paths.is_empty());
-        db.merge_people(people[1].cluster_id, people[0].cluster_id).unwrap();
+
+        // Test per-photo unassign & reassign without deleting the other person's face in a shared photo.
+        let p0_id = people[0].cluster_id;
+        let p1_id = people[1].cluster_id;
+        let p1_paths = db.remote_paths_for_person(tmp.path(), p1_id).unwrap();
+        assert_eq!(p1_paths.len(), 1);
+        db.reassign_photos_person(tmp.path(), p1_id, p0_id, &p1_paths).unwrap();
+        assert_eq!(db.list_people(tmp.path()).unwrap().len(), 1);
+        assert_eq!(db.unassign_photos_from_person(tmp.path(), p0_id, &["/DCIM/100APPLE/IMG_0001.JPG".into()]).unwrap(), 2);
+
         let merged = db.list_people(tmp.path()).unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].name, "Alice");
-        assert_eq!(merged[0].photo_count, 2);
+        assert_eq!(merged[0].photo_count, 1);
 
         drop(db);
         assert!(delete_ai_db(tmp.path()).unwrap());

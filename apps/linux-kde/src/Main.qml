@@ -120,6 +120,21 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
+                RowLayout {
+                    visible: bridge.aiEnabled && bridge.aiFacesEnabled && bridge.aiPeople.length > 0 && bridge.backupDir.length > 0
+                    spacing: 4
+                    Controls.Button {
+                        text: "Photos"
+                        highlighted: bridge.activeSection === "photos"
+                        onClicked: bridge.activeSection = "photos"
+                    }
+                    Controls.Button {
+                        text: "People (" + bridge.aiPeople.length + ")"
+                        highlighted: bridge.activeSection === "people"
+                        onClicked: bridge.activeSection = "people"
+                    }
+                }
+
                 Controls.Label {
                     text: bridge.statusLine
                     opacity: 0.75
@@ -128,12 +143,14 @@ Kirigami.ApplicationWindow {
 
                 Controls.TextField {
                     id: searchField
+                    visible: !(bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0)
                     placeholderText: bridge.aiEnabled && bridge.aiIndexedCount > 0 ? "Search photos or describe scene..." : "Search photos..."
                     Layout.preferredWidth: 190
                     onTextChanged: bridge.searchText = text
                 }
 
                 Controls.ComboBox {
+                    visible: bridge.activeSection === "photos"
                     model: bridge.isAndroid ? [
                         { text: "All", val: "all" },
                         { text: "Pending", val: "pending" },
@@ -242,23 +259,35 @@ Kirigami.ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
-                visible: bridge.aiEnabled && bridge.aiFacesEnabled && bridge.aiPeople.length > 0
-                Controls.Label { text: "People:"; opacity: 0.75 }
-                Controls.ComboBox {
-                    model: bridge.aiPeopleOptions
-                    currentIndex: bridge.selectedPersonIndex
-                    onActivated: bridge.selectPersonAtIndex(currentIndex)
+                visible: bridge.aiEnabled && bridge.aiFacesEnabled && bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0
+                Controls.Button {
+                    text: "All People"
+                    icon.name: "go-previous"
+                    onClicked: bridge.backToPeople()
+                }
+                Image {
+                    visible: bridge.selectedPersonAvatar.length > 0
+                    source: bridge.selectedPersonAvatar.length > 0 ? ("file://" + bridge.selectedPersonAvatar) : ""
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 32
+                    fillMode: Image.PreserveAspectCrop
+                    asynchronous: true
+                }
+                Controls.Label {
+                    text: bridge.selectedPersonName() || ("Person #" + bridge.selectedPersonClusterId)
+                    font.bold: true
+                    Layout.fillWidth: true
                 }
                 Controls.Button {
-                    visible: bridge.selectedPersonClusterId >= 0
                     text: "Rename"
                     onClicked: {
                         renamePersonField.text = bridge.selectedPersonName()
+                        renamePersonDialog.targetClusterId = bridge.selectedPersonClusterId
                         renamePersonDialog.open()
                     }
                 }
                 Controls.Button {
-                    visible: bridge.selectedPersonClusterId >= 0 && bridge.aiPeople.length > 1
+                    visible: bridge.aiPeople.length > 1
                     text: "Merge Into..."
                     onClicked: {
                         mergePersonCombo.model = bridge.mergeTargetLabels()
@@ -267,9 +296,111 @@ Kirigami.ApplicationWindow {
                     }
                 }
                 Controls.Button {
-                    visible: bridge.selectedPersonClusterId >= 0
                     text: "Hide"
                     onClicked: bridge.hideSelectedPerson()
+                }
+                Controls.Button {
+                    visible: root.selectedCount > 0 && bridge.aiPeople.length > 1
+                    text: "Move Selected (" + root.selectedCount + ")..."
+                    onClicked: {
+                        reassignPhotoCombo.model = bridge.mergeTargetLabels()
+                        reassignPhotoCombo.currentIndex = 0
+                        reassignPhotoDialog.pendingPaths = Object.keys(root.selectedPaths)
+                        reassignPhotoDialog.open()
+                    }
+                }
+                Controls.Button {
+                    visible: root.selectedCount > 0
+                    text: "Not This Person"
+                    onClicked: {
+                        bridge.unassignPhotosFromPerson(Object.keys(root.selectedPaths))
+                        root.selectedPaths = ({})
+                        root.selectedCount = 0
+                    }
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: bridge.backupDir.length > 0 && bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Controls.TextField {
+                        placeholderText: "Search people by name or #..."
+                        Layout.preferredWidth: 220
+                        onTextChanged: bridge.peopleSearch = text
+                    }
+                    Controls.CheckBox {
+                        text: "Show 1-Photo Faces"
+                        checked: bridge.peopleShowSingle
+                        onToggled: bridge.peopleShowSingle = checked
+                    }
+                    Item { Layout.fillWidth: true }
+                    Controls.Label {
+                        text: bridge.peopleCards.length + " of " + bridge.aiPeople.length + " shown"
+                        opacity: 0.7
+                    }
+                }
+                GridView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    cellWidth: 162
+                    cellHeight: 192
+                    model: bridge.peopleCards
+                    delegate: Kirigami.AbstractCard {
+                        width: 152
+                        height: 182
+                        onClicked: bridge.selectPersonById(modelData.cluster_id)
+                        contentItem: ColumnLayout {
+                            spacing: 4
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 120
+                                Image {
+                                    anchors.fill: parent
+                                    visible: Boolean(modelData.avatar_path)
+                                    source: modelData.avatar_path ? ("file://" + modelData.avatar_path) : ""
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                }
+                                Kirigami.Icon {
+                                    anchors.centerIn: parent
+                                    visible: !modelData.avatar_path
+                                    source: "user-identity"
+                                    width: 48
+                                    height: 48
+                                }
+                            }
+                            Controls.Label {
+                                text: modelData.display_name
+                                elide: Text.ElideRight
+                                font.bold: Boolean(modelData.name && modelData.name.length > 0)
+                                Layout.fillWidth: true
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Controls.Label {
+                                    text: modelData.photo_count + " photos"
+                                    font.pointSize: 9
+                                    opacity: 0.7
+                                    Layout.fillWidth: true
+                                }
+                                Controls.ToolButton {
+                                    icon.name: "document-edit"
+                                    Controls.ToolTip.text: "Rename"
+                                    onClicked: {
+                                        renamePersonField.text = modelData.name || ""
+                                        renamePersonDialog.targetClusterId = modelData.cluster_id
+                                        renamePersonDialog.open()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -297,7 +428,7 @@ Kirigami.ApplicationWindow {
 
             Kirigami.PlaceholderMessage {
                 Layout.fillWidth: true
-                visible: bridge.items.length === 0 && (bridge.backupDir.length > 0 || bridge.devices.length === 0)
+                visible: !(bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0) && bridge.items.length === 0 && (bridge.backupDir.length > 0 || bridge.devices.length === 0)
                 icon.name: bridge.isImporting ? "folder-open"
                     : (bridge.isVerifying ? "security-high"
                     : (bridge.isRunning ? "view-refresh"
@@ -329,7 +460,7 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                visible: !root.tableMode && bridge.items.length > 0
+                visible: !(bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0) && !root.tableMode && bridge.items.length > 0
                 cellWidth: 168
                 cellHeight: 188
                 model: bridge.items
@@ -377,7 +508,7 @@ Kirigami.ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                visible: root.tableMode && bridge.items.length > 0
+                visible: !(bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0) && root.tableMode && bridge.items.length > 0
                 model: bridge.items
                 delegate: Controls.ItemDelegate {
                     width: ListView.view.width
@@ -427,6 +558,25 @@ Kirigami.ApplicationWindow {
                     text: "Reveal on Disk"
                     enabled: Boolean(bridge.selectedItem.dest_name)
                     onClicked: bridge.revealSelected()
+                }
+                Controls.Button {
+                    visible: bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0 && bridge.aiPeople.length > 1
+                    text: "Move to Another Person..."
+                    onClicked: {
+                        reassignPhotoCombo.model = bridge.mergeTargetLabels()
+                        reassignPhotoCombo.currentIndex = 0
+                        reassignPhotoDialog.pendingPaths = [bridge.selectedItem.remote_path]
+                        reassignPhotoDialog.open()
+                        inspectorSheet.close()
+                    }
+                }
+                Controls.Button {
+                    visible: bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0
+                    text: "Not This Person"
+                    onClicked: {
+                        bridge.unassignPhotosFromPerson([bridge.selectedItem.remote_path])
+                        inspectorSheet.close()
+                    }
                 }
                 Controls.Button {
                     text: "Delete from Disk"
@@ -635,6 +785,7 @@ Kirigami.ApplicationWindow {
 
     Controls.Dialog {
         id: renamePersonDialog
+        property var targetClusterId: -1
         title: "Rename Person"
         standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
         modal: true
@@ -646,7 +797,27 @@ Kirigami.ApplicationWindow {
                 placeholderText: "Person name"
             }
         }
-        onAccepted: bridge.renameSelectedPerson(renamePersonField.text)
+        onAccepted: {
+            if (targetClusterId >= 0) bridge.renamePersonById(targetClusterId, renamePersonField.text)
+            else bridge.renameSelectedPerson(renamePersonField.text)
+        }
+    }
+
+    Controls.Dialog {
+        id: reassignPhotoDialog
+        property var pendingPaths: []
+        title: "Move Photo(s) To Person"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        modal: true
+        anchors.centerIn: parent
+        ColumnLayout {
+            Controls.Label { text: "Reassign selected face detections to:" }
+            Controls.ComboBox {
+                id: reassignPhotoCombo
+                Layout.minimumWidth: 260
+            }
+        }
+        onAccepted: bridge.reassignPhotosPersonAt(reassignPhotoCombo.currentIndex, pendingPaths)
     }
 
     Controls.Dialog {

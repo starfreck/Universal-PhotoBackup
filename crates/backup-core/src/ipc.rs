@@ -164,6 +164,28 @@ pub enum WorkerCommand {
         backup_dir: PathBuf,
         cluster_id: i64,
     },
+    /// Remove wrongly classified photo(s) from one person cluster ("Not This Person").
+    AiUnassignFace {
+        udid: String,
+        backup_dir: PathBuf,
+        cluster_id: i64,
+        remote_paths: Vec<String>,
+    },
+    /// Move photo(s) from one person cluster to another ("Move to Person").
+    AiReassignFace {
+        udid: String,
+        backup_dir: PathBuf,
+        source_cluster_id: i64,
+        target_cluster_id: i64,
+        remote_paths: Vec<String>,
+    },
+    /// Generate cropped square face avatars for visible person clusters.
+    AiGenerateFaceThumbs {
+        udid: String,
+        backup_dir: PathBuf,
+        /// `(cluster_id, dest_name, cover_x, cover_y, cover_w, cover_h)`
+        items: Vec<(i64, String, f32, f32, f32, f32)>,
+    },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
     /// Terminate the worker process.
@@ -208,6 +230,14 @@ pub struct AiPersonDto {
     pub name: String,
     pub photo_count: usize,
     pub cover_dest_name: Option<String>,
+    #[serde(default)]
+    pub cover_x: f32,
+    #[serde(default)]
+    pub cover_y: f32,
+    #[serde(default)]
+    pub cover_w: f32,
+    #[serde(default)]
+    pub cover_h: f32,
 }
 
 /// Events streamed from a per-device worker process to the GPUI supervisor over stdout.
@@ -373,6 +403,11 @@ pub enum WorkerEvent {
         udid: String,
         cluster_id: i64,
         remote_paths: Vec<String>,
+    },
+    AiFaceAvatarReady {
+        udid: String,
+        cluster_id: i64,
+        avatar_path: PathBuf,
     },
     Error {
         udid: String,

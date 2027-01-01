@@ -203,7 +203,7 @@ where
                         ));
                         let mut out_pair = None;
                         if fs::write(&tmp_in, &bytes).is_ok() {
-                            let ok = os_thumbnail_for_media(&tmp_in, &out_path, &ext);
+                            let ok = os_thumbnail_for_media_dim(&tmp_in, &out_path, &ext, THUMB_MAX_DIM);
                             let _ = fs::remove_file(&tmp_in);
                             if ok && out_path.exists() {
                                 out_pair = Some((remote_path, out_path));
@@ -369,7 +369,7 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
         let tmp_clone = tmp_in.clone();
         let out_clone = out_path.clone();
         let ok = tokio::task::spawn_blocking(move || {
-            let res = os_thumbnail_for_media(&tmp_clone, &out_clone, &ext);
+            let res = os_thumbnail_for_media_dim(&tmp_clone, &out_clone, &ext, THUMB_MAX_DIM);
             let _ = fs::remove_file(&tmp_clone);
             res
         })
@@ -411,14 +411,15 @@ fn thumbnail_from_local_file(local_path: &Path, out_path: &Path, ext: &str) -> b
             }
         }
     }
-    os_thumbnail_for_media(local_path, out_path, ext)
+    os_thumbnail_for_media_dim(local_path, out_path, ext, THUMB_MAX_DIM)
 }
 
-fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
+fn os_thumbnail_for_media_dim(input: &Path, output: &Path, ext: &str, max_dim: u32) -> bool {
+    let dim_str = max_dim.to_string();
     // macOS built-in `sips` handles HEIC/HEIF cleanly with zero external deps.
     if cfg!(target_os = "macos") && matches!(ext, "heic" | "heif") {
         let status = Command::new("sips")
-            .args(["-Z", "256", "-s", "format", "jpeg"])
+            .args(["-Z", &dim_str, "-s", "format", "jpeg"])
             .arg(input)
             .arg("--out")
             .arg(output)
@@ -436,7 +437,7 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
             "Add-Type -AssemblyName PresentationCore; \
              $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create([Uri]'{}', 'None', 'Default'); \
              $frame = $dec.Frames[0]; \
-             $scale = 256.0 / [Math]::Max($frame.PixelWidth, $frame.PixelHeight); \
+             $scale = {max_dim}.0 / [Math]::Max($frame.PixelWidth, $frame.PixelHeight); \
              if ($scale -gt 1.0) {{ $scale = 1.0 }}; \
              $tb = New-Object System.Windows.Media.Imaging.TransformedBitmap($frame, (New-Object System.Windows.Media.ScaleTransform($scale, $scale))); \
              $enc = New-Object System.Windows.Media.Imaging.JpegBitmapEncoder; \
@@ -461,10 +462,11 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
     if matches!(ext, "mov" | "mp4") {
         ffmpeg_cmd.args(["-ss", "0.5"]);
     }
+    let scale_arg = format!("scale={max_dim}:-1");
     let ffmpeg_ok = ffmpeg_cmd
         .arg("-i")
         .arg(input)
-        .args(["-vframes", "1", "-vf", "scale=256:-1"])
+        .args(["-vframes", "1", "-vf", &scale_arg])
         .arg(output)
         .output()
         .map(|o| o.status.success())
@@ -479,7 +481,7 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
         && let Some(parent) = output.parent()
     {
         let ql_ok = Command::new("qlmanage")
-            .args(["-t", "-s", "256", "-o"])
+            .args(["-t", "-s", &dim_str, "-o"])
             .arg(parent)
             .arg(input)
             .output()
@@ -507,7 +509,7 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
             .arg(input)
             .arg("-o")
             .arg(output)
-            .args(["-s", "256"])
+            .args(["-s", &dim_str])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -522,7 +524,7 @@ fn os_thumbnail_for_media(input: &Path, output: &Path, ext: &str) -> bool {
         if Command::new("heif-thumbnailer")
             .arg(input)
             .arg(&tmp_png)
-            .args(["-s", "256"])
+            .args(["-s", &dim_str])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -615,10 +617,16 @@ fn resize_and_save_jpeg_oriented(
     thumb.write_to(&mut out, ImageFormat::Jpeg)
 }
 
-/// Decodes a backed-up local image into an EXIF-oriented `DynamicImage` for AI indexing.
-///
-/// Reuses `os_thumbnail_for_media` for HEIC/HEIF so every OS stays dependency-light.
+/// Decodes a backed-up local image into an EXIF-oriented `DynamicImage` for AI indexing or face crops.
 pub fn decode_local_image_for_ai(local_path: &Path, scratch_dir: &Path) -> Option<image::DynamicImage> {
+    decode_local_image_max_dim(local_path, scratch_dir, THUMB_MAX_DIM)
+}
+
+fn decode_local_image_max_dim(
+    local_path: &Path,
+    scratch_dir: &Path,
+    heic_max_dim: u32,
+) -> Option<image::DynamicImage> {
     let ext = local_path
         .extension()
         .and_then(|e| e.to_str())
@@ -638,7 +646,7 @@ pub fn decode_local_image_for_ai(local_path: &Path, scratch_dir: &Path) -> Optio
     if matches!(ext.as_str(), "heic" | "heif") {
         let _ = fs::create_dir_all(scratch_dir);
         let tmp_out = scratch_dir.join(format!("ai_heic_{:?}.jpg", std::thread::current().id()));
-        let ok = os_thumbnail_for_media(local_path, &tmp_out, &ext);
+        let ok = os_thumbnail_for_media_dim(local_path, &tmp_out, &ext, heic_max_dim);
         let decoded = if ok {
             fs::read(&tmp_out).ok().and_then(|bytes| {
                 let head = &bytes[..bytes.len().min(PREFIX_READ_BYTES)];
@@ -655,4 +663,68 @@ pub fn decode_local_image_for_ai(local_path: &Path, scratch_dir: &Path) -> Optio
     }
 
     None
+}
+
+/// Generates and caches a 192x192 JPEG cropped face portrait from a local backed-up image.
+pub fn ensure_face_avatar(
+    backup_dir: &Path,
+    cache_dir: &Path,
+    cluster_id: i64,
+    dest_name: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<PathBuf> {
+    let faces_dir = cache_dir.join("faces");
+    let _ = fs::create_dir_all(&faces_dir);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(dest_name.as_bytes());
+    hasher.update(&x.to_le_bytes());
+    hasher.update(&y.to_le_bytes());
+    hasher.update(&w.to_le_bytes());
+    hasher.update(&h.to_le_bytes());
+    let key = &hasher.finalize().to_hex()[..16];
+    let out_path = faces_dir.join(format!("c{cluster_id}_{key}.jpg"));
+    if out_path.exists() {
+        return Some(out_path);
+    }
+    let local_path = backup_dir.join(dest_name);
+    if !local_path.exists() {
+        return None;
+    }
+    let img = decode_local_image_max_dim(&local_path, &faces_dir, 768)?;
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    if iw < 1.0 || ih < 1.0 {
+        return None;
+    }
+    // Crop square around normalized face center with 45% head/shoulder padding.
+    let cx = (x + w * 0.5).clamp(0.0, 1.0) * iw;
+    let cy = (y + h * 0.5).clamp(0.0, 1.0) * ih;
+    let side_px = ((w * iw).max(h * ih) * 1.9).clamp(64.0, iw.min(ih));
+    let crop_x = (cx - side_px * 0.5).clamp(0.0, (iw - side_px).max(0.0)).round() as u32;
+    let crop_y = (cy - side_px * 0.5).clamp(0.0, (ih - side_px).max(0.0)).round() as u32;
+    let crop_w = (side_px.round() as u32).min(img.width().saturating_sub(crop_x)).max(1);
+    let crop_h = (side_px.round() as u32).min(img.height().saturating_sub(crop_y)).max(1);
+    let cropped = img.crop_imm(crop_x, crop_y, crop_w, crop_h);
+    let avatar = cropped.thumbnail(192, 192);
+    let mut f = fs::File::create(&out_path).ok()?;
+    avatar.write_to(&mut f, ImageFormat::Jpeg).ok()?;
+    Some(out_path)
+}
+
+/// Generates cropped square face avatars in parallel via `rayon`, invoking `on_ready` per avatar.
+pub fn generate_face_avatars_streaming<F>(
+    backup_dir: &Path,
+    cache_dir: &Path,
+    items: Vec<(i64, String, f32, f32, f32, f32)>,
+    on_ready: F,
+) where
+    F: Fn(i64, PathBuf) + Send + Sync,
+{
+    items.into_par_iter().for_each(|(cid, dest, x, y, w, h)| {
+        if let Some(path) = ensure_face_avatar(backup_dir, cache_dir, cid, &dest, x, y, w, h) {
+            on_ready(cid, path);
+        }
+    });
 }

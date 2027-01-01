@@ -23,8 +23,9 @@ use backup_core::sync::{
     scan_device, scan_offline_folder, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
-    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_local_thumbnails_streaming,
-    generate_thumbnails_streaming, prune_thumb_cache, thumb_cache_path,
+    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_face_avatars_streaming,
+    generate_local_thumbnails_streaming, generate_thumbnails_streaming, prune_thumb_cache,
+    thumb_cache_path,
 };
 
 fn emit_event(event: &WorkerEvent) {
@@ -68,6 +69,10 @@ fn emit_people_list(udid: &str, backup_dir: &std::path::Path) {
                 name: p.name,
                 photo_count: p.photo_count,
                 cover_dest_name: p.cover_dest_name,
+                cover_x: p.cover_x,
+                cover_y: p.cover_y,
+                cover_w: p.cover_w,
+                cover_h: p.cover_h,
             })
             .collect()
     } else {
@@ -1088,6 +1093,86 @@ async fn main() {
                         udid,
                         cluster_id,
                         remote_paths,
+                    });
+                });
+            }
+            WorkerCommand::AiUnassignFace {
+                udid,
+                backup_dir,
+                cluster_id,
+                remote_paths,
+            } => {
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    if db_path.exists()
+                        && let Ok(mut db) = AiDatabase::open_path(&db_path)
+                    {
+                        let _ = db.unassign_photos_from_person(&backup_dir, cluster_id, &remote_paths);
+                        let updated_paths = db
+                            .remote_paths_for_person(&backup_dir, cluster_id)
+                            .unwrap_or_default();
+                        emit_event(&WorkerEvent::AiPersonPhotos {
+                            udid: udid.clone(),
+                            cluster_id,
+                            remote_paths: updated_paths,
+                        });
+                    }
+                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_people_list(&udid, &backup_dir);
+                });
+            }
+            WorkerCommand::AiReassignFace {
+                udid,
+                backup_dir,
+                source_cluster_id,
+                target_cluster_id,
+                remote_paths,
+            } => {
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    if db_path.exists()
+                        && let Ok(mut db) = AiDatabase::open_path(&db_path)
+                    {
+                        let _ = db.reassign_photos_person(
+                            &backup_dir,
+                            source_cluster_id,
+                            target_cluster_id,
+                            &remote_paths,
+                        );
+                        let src_paths = db
+                            .remote_paths_for_person(&backup_dir, source_cluster_id)
+                            .unwrap_or_default();
+                        let dst_paths = db
+                            .remote_paths_for_person(&backup_dir, target_cluster_id)
+                            .unwrap_or_default();
+                        emit_event(&WorkerEvent::AiPersonPhotos {
+                            udid: udid.clone(),
+                            cluster_id: source_cluster_id,
+                            remote_paths: src_paths,
+                        });
+                        emit_event(&WorkerEvent::AiPersonPhotos {
+                            udid: udid.clone(),
+                            cluster_id: target_cluster_id,
+                            remote_paths: dst_paths,
+                        });
+                    }
+                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_people_list(&udid, &backup_dir);
+                });
+            }
+            WorkerCommand::AiGenerateFaceThumbs {
+                udid,
+                backup_dir,
+                items,
+            } => {
+                let cache_dir = device_thumb_cache_dir(&udid);
+                tokio::task::spawn_blocking(move || {
+                    generate_face_avatars_streaming(&backup_dir, &cache_dir, items, |cid, avatar_path| {
+                        emit_event(&WorkerEvent::AiFaceAvatarReady {
+                            udid: udid.clone(),
+                            cluster_id: cid,
+                            avatar_path,
+                        });
                     });
                 });
             }

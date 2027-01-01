@@ -70,8 +70,13 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(QString aiModelsText READ aiModelsText NOTIFY aiChanged)
     Q_PROPERTY(QString aiFolderText READ aiFolderText NOTIFY aiChanged)
     Q_PROPERTY(QVariantList aiPeople READ aiPeople NOTIFY aiChanged)
+    Q_PROPERTY(QVariantList peopleCards READ peopleCards NOTIFY aiChanged)
     Q_PROPERTY(QStringList aiPeopleOptions READ aiPeopleOptions NOTIFY aiChanged)
+    Q_PROPERTY(QString activeSection READ activeSection WRITE setActiveSection NOTIFY aiChanged)
+    Q_PROPERTY(QString peopleSearch READ peopleSearch WRITE setPeopleSearch NOTIFY aiChanged)
+    Q_PROPERTY(bool peopleShowSingle READ peopleShowSingle WRITE setPeopleShowSingle NOTIFY aiChanged)
     Q_PROPERTY(int selectedPersonClusterId READ selectedPersonClusterId NOTIFY aiChanged)
+    Q_PROPERTY(QString selectedPersonAvatar READ selectedPersonAvatar NOTIFY aiChanged)
     Q_PROPERTY(int selectedPersonIndex READ selectedPersonIndex NOTIFY aiChanged)
     Q_PROPERTY(bool hasSearchOrPerson READ hasSearchOrPerson NOTIFY filterChanged)
     Q_PROPERTY(QString emptySearchTitle READ emptySearchTitle NOTIFY aiChanged)
@@ -216,6 +221,75 @@ public:
     static QString personDisplayName(const QVariantMap& m) {
         const QString n = m["name"].toString().trimmed();
         return n.isEmpty() ? QString("Person #%1").arg(m["cluster_id"].toLongLong()) : n;
+    }
+
+    QString activeSection() const { return activeSection_; }
+    void setActiveSection(const QString& s) {
+        if (activeSection_ == s) return;
+        activeSection_ = s;
+        emit aiChanged();
+        emit filterChanged();
+        rebuildFiltered();
+        if (s == "people" && selectedPersonClusterId_ < 0) requestPeopleAvatars();
+    }
+    QString peopleSearch() const { return peopleSearch_; }
+    void setPeopleSearch(const QString& q) {
+        if (peopleSearch_ == q) return;
+        peopleSearch_ = q;
+        emit aiChanged();
+        requestPeopleAvatars();
+    }
+    bool peopleShowSingle() const { return peopleShowSingle_; }
+    void setPeopleShowSingle(bool v) {
+        if (peopleShowSingle_ == v) return;
+        peopleShowSingle_ = v;
+        emit aiChanged();
+        requestPeopleAvatars();
+    }
+    QString selectedPersonAvatar() const {
+        return selectedPersonClusterId_ >= 0 ? faceAvatars_.value(selectedPersonClusterId_) : QString();
+    }
+    QVariantList peopleCards() const {
+        QVariantList out;
+        const QString q = peopleSearch_.trimmed().toLower();
+        for (const auto& v : aiPeople_) {
+            QVariantMap m = v.toMap();
+            const qint64 cid = m["cluster_id"].toLongLong();
+            const int cnt = m["photo_count"].toInt();
+            const QString name = m["name"].toString().trimmed();
+            if (!peopleShowSingle_ && cnt < 2 && name.isEmpty()) continue;
+            const QString disp = personDisplayName(m);
+            if (!q.isEmpty() && !disp.toLower().contains(q)) continue;
+            m["display_name"] = disp;
+            m["avatar_path"] = faceAvatars_.value(cid);
+            out.append(m);
+        }
+        return out;
+    }
+
+    void requestPeopleAvatars() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        QJsonArray req;
+        const QVariantList cards = peopleCards();
+        for (const auto& v : cards) {
+            const QVariantMap m = v.toMap();
+            const qint64 cid = m["cluster_id"].toLongLong();
+            const QString dn = m["cover_dest_name"].toString();
+            if (dn.isEmpty() || faceAvatars_.contains(cid) || requestedAvatars_.contains(cid)) continue;
+            requestedAvatars_.insert(cid);
+            QJsonArray entry;
+            entry.append(cid);
+            entry.append(dn);
+            entry.append(m["cover_x"].toDouble(0.0));
+            entry.append(m["cover_y"].toDouble(0.0));
+            entry.append(m["cover_w"].toDouble(0.0));
+            entry.append(m["cover_h"].toDouble(0.0));
+            req.append(entry);
+            if (req.size() >= 120) break;
+        }
+        if (!req.isEmpty()) {
+            send({{"type", "ai_generate_face_thumbs"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"items", req}});
+        }
     }
 
     QStringList aiPeopleOptions() const {
@@ -429,10 +503,13 @@ public:
         filteredItems_.clear();
         selectedItem_.clear();
         aiPeople_.clear();
+        activeSection_ = QStringLiteral("photos");
         selectedPersonClusterId_ = -1;
         loadingPersonClusterId_ = -1;
         personFilterPaths_.clear();
         personPathsCache_.clear();
+        faceAvatars_.clear();
+        requestedAvatars_.clear();
         aiUnindexedDismissed_ = false;
         aiSearchQuery_.clear();
         aiSearchScores_.clear();
@@ -597,6 +674,102 @@ public:
         emit aiChanged();
     }
 
+    Q_INVOKABLE void selectPersonById(qint64 cid) {
+        activeSection_ = QStringLiteral("people");
+        if (cid < 0) {
+            backToPeople();
+            return;
+        }
+        if (personPathsCache_.contains(cid)) {
+            loadingPersonClusterId_ = -1;
+            selectedPersonClusterId_ = cid;
+            personFilterPaths_ = personPathsCache_.value(cid);
+            emit filterChanged();
+            emit aiChanged();
+            rebuildFiltered();
+            return;
+        }
+        loadingPersonClusterId_ = cid;
+        if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+            send({{"type", "ai_person_photos"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}});
+        }
+        emit aiChanged();
+    }
+
+    Q_INVOKABLE void backToPeople() {
+        loadingPersonClusterId_ = -1;
+        selectedPersonClusterId_ = -1;
+        personFilterPaths_.clear();
+        emit filterChanged();
+        emit aiChanged();
+        rebuildFiltered();
+        requestPeopleAvatars();
+    }
+
+    Q_INVOKABLE void renamePersonById(qint64 cid, const QString& newName) {
+        const QString trimmed = newName.trimmed();
+        if (cid < 0 || trimmed.isEmpty() || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        send({{"type", "ai_rename_person"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}, {"name", trimmed}});
+    }
+
+    Q_INVOKABLE void hidePersonById(qint64 cid) {
+        if (cid < 0 || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        personPathsCache_.remove(cid);
+        if (selectedPersonClusterId_ == cid) {
+            loadingPersonClusterId_ = -1;
+            selectedPersonClusterId_ = -1;
+            personFilterPaths_.clear();
+        }
+        send({{"type", "ai_hide_person"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}, {"hidden", true}});
+        emit filterChanged();
+        emit aiChanged();
+        rebuildFiltered();
+    }
+
+    Q_INVOKABLE void unassignPhotosFromPerson(const QStringList& paths) {
+        if (selectedPersonClusterId_ < 0 || paths.isEmpty() || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        const qint64 cid = selectedPersonClusterId_;
+        personPathsCache_.remove(cid);
+        faceAvatars_.remove(cid);
+        requestedAvatars_.remove(cid);
+        QJsonArray arr;
+        for (const auto& p : paths) {
+            personFilterPaths_.remove(p);
+            arr.append(p);
+        }
+        send({{"type", "ai_unassign_face"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}, {"remote_paths", arr}});
+        emit aiChanged();
+        rebuildFiltered();
+    }
+
+    Q_INVOKABLE void reassignPhotosPersonAt(int otherIdx, const QStringList& paths) {
+        if (selectedPersonClusterId_ < 0 || paths.isEmpty() || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        int cur = 0;
+        for (const auto& v : aiPeople_) {
+            const QVariantMap m = v.toMap();
+            const qint64 tid = m["cluster_id"].toLongLong();
+            if (tid == selectedPersonClusterId_) continue;
+            if (cur == otherIdx) {
+                const qint64 src = selectedPersonClusterId_;
+                personPathsCache_.remove(src);
+                personPathsCache_.remove(tid);
+                faceAvatars_.remove(src);
+                requestedAvatars_.remove(src);
+                QJsonArray arr;
+                for (const auto& p : paths) {
+                    personFilterPaths_.remove(p);
+                    arr.append(p);
+                }
+                send({{"type", "ai_reassign_face"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_cluster_id", src}, {"target_cluster_id", tid}, {"remote_paths", arr}});
+                emit aiChanged();
+                rebuildFiltered();
+                return;
+            }
+            cur++;
+            if (cur >= 200) break;
+        }
+    }
+
     Q_INVOKABLE void selectPersonAtIndex(int idx) {
         if (idx <= 0 || idx - 1 >= qMin(int(aiPeople_.size()), 200)) {
             loadingPersonClusterId_ = -1;
@@ -689,10 +862,13 @@ public:
         aiVideoIndexedCount_ = 0;
         aiPeopleCount_ = 0;
         aiPeople_.clear();
+        activeSection_ = QStringLiteral("photos");
         selectedPersonClusterId_ = -1;
         loadingPersonClusterId_ = -1;
         personFilterPaths_.clear();
         personPathsCache_.clear();
+        faceAvatars_.clear();
+        requestedAvatars_.clear();
         aiDbBytes_ = 0;
         aiSearchQuery_.clear();
         aiSearchScores_.clear();
@@ -1010,13 +1186,16 @@ private:
         const QString q = qTrim.toLower();
         const bool useAi = aiEnabled_ && aiReady_ && (aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0)
             && qTrim.size() >= 2 && aiSearchQuery_ == qTrim && !aiSearchScores_.isEmpty();
+        const bool inPersonDetail = activeSection_ == "people" && selectedPersonClusterId_ >= 0;
         for (const auto& v : items_) {
             QVariantMap m = v.toMap();
             const QString status = m["status"].toString();
             const QString rp = m["remote_path"].toString();
-            if (selectedPersonClusterId_ >= 0 && !personFilterPaths_.contains(rp)) continue;
+            if (inPersonDetail && !personFilterPaths_.contains(rp)) continue;
             const bool isAae = m["file_name"].toString().endsWith(QStringLiteral(".aae"), Qt::CaseInsensitive);
-            if (filterMode_ == "aae") {
+            if (inPersonDetail) {
+                if (isAae) continue;
+            } else if (filterMode_ == "aae") {
                 if (!isAae) continue;
             } else if (filterMode_ == "failed") {
                 if (status != "failed") continue;
@@ -1294,7 +1473,18 @@ private:
             } else if (selectedPersonClusterId_ >= 0 && !activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
                 send({{"type", "ai_person_photos"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", selectedPersonClusterId_}});
             }
+            if (activeSection_ == "people" && selectedPersonClusterId_ < 0) {
+                requestPeopleAvatars();
+            }
             emit aiChanged();
+        } else if (type == "ai_face_avatar_ready") {
+            const qint64 cid = ev["cluster_id"].toInteger(-1);
+            const QString path = ev["avatar_path"].toString();
+            if (cid >= 0 && !path.isEmpty()) {
+                requestedAvatars_.remove(cid);
+                faceAvatars_.insert(cid, path);
+                emit aiChanged();
+            }
         } else if (type == "ai_person_photos") {
             const qint64 cid = ev["cluster_id"].toInteger(-1);
             if (cid >= 0) {
@@ -1414,6 +1604,11 @@ private:
     bool aiIndexing_{false};
     bool aiUnindexedDismissed_{false};
     QVariantList aiPeople_;
+    QString activeSection_{"photos"};
+    QString peopleSearch_;
+    bool peopleShowSingle_{false};
+    QHash<qint64, QString> faceAvatars_;
+    QSet<qint64> requestedAvatars_;
     qint64 selectedPersonClusterId_{-1};
     qint64 loadingPersonClusterId_{-1};
     QSet<QString> personFilterPaths_;

@@ -76,6 +76,12 @@ enum ViewMode {
     Table,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibrarySection {
+    Photos,
+    People,
+}
+
 struct WorkerHandle {
     stdin: ChildStdin,
     child: Child,
@@ -132,6 +138,9 @@ struct DeviceSession {
     filter: FilterMode,
     search_query: String,
     view_mode: ViewMode,
+    active_section: LibrarySection,
+    people_search: String,
+    people_show_single: bool,
     is_running: bool,
     is_verifying: bool,
     is_importing: bool,
@@ -164,6 +173,8 @@ struct DeviceSession {
     loading_person_cluster_id: Option<i64>,
     person_filter_paths: HashSet<String>,
     person_paths_cache: HashMap<i64, HashSet<String>>,
+    face_avatars: HashMap<i64, PathBuf>,
+    requested_avatars: HashSet<i64>,
     ai_search_query: String,
     ai_search_scores: HashMap<String, f32>,
     ai_search_timestamps: HashMap<String, u64>,
@@ -187,6 +198,7 @@ fn item_matches_filter(
     ai_scores: &HashMap<String, f32>,
     person_paths: Option<&HashSet<String>>,
 ) -> bool {
+    let in_person = person_paths.is_some();
     if let Some(paths) = person_paths
         && !paths.contains(&item.remote_path)
     {
@@ -196,13 +208,17 @@ fn item_matches_filter(
         .file_name
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("aae"));
-    let status_ok = match filter {
-        FilterMode::All => !is_aae,
-        FilterMode::Pending => !is_aae && item.status == FileStatus::Pending,
-        FilterMode::BackedUp => !is_aae && item.status == FileStatus::BackedUp,
-        FilterMode::Archived => !is_aae && item.status == FileStatus::Archived,
-        FilterMode::Failed => item.status == FileStatus::Failed,
-        FilterMode::Aae => is_aae,
+    let status_ok = if in_person {
+        !is_aae
+    } else {
+        match filter {
+            FilterMode::All => !is_aae,
+            FilterMode::Pending => !is_aae && item.status == FileStatus::Pending,
+            FilterMode::BackedUp => !is_aae && item.status == FileStatus::BackedUp,
+            FilterMode::Archived => !is_aae && item.status == FileStatus::Archived,
+            FilterMode::Failed => item.status == FileStatus::Failed,
+            FilterMode::Aae => is_aae,
+        }
     };
     if !status_ok {
         return false;
@@ -221,15 +237,33 @@ fn item_matches_filter(
     ai_active && ai_scores.contains_key(&item.remote_path)
 }
 
+fn filtered_people(sess: &DeviceSession) -> Vec<&AiPersonDto> {
+    let q = sess.people_search.trim().to_ascii_lowercase();
+    sess.ai_people
+        .iter()
+        .filter(|p| {
+            if !sess.people_show_single && p.photo_count < 2 && p.name.trim().is_empty() {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            person_display_name(p).to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn filtered_items<'a>(sess: &'a DeviceSession, ai_enabled: bool) -> Vec<&'a MediaItemInfo> {
     let q = sess.search_query.trim();
     let ai_active = ai_enabled
         && q.len() >= 2
         && sess.ai_search_query == q
         && !sess.ai_search_scores.is_empty();
-    let person_paths = sess
-        .selected_person_cluster_id
-        .map(|_| &sess.person_filter_paths);
+    let person_paths = if sess.active_section == LibrarySection::People {
+        sess.selected_person_cluster_id.map(|_| &sess.person_filter_paths)
+    } else {
+        None
+    };
     let mut list: Vec<&MediaItemInfo> = sess
         .items
         .iter()
@@ -271,6 +305,9 @@ impl DeviceSession {
             filter: FilterMode::All,
             search_query: String::new(),
             view_mode: ViewMode::Grid,
+            active_section: LibrarySection::Photos,
+            people_search: String::new(),
+            people_show_single: false,
             is_running: false,
             is_verifying: false,
             is_importing: false,
@@ -303,6 +340,8 @@ impl DeviceSession {
             loading_person_cluster_id: None,
             person_filter_paths: HashSet::new(),
             person_paths_cache: HashMap::new(),
+            face_avatars: HashMap::new(),
+            requested_avatars: HashSet::new(),
             ai_search_query: String::new(),
             ai_search_scores: HashMap::new(),
             ai_search_timestamps: HashMap::new(),
@@ -843,6 +882,18 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     layout_box.append(&v_grid);
     layout_box.append(&v_table);
 
+    let section_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .visible(false)
+        .build();
+    let sec_photos = gtk4::ToggleButton::with_label("Photos");
+    sec_photos.set_active(true);
+    let sec_people = gtk4::ToggleButton::with_label("People");
+    sec_people.set_group(Some(&sec_photos));
+    section_box.append(&sec_photos);
+    section_box.append(&sec_people);
+
     let search_entry = gtk4::SearchEntry::builder()
         .placeholder_text("Search photos...")
         .width_request(180)
@@ -855,6 +906,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_top(8)
         .margin_bottom(8)
         .build();
+    subbar.append(&section_box);
     subbar.append(&status_label);
     subbar.append(&search_entry);
     subbar.append(&filter_box);
@@ -933,10 +985,51 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .child(&search_empty_index_btn)
         .build();
 
+    let people_search_entry = gtk4::SearchEntry::builder()
+        .placeholder_text("Search people by name or #...")
+        .width_request(220)
+        .build();
+    let people_single_chk = gtk4::CheckButton::with_label("Show 1-Photo Faces");
+    let people_count_label = gtk4::Label::builder()
+        .css_classes(["caption", "dim-label"])
+        .hexpand(true)
+        .halign(gtk4::Align::End)
+        .build();
+    let people_toolbar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(10)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .build();
+    people_toolbar.append(&people_search_entry);
+    people_toolbar.append(&people_single_chk);
+    people_toolbar.append(&people_count_label);
+
+    let people_flow = gtk4::FlowBox::builder()
+        .valign(gtk4::Align::Start)
+        .max_children_per_line(8)
+        .min_children_per_line(2)
+        .selection_mode(gtk4::SelectionMode::None)
+        .row_spacing(8)
+        .column_spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(12)
+        .build();
+    let people_scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&people_flow)
+        .build();
+    let people_page = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    people_page.append(&people_toolbar);
+    people_page.append(&people_scroll);
+
     let stack = gtk4::Stack::builder().vexpand(true).build();
     stack.add_named(&empty_page, Some("empty"));
     stack.add_named(&no_folder_page, Some("no_folder"));
     stack.add_named(&search_empty_page, Some("search_empty"));
+    stack.add_named(&people_page, Some("people"));
     stack.add_named(&grid_scroll, Some("grid"));
     stack.add_named(&table_scroll, Some("table"));
 
@@ -966,6 +1059,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .css_classes(["caption", "dim-label"])
         .build();
     let insp_reveal = gtk4::Button::with_label("Reveal in Files");
+    let insp_move_person = gtk4::Button::builder()
+        .label("Move to Another Person...")
+        .visible(false)
+        .build();
+    let insp_not_person = gtk4::Button::builder()
+        .label("Not This Person")
+        .css_classes(["destructive-action"])
+        .visible(false)
+        .build();
     let insp_delete = gtk4::Button::builder()
         .label("Delete from Disk")
         .css_classes(["destructive-action"])
@@ -989,6 +1091,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     inspector_box.append(&insp_name);
     inspector_box.append(&insp_meta);
     inspector_box.append(&insp_reveal);
+    inspector_box.append(&insp_move_person);
+    inspector_box.append(&insp_not_person);
     inspector_box.append(&insp_delete);
 
     let main_split = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1066,27 +1170,46 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_bottom(8)
         .visible(false)
         .build();
-    let people_list_model = gtk4::StringList::new(&["All People"]);
-    let people_dropdown = gtk4::DropDown::builder()
-        .model(&people_list_model)
+    let people_back_btn = gtk4::Button::builder()
+        .label("All People")
+        .icon_name("go-previous-symbolic")
         .build();
-    let people_rename_btn = gtk4::Button::builder()
-        .label("Rename")
+    let people_detail_avatar = gtk4::Picture::builder()
+        .content_fit(gtk4::ContentFit::Cover)
+        .can_shrink(true)
+        .width_request(32)
+        .height_request(32)
         .visible(false)
         .build();
-    let people_merge_btn = gtk4::Button::builder()
-        .label("Merge Into...")
-        .visible(false)
+    let people_detail_title = gtk4::Label::builder()
+        .label("")
+        .css_classes(["heading"])
+        .hexpand(true)
+        .halign(gtk4::Align::Start)
         .build();
+    let people_rename_btn = gtk4::Button::with_label("Rename");
+    let people_merge_btn = gtk4::Button::with_label("Merge Into...");
     let people_hide_btn = gtk4::Button::builder()
         .label("Hide")
+        .css_classes(["destructive-action"])
+        .build();
+    let people_move_sel_btn = gtk4::Button::builder()
+        .label("Move Selected...")
         .visible(false)
         .build();
-    people_bar.append(&gtk4::Label::builder().label("People:").css_classes(["caption", "dim-label"]).build());
-    people_bar.append(&people_dropdown);
+    let people_not_sel_btn = gtk4::Button::builder()
+        .label("Not This Person")
+        .css_classes(["destructive-action"])
+        .visible(false)
+        .build();
+    people_bar.append(&people_back_btn);
+    people_bar.append(&people_detail_avatar);
+    people_bar.append(&people_detail_title);
     people_bar.append(&people_rename_btn);
     people_bar.append(&people_merge_btn);
     people_bar.append(&people_hide_btn);
+    people_bar.append(&people_move_sel_btn);
+    people_bar.append(&people_not_sel_btn);
     let people_syncing = Rc::new(std::cell::Cell::new(false));
 
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1186,12 +1309,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let ai_work_pause_btn = ai_work_pause_btn.clone();
         let ai_work_start_btn = ai_work_start_btn.clone();
         let ai_work_dismiss_btn = ai_work_dismiss_btn.clone();
+        let insp_move_person = insp_move_person.clone();
+        let insp_not_person = insp_not_person.clone();
+        let section_box = section_box.clone();
+        let sec_photos = sec_photos.clone();
+        let sec_people = sec_people.clone();
+        let filter_box = filter_box.clone();
+        let layout_box = layout_box.clone();
+        let people_count_label = people_count_label.clone();
+        let people_flow = people_flow.clone();
         let people_bar = people_bar.clone();
-        let people_list_model = people_list_model.clone();
-        let people_dropdown = people_dropdown.clone();
+        let people_detail_avatar = people_detail_avatar.clone();
+        let people_detail_title = people_detail_title.clone();
         let people_rename_btn = people_rename_btn.clone();
         let people_merge_btn = people_merge_btn.clone();
         let people_hide_btn = people_hide_btn.clone();
+        let people_move_sel_btn = people_move_sel_btn.clone();
+        let people_not_sel_btn = people_not_sel_btn.clone();
         let people_syncing = Rc::clone(&people_syncing);
         let search_empty_page = search_empty_page.clone();
         let search_empty_index_btn = search_empty_index_btn.clone();
@@ -1239,6 +1373,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_prompt_bar.set_visible(false);
                 ai_work_bar.set_visible(false);
                 people_bar.set_visible(false);
+                section_box.set_visible(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
@@ -1252,6 +1387,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_prompt_bar.set_visible(false);
                 ai_work_bar.set_visible(false);
                 people_bar.set_visible(false);
+                section_box.set_visible(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
@@ -1280,6 +1416,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_prompt_bar.set_visible(false);
                 ai_work_bar.set_visible(false);
                 people_bar.set_visible(false);
+                section_box.set_visible(false);
                 title_widget.set_title(&sess.device.name);
                 title_widget.set_subtitle("No folder locked");
                 no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
@@ -1351,37 +1488,40 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
 
             let show_people = st.ai_enabled && st.ai_faces_enabled && !sess.ai_people.is_empty();
-            people_bar.set_visible(show_people);
-            if show_people {
-                people_syncing.set(true);
-                let visible_people: Vec<&AiPersonDto> = sess.ai_people.iter().take(200).collect();
-                let mut labels: Vec<String> = Vec::with_capacity(visible_people.len() + 1);
-                labels.push("All People".to_string());
-                let mut sel_idx: u32 = 0;
-                for (i, p) in visible_people.iter().enumerate() {
-                    labels.push(format!("{} ({})", person_display_name(p), p.photo_count));
-                    if sess.selected_person_cluster_id == Some(p.cluster_id) {
-                        sel_idx = (i + 1) as u32;
-                    }
+            section_box.set_visible(show_people);
+            sec_people.set_label(&format!("People ({})", sess.ai_people.len()));
+            let eff_section = if show_people {
+                sess.active_section
+            } else {
+                LibrarySection::Photos
+            };
+            people_syncing.set(true);
+            sec_photos.set_active(eff_section == LibrarySection::Photos);
+            sec_people.set_active(eff_section == LibrarySection::People);
+            people_syncing.set(false);
+            let in_people_grid = eff_section == LibrarySection::People && sess.selected_person_cluster_id.is_none();
+            let in_person_detail = eff_section == LibrarySection::People && sess.selected_person_cluster_id.is_some();
+            filter_box.set_visible(eff_section == LibrarySection::Photos);
+            layout_box.set_visible(!in_people_grid);
+
+            people_bar.set_visible(in_person_detail);
+            if in_person_detail
+                && let Some(cid) = sess.selected_person_cluster_id
+                && let Some(person) = sess.ai_people.iter().find(|p| p.cluster_id == cid)
+            {
+                people_detail_title.set_text(&format!("{} ({} photos)", person_display_name(person), person.photo_count));
+                if let Some(av) = sess.face_avatars.get(&cid) {
+                    people_detail_avatar.set_file(Some(&gtk4::gio::File::for_path(av)));
+                    people_detail_avatar.set_visible(true);
+                } else {
+                    people_detail_avatar.set_visible(false);
                 }
-                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                let cur_n = people_list_model.n_items();
-                let needs_rebuild = cur_n as usize != refs.len()
-                    || (0..cur_n).any(|idx| {
-                        people_list_model
-                            .string(idx)
-                            .map(|s| s.as_str() != refs[idx as usize])
-                            .unwrap_or(true)
-                    });
-                if needs_rebuild {
-                    people_list_model.splice(0, cur_n, &refs);
-                }
-                people_dropdown.set_selected(sel_idx);
-                let has_sel = sess.selected_person_cluster_id.is_some();
-                people_rename_btn.set_visible(has_sel);
-                people_merge_btn.set_visible(has_sel && sess.ai_people.len() > 1);
-                people_hide_btn.set_visible(has_sel);
-                people_syncing.set(false);
+                people_rename_btn.set_visible(true);
+                people_merge_btn.set_visible(sess.ai_people.len() > 1);
+                people_hide_btn.set_visible(true);
+                let sel_cnt = flow_grid.selected_children().len();
+                people_move_sel_btn.set_visible(sel_cnt > 0 && sess.ai_people.len() > 1);
+                people_not_sel_btn.set_visible(sel_cnt > 0);
             }
 
             let folder_name = st
@@ -1463,8 +1603,86 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 table_list.remove(&c);
             }
 
+            while let Some(c) = people_flow.first_child() {
+                people_flow.remove(&c);
+            }
+            if in_people_grid {
+                let shown_people = filtered_people(sess);
+                people_count_label.set_text(&format!("{} of {} shown", shown_people.len(), sess.ai_people.len()));
+                let mut avatar_reqs: Vec<(i64, String, f32, f32, f32, f32)> = Vec::new();
+                for p in &shown_people {
+                    let card = gtk4::Box::builder()
+                        .orientation(gtk4::Orientation::Vertical)
+                        .width_request(140)
+                        .height_request(164)
+                        .spacing(4)
+                        .css_classes(["card"])
+                        .overflow(gtk4::Overflow::Hidden)
+                        .build();
+                    let av_widget: gtk4::Widget = if let Some(av) = sess.face_avatars.get(&p.cluster_id) {
+                        let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(av));
+                        pic.set_size_request(140, 120);
+                        pic.set_content_fit(gtk4::ContentFit::Cover);
+                        pic.set_can_shrink(true);
+                        pic.upcast()
+                    } else {
+                        if let Some(dn) = &p.cover_dest_name
+                            && !sess.requested_avatars.contains(&p.cluster_id)
+                            && avatar_reqs.len() < 120
+                        {
+                            avatar_reqs.push((p.cluster_id, dn.clone(), p.cover_x, p.cover_y, p.cover_w, p.cover_h));
+                        }
+                        gtk4::Image::builder()
+                            .icon_name("avatar-default-symbolic")
+                            .pixel_size(48)
+                            .height_request(120)
+                            .build()
+                            .upcast()
+                    };
+                    card.append(&av_widget);
+                    card.append(
+                        &gtk4::Label::builder()
+                            .label(person_display_name(p))
+                            .ellipsize(gtk4::pango::EllipsizeMode::End)
+                            .css_classes(["caption"])
+                            .build(),
+                    );
+                    card.append(
+                        &gtk4::Label::builder()
+                            .label(format!("{} photos", p.photo_count))
+                            .css_classes(["caption", "dim-label"])
+                            .build(),
+                    );
+                    people_flow.insert(&card, -1);
+                }
+                stack.set_visible_child_name("people");
+                inspector_box.set_visible(false);
+                if !avatar_reqs.is_empty() {
+                    let bdir_av = st.configs.get(&thumb_udid).map(|c| c.backup_dir.clone());
+                    let u_av = thumb_udid.clone();
+                    drop(st);
+                    if let Some(bdir) = bdir_av {
+                        let mut st = state.borrow_mut();
+                        if let Some(s) = st.sessions.get_mut(&u_av) {
+                            for (cid, _, _, _, _, _) in &avatar_reqs {
+                                s.requested_avatars.insert(*cid);
+                            }
+                            if let Some(w) = &mut s.worker {
+                                w.send(&WorkerCommand::AiGenerateFaceThumbs {
+                                    udid: u_av,
+                                    backup_dir: bdir,
+                                    items: avatar_reqs,
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+                return;
+            }
+
             let has_search_or_person = !sess.search_query.trim().is_empty()
-                || sess.selected_person_cluster_id.is_some();
+                || (eff_section == LibrarySection::People && sess.selected_person_cluster_id.is_some());
             if filtered.is_empty() && has_search_or_person {
                 if !st.ai_enabled {
                     search_empty_page.set_title("No Filename Matches");
@@ -1587,6 +1805,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     })
                     .unwrap_or_default();
                 insp_meta.set_text(&format!("{} bytes{ts_note}", sel.size));
+                insp_move_person.set_visible(in_person_detail && sess.ai_people.len() > 1);
+                insp_not_person.set_visible(in_person_detail);
                 let full_path = st
                     .configs
                     .get(&thumb_udid)
@@ -1934,6 +2154,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             ref_ui();
         });
     }
+
     {
         let st = Rc::clone(&state);
         let ref_ui = Rc::clone(&refresh_ui);
@@ -1951,6 +2172,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             ref_ui();
         });
     }
+
 
     // Wire Inspector Close + Reveal + Delete confirmation
     {
@@ -1972,6 +2194,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             ref_ui();
         });
     }
+
     {
         let st = Rc::clone(&state);
         insp_reveal.connect_clicked(move |_| {
@@ -2063,6 +2286,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             ref_ui();
         });
     }
+
     {
         let st = Rc::clone(&state);
         let ref_ui = Rc::clone(&refresh_ui);
@@ -2078,42 +2302,97 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             ref_ui();
         });
     }
+
     {
         let st = Rc::clone(&state);
         let syncing = Rc::clone(&people_syncing);
         let ref_ui = Rc::clone(&refresh_ui);
-        people_dropdown.connect_selected_notify(move |dd| {
-            if syncing.get() {
-                return;
+        for (btn, sec) in [(&sec_photos, LibrarySection::Photos), (&sec_people, LibrarySection::People)] {
+            let st_s = Rc::clone(&st);
+            let sync_s = Rc::clone(&syncing);
+            let ref_s = Rc::clone(&ref_ui);
+            btn.connect_toggled(move |b| {
+                if sync_s.get() || !b.is_active() {
+                    return;
+                }
+                {
+                    let mut st = st_s.borrow_mut();
+                    if let Some(u) = st.selected_udid.clone()
+                        && let Some(s) = st.sessions.get_mut(&u)
+                    {
+                        s.active_section = sec;
+                    }
+                }
+                ref_s();
+            });
+        }
+        let st_ps = Rc::clone(&st);
+        let ref_ps = Rc::clone(&ref_ui);
+        people_search_entry.connect_search_changed(move |entry| {
+            let text = entry.text().to_string();
+            {
+                let mut st = st_ps.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.people_search = text;
+                }
             }
-            let sel_idx = dd.selected();
+            ref_ps();
+        });
+        let st_sc = Rc::clone(&st);
+        let ref_sc = Rc::clone(&ref_ui);
+        people_single_chk.connect_toggled(move |chk| {
+            let val = chk.is_active();
+            {
+                let mut st = st_sc.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.people_show_single = val;
+                }
+            }
+            ref_sc();
+        });
+        let st_bk = Rc::clone(&st);
+        let ref_bk = Rc::clone(&ref_ui);
+        people_back_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_bk.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.loading_person_cluster_id = None;
+                    s.selected_person_cluster_id = None;
+                    s.person_filter_paths.clear();
+                }
+            }
+            ref_bk();
+        });
+        people_flow.connect_child_activated(move |_, child| {
+            let idx = child.index() as usize;
             let mut need_refresh = false;
             {
                 let mut st = st.borrow_mut();
                 if let Some(u) = st.selected_udid.clone()
                     && let Some(cfg) = st.configs.get(&u).cloned()
                     && let Some(s) = st.sessions.get_mut(&u)
+                    && let Some(person) = filtered_people(s).get(idx).copied().cloned()
                 {
-                    if sel_idx == 0 {
+                    s.active_section = LibrarySection::People;
+                    if let Some(cached) = s.person_paths_cache.get(&person.cluster_id).cloned() {
                         s.loading_person_cluster_id = None;
-                        s.selected_person_cluster_id = None;
-                        s.person_filter_paths.clear();
+                        s.selected_person_cluster_id = Some(person.cluster_id);
+                        s.person_filter_paths = cached;
                         need_refresh = true;
-                    } else if let Some(person) = s.ai_people.get((sel_idx - 1) as usize).cloned() {
-                        if let Some(cached) = s.person_paths_cache.get(&person.cluster_id).cloned() {
-                            s.loading_person_cluster_id = None;
-                            s.selected_person_cluster_id = Some(person.cluster_id);
-                            s.person_filter_paths = cached;
-                            need_refresh = true;
-                        } else {
-                            s.loading_person_cluster_id = Some(person.cluster_id);
-                            if let Some(w) = &mut s.worker {
-                                w.send(&WorkerCommand::AiPersonPhotos {
-                                    udid: u,
-                                    backup_dir: cfg.backup_dir,
-                                    cluster_id: person.cluster_id,
-                                });
-                            }
+                    } else {
+                        s.loading_person_cluster_id = Some(person.cluster_id);
+                        if let Some(w) = &mut s.worker {
+                            w.send(&WorkerCommand::AiPersonPhotos {
+                                udid: u,
+                                backup_dir: cfg.backup_dir,
+                                cluster_id: person.cluster_id,
+                            });
                         }
                     }
                 }
@@ -2257,6 +2536,151 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
             ref_ui();
         });
+    }
+    {
+        let collect_selected_paths = |st: &AppState, fg: &gtk4::FlowBox| -> Vec<String> {
+            let Some(u) = st.selected_udid.as_ref() else { return Vec::new(); };
+            let Some(s) = st.sessions.get(u) else { return Vec::new(); };
+            let ai_on = st.ai_enabled;
+            let items = filtered_items(s, ai_on);
+            let mut out: Vec<String> = fg
+                .selected_children()
+                .into_iter()
+                .filter_map(|c| usize::try_from(c.index()).ok())
+                .filter_map(|idx| items.get(idx).map(|it| it.remote_path.clone()))
+                .collect();
+            if out.is_empty()
+                && let Some(sel) = &s.selected_item
+            {
+                out.push(sel.remote_path.clone());
+            }
+            out
+        };
+
+        let st_un = Rc::clone(&state);
+        let fg_un = flow_grid.clone();
+        let ref_un = Rc::clone(&refresh_ui);
+        let unassign_fn = move |single_only: bool| {
+            {
+                let mut st = st_un.borrow_mut();
+                let paths = if single_only {
+                    st.selected_udid
+                        .as_ref()
+                        .and_then(|u| st.sessions.get(u))
+                        .and_then(|s| s.selected_item.as_ref())
+                        .map(|it| vec![it.remote_path.clone()])
+                        .unwrap_or_default()
+                } else {
+                    collect_selected_paths(&st, &fg_un)
+                };
+                if !paths.is_empty()
+                    && let Some(u) = st.selected_udid.clone()
+                    && let Some(cfg) = st.configs.get(&u).cloned()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                    && let Some(cid) = s.selected_person_cluster_id
+                {
+                    s.person_paths_cache.remove(&cid);
+                    s.face_avatars.remove(&cid);
+                    s.requested_avatars.remove(&cid);
+                    for p in &paths {
+                        s.person_filter_paths.remove(p);
+                    }
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiUnassignFace {
+                            udid: u,
+                            backup_dir: cfg.backup_dir,
+                            cluster_id: cid,
+                            remote_paths: paths,
+                        });
+                    }
+                }
+            }
+            ref_un();
+        };
+        let u1 = unassign_fn.clone();
+        people_not_sel_btn.connect_clicked(move |_| u1(false));
+        insp_not_person.connect_clicked(move |_| unassign_fn(true));
+
+        let st_mv = Rc::clone(&state);
+        let fg_mv = flow_grid.clone();
+        let win_mv = window.clone();
+        let ref_mv = Rc::clone(&refresh_ui);
+        let move_fn = move |single_only: bool| {
+            let (udid, bdir, cid, paths, targets) = {
+                let st = st_mv.borrow();
+                let paths = if single_only {
+                    st.selected_udid
+                        .as_ref()
+                        .and_then(|u| st.sessions.get(u))
+                        .and_then(|s| s.selected_item.as_ref())
+                        .map(|it| vec![it.remote_path.clone()])
+                        .unwrap_or_default()
+                } else {
+                    collect_selected_paths(&st, &fg_mv)
+                };
+                let Some(u) = st.selected_udid.clone() else { return; };
+                let Some(cfg) = st.configs.get(&u) else { return; };
+                let Some(s) = st.sessions.get(&u) else { return; };
+                let Some(cid) = s.selected_person_cluster_id else { return; };
+                let targets: Vec<(i64, String)> = s
+                    .ai_people
+                    .iter()
+                    .filter(|p| p.cluster_id != cid)
+                    .take(200)
+                    .map(|p| (p.cluster_id, format!("{} ({})", person_display_name(p), p.photo_count)))
+                    .collect();
+                (u, cfg.backup_dir.clone(), cid, paths, targets)
+            };
+            if paths.is_empty() || targets.is_empty() {
+                return;
+            }
+            let labels: Vec<&str> = targets.iter().map(|(_, l)| l.as_str()).collect();
+            let list = gtk4::StringList::new(&labels);
+            let dd = gtk4::DropDown::new(Some(list), gtk4::Expression::NONE);
+            let dialog = adw::AlertDialog::builder()
+                .heading(&format!("Move {} Photo(s) To", paths.len()))
+                .extra_child(&dd)
+                .default_response("move")
+                .close_response("cancel")
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("move", "Move");
+            dialog.set_response_appearance("move", adw::ResponseAppearance::Suggested);
+            let st_cb = Rc::clone(&st_mv);
+            let ref_cb = Rc::clone(&ref_mv);
+            dialog.connect_response(None, move |_, resp| {
+                if resp == "move"
+                    && let Some(&(target_id, _)) = targets.get(dd.selected() as usize)
+                {
+                    {
+                        let mut st = st_cb.borrow_mut();
+                        if let Some(s) = st.sessions.get_mut(&udid) {
+                            s.person_paths_cache.remove(&cid);
+                            s.person_paths_cache.remove(&target_id);
+                            s.face_avatars.remove(&cid);
+                            s.requested_avatars.remove(&cid);
+                            for p in &paths {
+                                s.person_filter_paths.remove(p);
+                            }
+                            if let Some(w) = &mut s.worker {
+                                w.send(&WorkerCommand::AiReassignFace {
+                                    udid: udid.clone(),
+                                    backup_dir: bdir.clone(),
+                                    source_cluster_id: cid,
+                                    target_cluster_id: target_id,
+                                    remote_paths: paths.clone(),
+                                });
+                            }
+                        }
+                    }
+                    ref_cb();
+                }
+            });
+            dialog.present(Some(&win_mv));
+        };
+        let m1 = move_fn.clone();
+        people_move_sel_btn.connect_clicked(move |_| m1(false));
+        insp_move_person.connect_clicked(move |_| move_fn(true));
     }
 
     // Wire Retry Failed + Free Up Phone Space
@@ -2634,6 +3058,17 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                     s.selected_person_cluster_id = Some(*cluster_id);
                                     s.person_filter_paths = set;
                                 }
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiFaceAvatarReady {
+                            cluster_id,
+                            avatar_path,
+                            ..
+                        } => {
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.requested_avatars.remove(cluster_id);
+                                s.face_avatars.insert(*cluster_id, avatar_path.clone());
                             }
                             continue;
                         }

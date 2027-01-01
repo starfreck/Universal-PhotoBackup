@@ -96,11 +96,21 @@ struct AiPersonInfo: Identifiable, Hashable {
     var name: String
     let photoCount: Int
     let coverDestName: String?
+    let coverX: Double
+    let coverY: Double
+    let coverW: Double
+    let coverH: Double
 
     var id: Int64 { clusterId }
     var displayName: String {
         name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Person #\(clusterId)" : name
     }
+}
+
+struct ReassignPersonRequest: Identifiable {
+    let id = UUID()
+    let sourceClusterId: Int64
+    let remotePaths: [String]
 }
 
 struct MediaItemInfo: Codable, Identifiable, Hashable {
@@ -206,6 +216,13 @@ enum ViewMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum LibrarySection: String, CaseIterable, Identifiable {
+    case photos = "Photos"
+    case people = "People"
+
+    var id: String { rawValue }
+}
+
 private final class LineBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
@@ -280,10 +297,17 @@ final class WorkerClient {
 final class ThumbnailStore: ObservableObject {
     @Published var urls: [String: URL] = [:]
     @Published var directReady: Set<String> = []
+    @Published var avatarUrls: [Int64: URL] = [:]
+    @Published var avatarDirectReady: Set<Int64> = []
     private let imageCache = NSCache<NSString, NSImage>()
     private let directCache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 1200
+        return c
+    }()
+    private let avatarDirectCache: NSCache<NSNumber, NSImage> = {
+        let c = NSCache<NSNumber, NSImage>()
+        c.countLimit = 400
         return c
     }()
 
@@ -296,6 +320,37 @@ final class ThumbnailStore: ObservableObject {
             directCache.setObject(img, forKey: rp as NSString)
             directReady.insert(rp)
         }
+    }
+
+    func hasAvatar(for clusterId: Int64) -> Bool {
+        avatarUrls[clusterId] != nil || avatarDirectCache.object(forKey: NSNumber(value: clusterId)) != nil
+    }
+
+    func setDirectAvatars(_ batch: [(Int64, NSImage)]) {
+        for (cid, img) in batch {
+            avatarDirectCache.setObject(img, forKey: NSNumber(value: cid))
+            avatarDirectReady.insert(cid)
+        }
+    }
+
+    func invalidateAvatar(for clusterId: Int64) {
+        avatarDirectCache.removeObject(forKey: NSNumber(value: clusterId))
+        avatarDirectReady.remove(clusterId)
+        avatarUrls.removeValue(forKey: clusterId)
+    }
+
+    func avatarImage(for clusterId: Int64) -> NSImage? {
+        if let direct = avatarDirectCache.object(forKey: NSNumber(value: clusterId)) {
+            return direct
+        }
+        guard let url = avatarUrls[clusterId] else { return nil }
+        let key = url.path as NSString
+        if let cached = imageCache.object(forKey: key) {
+            return cached
+        }
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        imageCache.setObject(img, forKey: key)
+        return img
     }
 
     func cachedImage(for remotePath: String) -> NSImage? {
@@ -330,6 +385,11 @@ final class DeviceSession: ObservableObject {
         didSet { rebuildFilteredItems() }
     }
     @Published var viewMode: ViewMode = .grid
+    @Published var activeSection: LibrarySection = .photos {
+        didSet { rebuildFilteredItems() }
+    }
+    @Published var peopleShowSinglePhoto: Bool = false
+    @Published var peopleSearchText: String = ""
     @Published var searchText: String = "" {
         didSet { rebuildFilteredItems() }
     }
@@ -381,8 +441,12 @@ final class DeviceSession: ObservableObject {
     @Published var renamingPerson: AiPersonInfo?
     @Published var renamePersonDraft: String = ""
     @Published var mergingPerson: AiPersonInfo?
+    @Published var reassignRequest: ReassignPersonRequest?
     @Published var showPeopleSheet: Bool = false
     var personPathsCache: [Int64: Set<String>] = [:]
+    private var requestedAvatars: Set<Int64> = []
+    private var localAvatarQueue: [(AiPersonInfo, URL)] = []
+    private var localAvatarTask: Task<Void, Never>?
     var onAiGlobalEvent: (([String: Any]) -> Void)?
 
     var mockSourceDir: String?
@@ -494,17 +558,21 @@ final class DeviceSession: ObservableObject {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let aiEnabled = UserDefaults.standard.bool(forKey: "ai_search_enabled")
         let useAi = aiEnabled && query.count >= 2 && aiSearchQuery == query && !aiSearchScores.isEmpty
-        let hasPersonFilter = selectedPersonClusterId != nil
+        let hasPersonFilter = activeSection == .people && selectedPersonClusterId != nil
         var matches: [MediaItemInfo] = []
         matches.reserveCapacity(hasPersonFilter ? personFilterPaths.count : items.count)
         for item in items {
-            let matchesFilter: Bool = switch filter {
-            case .all: !item.isAae
-            case .pending: !item.isAae && item.status == .pending
-            case .backedUp: !item.isAae && item.status == .backedUp
-            case .archived: !item.isAae && item.status == .archived
-            case .failed: item.status == .failed
-            case .aae: item.isAae
+            let matchesFilter: Bool = if hasPersonFilter {
+                !item.isAae
+            } else {
+                switch filter {
+                case .all: !item.isAae
+                case .pending: !item.isAae && item.status == .pending
+                case .backedUp: !item.isAae && item.status == .backedUp
+                case .archived: !item.isAae && item.status == .archived
+                case .failed: item.status == .failed
+                case .aae: item.isAae
+                }
             }
             if !matchesFilter { continue }
             if hasPersonFilter && !personFilterPaths.contains(item.remotePath) {
@@ -567,6 +635,7 @@ final class DeviceSession: ObservableObject {
             rebuildQuickPeople()
             return
         }
+        activeSection = .people
         if let cached = personPathsCache[clusterId] {
             loadingPersonClusterId = nil
             selectedPersonClusterId = clusterId
@@ -583,6 +652,163 @@ final class DeviceSession: ObservableObject {
             "backup_dir": cfg.backupDir,
             "cluster_id": clusterId,
         ])
+    }
+
+    func unassignPhotosFromPerson(clusterId: Int64, remotePaths: [String], cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty, !remotePaths.isEmpty else { return }
+        personPathsCache.removeValue(forKey: clusterId)
+        let rm = Set(remotePaths)
+        if selectedPersonClusterId == clusterId {
+            personFilterPaths.subtract(rm)
+            selectedIds.subtract(rm)
+            if let sel = selectedItem, rm.contains(sel.remotePath) {
+                selectedItem = nil
+            }
+            rebuildFilteredItems()
+        }
+        thumbStore.invalidateAvatar(for: clusterId)
+        requestedAvatars.remove(clusterId)
+        worker?.send([
+            "type": "ai_unassign_face",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "cluster_id": clusterId,
+            "remote_paths": remotePaths,
+        ])
+    }
+
+    func reassignPhotosPerson(sourceClusterId: Int64, targetClusterId: Int64, remotePaths: [String], cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty, !remotePaths.isEmpty, sourceClusterId != targetClusterId else { return }
+        personPathsCache.removeValue(forKey: sourceClusterId)
+        personPathsCache.removeValue(forKey: targetClusterId)
+        let rm = Set(remotePaths)
+        if selectedPersonClusterId == sourceClusterId {
+            personFilterPaths.subtract(rm)
+            selectedIds.subtract(rm)
+            if let sel = selectedItem, rm.contains(sel.remotePath) {
+                selectedItem = nil
+            }
+            rebuildFilteredItems()
+        }
+        thumbStore.invalidateAvatar(for: sourceClusterId)
+        requestedAvatars.remove(sourceClusterId)
+        worker?.send([
+            "type": "ai_reassign_face",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "source_cluster_id": sourceClusterId,
+            "target_cluster_id": targetClusterId,
+            "remote_paths": remotePaths,
+        ])
+    }
+
+    func requestFaceAvatars(for people: [AiPersonInfo], cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        let baseDir = URL(fileURLWithPath: cfg.backupDir)
+        var added = false
+        for person in people {
+            if thumbStore.hasAvatar(for: person.clusterId) || requestedAvatars.contains(person.clusterId) {
+                continue
+            }
+            guard let dn = person.coverDestName else { continue }
+            requestedAvatars.insert(person.clusterId)
+            localAvatarQueue.append((person, baseDir.appendingPathComponent(dn)))
+            added = true
+        }
+        if added && localAvatarTask == nil {
+            pumpLocalAvatars(cfg: cfg)
+        }
+    }
+
+    private func pumpLocalAvatars(cfg: DeviceConfig) {
+        guard !localAvatarQueue.isEmpty else {
+            localAvatarTask = nil
+            return
+        }
+        let count = min(32, localAvatarQueue.count)
+        let slice = Array(localAvatarQueue.suffix(count).reversed())
+        localAvatarQueue.removeLast(count)
+
+        localAvatarTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var decoded: [(Int64, CGImage)] = []
+            var fallback: [AiPersonInfo] = []
+            await withTaskGroup(of: (AiPersonInfo, CGImage?).self) { group in
+                var inFlight = 0
+                for (person, url) in slice {
+                    if inFlight >= 8, let first = await group.next() {
+                        inFlight -= 1
+                        if let cg = first.1 {
+                            decoded.append((first.0.clusterId, cg))
+                        } else {
+                            fallback.append(first.0)
+                        }
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        (person, Self.cropFaceAvatarSync(url: url, person: person))
+                    }
+                }
+                for await pair in group {
+                    if let cg = pair.1 {
+                        decoded.append((pair.0.clusterId, cg))
+                    } else {
+                        fallback.append(pair.0)
+                    }
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !decoded.isEmpty {
+                    let imgs = decoded.map { (cid, cg) -> (Int64, NSImage) in
+                        self.requestedAvatars.remove(cid)
+                        return (cid, NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                    }
+                    self.thumbStore.setDirectAvatars(imgs)
+                }
+                if !fallback.isEmpty {
+                    let items: [[Any]] = fallback.compactMap { p in
+                        guard let dn = p.coverDestName else { return nil }
+                        return [p.clusterId, dn, p.coverX, p.coverY, p.coverW, p.coverH]
+                    }
+                    if !items.isEmpty {
+                        self.worker?.send([
+                            "type": "ai_generate_face_thumbs",
+                            "udid": self.device.udid,
+                            "backup_dir": cfg.backupDir,
+                            "items": items,
+                        ])
+                    }
+                }
+                self.localAvatarTask = nil
+                self.pumpLocalAvatars(cfg: cfg)
+            }
+        }
+    }
+
+    nonisolated private static func cropFaceAvatarSync(url: URL, person: AiPersonInfo) -> CGImage? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 768,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+            return nil
+        }
+        let iw = Double(cg.width)
+        let ih = Double(cg.height)
+        guard iw > 1, ih > 1 else { return cg }
+        let fw = max(0.05, person.coverW)
+        let fh = max(0.05, person.coverH)
+        let cx = min(1.0, max(0.0, person.coverX + fw * 0.5)) * iw
+        let cy = min(1.0, max(0.0, person.coverY + fh * 0.5)) * ih
+        let side = min(min(iw, ih), max(64.0, max(fw * iw, fh * ih) * 1.9))
+        let rx = min(max(0.0, iw - side), max(0.0, cx - side * 0.5))
+        let ry = min(max(0.0, ih - side), max(0.0, cy - side * 0.5))
+        let rect = CGRect(x: rx, y: ry, width: side, height: side).integral
+        return cg.cropping(to: rect) ?? cg
     }
 
     func renamePerson(clusterId: Int64, name: String, cfg: DeviceConfig) {
@@ -1269,14 +1495,29 @@ final class DeviceSession: ObservableObject {
                             clusterId: cid,
                             name: p["name"] as? String ?? "",
                             photoCount: p["photo_count"] as? Int ?? 0,
-                            coverDestName: p["cover_dest_name"] as? String
+                            coverDestName: p["cover_dest_name"] as? String,
+                            coverX: (p["cover_x"] as? NSNumber)?.doubleValue ?? 0,
+                            coverY: (p["cover_y"] as? NSNumber)?.doubleValue ?? 0,
+                            coverW: (p["cover_w"] as? NSNumber)?.doubleValue ?? 0,
+                            coverH: (p["cover_h"] as? NSNumber)?.doubleValue ?? 0
                         ))
                     }
                 }
             }
             self.aiPeople = parsed
             self.aiPeopleCount = parsed.count
+            if let sel = self.selectedPersonClusterId, !parsed.contains(where: { $0.clusterId == sel }) {
+                self.selectedPersonClusterId = nil
+                self.personFilterPaths = []
+                self.rebuildFilteredItems()
+            }
             self.rebuildQuickPeople()
+        case "ai_face_avatar_ready":
+            if let cid = (event["cluster_id"] as? NSNumber)?.int64Value,
+               let path = event["avatar_path"] as? String {
+                self.requestedAvatars.remove(cid)
+                self.thumbStore.avatarUrls[cid] = URL(fileURLWithPath: path)
+            }
         case "ai_person_photos":
             if let cid = (event["cluster_id"] as? NSNumber)?.int64Value,
                let arr = event["remote_paths"] as? [String] {
