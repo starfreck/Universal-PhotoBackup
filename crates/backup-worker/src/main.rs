@@ -1,6 +1,7 @@
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use backup_core::ai::{
@@ -22,8 +23,8 @@ use backup_core::sync::{
     scan_device, scan_offline_folder, verify_backup_with_progress,
 };
 use backup_core::thumbnails::{
-    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_thumbnails_streaming,
-    prune_thumb_cache,
+    DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_local_thumbnails_streaming,
+    generate_thumbnails_streaming, prune_thumb_cache, thumb_cache_path,
 };
 
 fn emit_event(event: &WorkerEvent) {
@@ -76,6 +77,105 @@ fn emit_people_list(udid: &str, backup_dir: &std::path::Path) {
         udid: udid.to_string(),
         people,
     });
+}
+
+struct ThumbBatch {
+    udid: String,
+    cache_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
+    items: Vec<(String, u64, i64, Option<String>)>,
+    source: Option<Arc<dyn MediaSource>>,
+}
+
+struct ThumbQueue {
+    pending: Arc<Mutex<VecDeque<ThumbBatch>>>,
+    notify: Arc<tokio::sync::Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ThumbQueue {
+    fn spawn() -> Self {
+        let pending = Arc::new(Mutex::new(VecDeque::<ThumbBatch>::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let q_ref = Arc::clone(&pending);
+        let n_ref = Arc::clone(&notify);
+        let handle = tokio::spawn(async move {
+            let mut pruned_udids = HashSet::<String>::new();
+            loop {
+                let next = {
+                    let mut guard = q_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop_front()
+                };
+                let Some(batch) = next else {
+                    n_ref.notified().await;
+                    continue;
+                };
+                if pruned_udids.insert(batch.udid.clone()) {
+                    let dir = batch.cache_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = prune_thumb_cache(&dir, DEFAULT_THUMB_CACHE_MAX_BYTES);
+                    });
+                }
+                let udid_ev = batch.udid.clone();
+                if let Some(src) = batch.source {
+                    let _ = generate_thumbnails_streaming(
+                        src.as_ref(),
+                        &batch.cache_dir,
+                        batch.backup_dir.as_deref(),
+                        &batch.items,
+                        move |remote_path, thumb_path| {
+                            emit_event(&WorkerEvent::ThumbnailReady {
+                                udid: udid_ev.clone(),
+                                remote_path,
+                                thumb_path,
+                            });
+                        },
+                    )
+                    .await;
+                } else if let Some(bdir) = batch.backup_dir {
+                    let _ = generate_local_thumbnails_streaming(
+                        &batch.cache_dir,
+                        &bdir,
+                        &batch.items,
+                        move |remote_path, thumb_path| {
+                            emit_event(&WorkerEvent::ThumbnailReady {
+                                udid: udid_ev.clone(),
+                                remote_path,
+                                thumb_path,
+                            });
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        Self {
+            pending,
+            notify,
+            handle,
+        }
+    }
+
+    fn push_front(&self, batch: ThumbBatch) {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_front(batch);
+        // Keep newest viewport batches bounded so rapid scrolling never builds unbounded backlog.
+        while guard.len() > 24 {
+            guard.pop_back();
+        }
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn clear(&self) {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    fn shutdown(&self) {
+        self.clear();
+        self.handle.abort();
+    }
 }
 
 async fn stop_ai_task(
@@ -209,7 +309,7 @@ async fn main() {
 
     let mut source_cache: std::collections::HashMap<String, Arc<dyn MediaSource>> =
         std::collections::HashMap::new();
-    let mut active_thumb_task: Option<tokio::task::JoinHandle<()>> = None;
+    let thumb_queue = ThumbQueue::spawn();
     let mut active_ai_task: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
     let mut ai_engine: Option<Arc<MobileClipEngine>> = None;
     let mut face_engine: Option<Arc<FaceEngine>> = None;
@@ -219,18 +319,14 @@ async fn main() {
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             WorkerCommand::Shutdown => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.shutdown();
                 stop_ai_task(&mut active_ai_task).await;
                 drop(face_engine);
                 drop(ai_engine);
                 break;
             }
             WorkerCommand::Cancel => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -241,9 +337,7 @@ async fn main() {
                 include_aae,
                 mock_source_dir,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
@@ -339,9 +433,7 @@ async fn main() {
                 date_prefix,
                 organize_by_month,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
@@ -396,77 +488,59 @@ async fn main() {
                 items,
                 mock_source_dir,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
                 let cache_dir = device_thumb_cache_dir(&udid);
-                let _ = prune_thumb_cache(&cache_dir, DEFAULT_THUMB_CACHE_MAX_BYTES);
-                if let Some(dir) = mock_source_dir {
-                    active_thumb_task = Some(tokio::spawn(async move {
-                        let src = LocalMockSource::new(dir);
-                        let udid_ev = udid.clone();
-                        let _ = generate_thumbnails_streaming(
-                            &src,
-                            &cache_dir,
-                            backup_dir.as_deref(),
-                            &items,
-                            move |remote_path, thumb_path| {
-                                emit_event(&WorkerEvent::ThumbnailReady {
-                                    udid: udid_ev.clone(),
-                                    remote_path,
-                                    thumb_path,
-                                });
-                            },
-                        )
-                        .await;
-                    }));
-                } else {
-                    if !source_cache.contains_key(&udid)
-                        && let Ok(src) = connect_live_source(&udid).await
-                    {
-                        source_cache.insert(udid.clone(), src);
+                // Fast local hit / check: avoid connecting USB/Wi-Fi/MTP when all requested items
+                // are already cached or backed up locally.
+                let mut need_remote = Vec::new();
+                let mut local_or_cached = Vec::new();
+                for item in items {
+                    let out_path = thumb_cache_path(&cache_dir, &item.0, item.1, item.2);
+                    if out_path.exists() {
+                        emit_event(&WorkerEvent::ThumbnailReady {
+                            udid: udid.clone(),
+                            remote_path: item.0,
+                            thumb_path: out_path,
+                        });
+                        continue;
                     }
-                    if let Some(src) = source_cache.get(&udid).cloned() {
-                        active_thumb_task = Some(tokio::spawn(async move {
-                            let udid_ev = udid.clone();
-                            let _ = generate_thumbnails_streaming(
-                                src.as_ref(),
-                                &cache_dir,
-                                backup_dir.as_deref(),
-                                &items,
-                                move |remote_path, thumb_path| {
-                                    emit_event(&WorkerEvent::ThumbnailReady {
-                                        udid: udid_ev.clone(),
-                                        remote_path,
-                                        thumb_path,
-                                    });
-                                },
-                            )
-                            .await;
-                        }));
-                    } else if let Some(bdir) = backup_dir {
-                        // Offline folder mode: decode thumbnails straight from backed-up files on disk.
-                        let local_only: Vec<_> = items.into_iter().filter(|(_, _, _, dn)| dn.is_some()).collect();
-                        if !local_only.is_empty() {
-                            active_thumb_task = Some(tokio::spawn(async move {
-                                let offline_src = LocalMockSource::new(&bdir);
-                                let udid_ev = udid.clone();
-                                let _ = generate_thumbnails_streaming(
-                                    &offline_src,
-                                    &cache_dir,
-                                    Some(&bdir),
-                                    &local_only,
-                                    move |remote_path, thumb_path| {
-                                        emit_event(&WorkerEvent::ThumbnailReady {
-                                            udid: udid_ev.clone(),
-                                            remote_path,
-                                            thumb_path,
-                                        });
-                                    },
-                                )
-                                .await;
-                            }));
+                    let has_local = backup_dir
+                        .as_ref()
+                        .zip(item.3.as_ref())
+                        .is_some_and(|(d, dn)| d.join(dn).exists());
+                    if has_local {
+                        local_or_cached.push(item);
+                    } else {
+                        need_remote.push(item);
+                    }
+                }
+                if !local_or_cached.is_empty() {
+                    thumb_queue.push_front(ThumbBatch {
+                        udid: udid.clone(),
+                        cache_dir: cache_dir.clone(),
+                        backup_dir: backup_dir.clone(),
+                        items: local_or_cached,
+                        source: None,
+                    });
+                }
+                if !need_remote.is_empty() {
+                    let src_opt: Option<Arc<dyn MediaSource>> = if let Some(dir) = mock_source_dir {
+                        Some(Arc::new(LocalMockSource::new(dir)))
+                    } else {
+                        if !source_cache.contains_key(&udid)
+                            && let Ok(src) = connect_live_source(&udid).await
+                        {
+                            source_cache.insert(udid.clone(), src);
                         }
+                        source_cache.get(&udid).cloned()
+                    };
+                    if let Some(src) = src_opt {
+                        thumb_queue.push_front(ThumbBatch {
+                            udid,
+                            cache_dir,
+                            backup_dir,
+                            items: need_remote,
+                            source: Some(src),
+                        });
                     }
                 }
             }
@@ -475,9 +549,7 @@ async fn main() {
                 backup_dir,
                 prune_orphan_aae,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
@@ -546,9 +618,7 @@ async fn main() {
                 remote_paths,
                 mock_source_dir,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
@@ -596,9 +666,7 @@ async fn main() {
                 organize_by_month,
                 delete_source,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
@@ -645,9 +713,7 @@ async fn main() {
                 organize_by_month,
                 date_prefix,
             } => {
-                if let Some(h) = active_thumb_task.take() {
-                    h.abort();
-                }
+                thumb_queue.clear();
                 if !check_drive_mounted(&udid, &backup_dir) {
                     continue;
                 }

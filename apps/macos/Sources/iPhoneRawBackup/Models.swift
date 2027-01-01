@@ -1,5 +1,7 @@
 import Foundation
 import AppKit
+import ImageIO
+import AVFoundation
 
 enum FileStatus: String, Codable, Hashable {
     case pending
@@ -277,9 +279,29 @@ final class WorkerClient {
 @MainActor
 final class ThumbnailStore: ObservableObject {
     @Published var urls: [String: URL] = [:]
+    @Published var directReady: Set<String> = []
     private let imageCache = NSCache<NSString, NSImage>()
+    private let directCache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 1200
+        return c
+    }()
+
+    func hasThumbnail(for remotePath: String) -> Bool {
+        urls[remotePath] != nil || directCache.object(forKey: remotePath as NSString) != nil
+    }
+
+    func setDirectImages(_ batch: [(String, NSImage)]) {
+        for (rp, img) in batch {
+            directCache.setObject(img, forKey: rp as NSString)
+            directReady.insert(rp)
+        }
+    }
 
     func cachedImage(for remotePath: String) -> NSImage? {
+        if let direct = directCache.object(forKey: remotePath as NSString) {
+            return direct
+        }
         guard let url = urls[remotePath] else { return nil }
         let key = url.path as NSString
         if let cached = imageCache.object(forKey: key) {
@@ -369,6 +391,8 @@ final class DeviceSession: ObservableObject {
     private var inspectorLoadTask: Task<Void, Never>?
     private var inspectorLoadKey: String?
     private var requestedThumbs: Set<String> = []
+    private var localThumbQueue: [(MediaItemInfo, URL)] = []
+    private var localThumbTask: Task<Void, Never>?
     private var lastRunFailedPaths: Set<String> = []
     private var pendingThumbBatch: [MediaItemInfo] = []
     private var thumbFlushTask: Task<Void, Never>?
@@ -832,26 +856,119 @@ final class DeviceSession: ObservableObject {
 
     func requestThumbnails(for batch: [MediaItemInfo], cfg: DeviceConfig) {
         lastConfig = cfg
-        var added = false
+        var addedRemote = false
+        var addedLocal = false
+        let baseDir = cfg.backupDir.isEmpty ? nil : URL(fileURLWithPath: cfg.backupDir)
         for item in batch {
-            if thumbStore.urls[item.remotePath] == nil && !requestedThumbs.contains(item.remotePath) {
+            if thumbStore.hasThumbnail(for: item.remotePath) {
+                continue
+            }
+            if let baseDir, let dn = item.destName {
+                let localURL = baseDir.appendingPathComponent(dn)
+                if !requestedThumbs.contains(item.remotePath) {
+                    requestedThumbs.insert(item.remotePath)
+                    localThumbQueue.append((item, localURL))
+                    addedLocal = true
+                    continue
+                }
+            } else if !requestedThumbs.contains(item.remotePath) {
                 requestedThumbs.insert(item.remotePath)
                 pendingThumbBatch.append(item)
-                added = true
+                addedRemote = true
             }
         }
-        guard added else { return }
+        if addedLocal && localThumbTask == nil {
+            pumpLocalThumbnails(cfg: cfg)
+        }
+        if addedRemote {
+            if pendingThumbBatch.count >= 32 {
+                flushThumbnailQueue()
+            } else if thumbFlushTask == nil {
+                thumbFlushTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(35))
+                    self?.flushThumbnailQueue()
+                }
+            }
+        }
+    }
 
-        if pendingThumbBatch.count >= 32 {
-            flushThumbnailQueue()
+    private func pumpLocalThumbnails(cfg: DeviceConfig) {
+        guard !localThumbQueue.isEmpty else {
+            localThumbTask = nil
             return
         }
-        if thumbFlushTask == nil {
-            thumbFlushTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(35))
-                self?.flushThumbnailQueue()
+        // Take from the back (most recently appeared viewport tiles) up to 48 at a time.
+        let count = min(48, localThumbQueue.count)
+        let slice = Array(localThumbQueue.suffix(count).reversed())
+        localThumbQueue.removeLast(count)
+
+        localThumbTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var decoded: [(String, CGImage)] = []
+            var fallback: [MediaItemInfo] = []
+            await withTaskGroup(of: (MediaItemInfo, CGImage?).self) { group in
+                var inFlight = 0
+                for (item, url) in slice {
+                    if inFlight >= 8, let first = await group.next() {
+                        inFlight -= 1
+                        if let cg = first.1 {
+                            decoded.append((first.0.remotePath, cg))
+                        } else {
+                            fallback.append(first.0)
+                        }
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        (item, await Self.decodeLocalThumbnail(url: url))
+                    }
+                }
+                for await pair in group {
+                    if let cg = pair.1 {
+                        decoded.append((pair.0.remotePath, cg))
+                    } else {
+                        fallback.append(pair.0)
+                    }
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !decoded.isEmpty {
+                    let imgs = decoded.map { (rp, cg) -> (String, NSImage) in
+                        self.requestedThumbs.remove(rp)
+                        return (rp, NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                    }
+                    self.thumbStore.setDirectImages(imgs)
+                }
+                if !fallback.isEmpty {
+                    self.pendingThumbBatch.append(contentsOf: fallback)
+                    self.flushThumbnailQueue()
+                }
+                self.localThumbTask = nil
+                self.pumpLocalThumbnails(cfg: cfg)
             }
         }
+    }
+
+    nonisolated private static func decodeLocalThumbnail(url: URL) async -> CGImage? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let ext = url.pathExtension.lowercased()
+        if ext == "aae" { return nil }
+        if ext == "mov" || ext == "mp4" || ext == "m4v" {
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 256, height: 256)
+            return (try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)))?.image
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 256,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+            return nil
+        }
+        return cg
     }
 
     private func flushThumbnailQueue() {

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,6 +36,39 @@ pub async fn generate_thumbnails_batch<S: MediaSource + ?Sized>(
 /// Streams cached and decoded thumbnails immediately via `on_ready` as each item finishes.
 pub async fn generate_thumbnails_streaming<S: MediaSource + ?Sized, F>(
     source: &S,
+    cache_dir: &Path,
+    backup_dir: Option<&Path>,
+    items: &[(String, u64, i64, Option<String>)],
+    on_ready: F,
+) -> Result<(), BackupError>
+where
+    F: Fn(String, PathBuf) + Send + Sync,
+{
+    generate_thumbnails_with_opt_source(Some(source), cache_dir, backup_dir, items, on_ready).await
+}
+
+/// Streams thumbnails strictly from local cache/backup files without touching any device source.
+pub async fn generate_local_thumbnails_streaming<F>(
+    cache_dir: &Path,
+    backup_dir: &Path,
+    items: &[(String, u64, i64, Option<String>)],
+    on_ready: F,
+) -> Result<(), BackupError>
+where
+    F: Fn(String, PathBuf) + Send + Sync,
+{
+    generate_thumbnails_with_opt_source::<crate::device::AfcMediaSource, _>(
+        None,
+        cache_dir,
+        Some(backup_dir),
+        items,
+        on_ready,
+    )
+    .await
+}
+
+async fn generate_thumbnails_with_opt_source<S: MediaSource + ?Sized, F>(
+    source: Option<&S>,
     cache_dir: &Path,
     backup_dir: Option<&Path>,
     items: &[(String, u64, i64, Option<String>)],
@@ -92,9 +125,13 @@ where
             }
         }
 
+        let Some(src) = source else {
+            continue;
+        };
+
         // Fetch 128 KiB EXIF prefix over USB; only download full image (<= 50 MiB) when EXIF thumbnail missing.
         // Never stream multi-GB .MOV/.MP4 videos over USB just to generate a thumbnail.
-        let prefix = source.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
+        let prefix = src.read_prefix(remote_path, PREFIX_READ_BYTES).await?;
         if extract_exif_thumbnail(&prefix).is_some() {
             jobs.push(DecodeJob::Bytes {
                 remote_path: remote_path.clone(),
@@ -109,7 +146,7 @@ where
                 "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp" | "heic" | "heif"
             )
         {
-            let mut reader = source.open_reader(remote_path).await?;
+            let mut reader = src.open_reader(remote_path).await?;
             let mut full = Vec::with_capacity((*size).min(16 * 1024 * 1024) as usize);
             reader.read_to_end(&mut full).await?;
             jobs.push(DecodeJob::Bytes {
@@ -347,20 +384,29 @@ pub async fn ensure_thumbnail<S: MediaSource + ?Sized>(
     Ok(None)
 }
 
+fn read_file_prefix(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    let f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; limit];
+    let n = f.take(limit as u64).read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
 fn thumbnail_from_local_file(local_path: &Path, out_path: &Path, ext: &str) -> bool {
     if matches!(
         ext,
         "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
     ) {
-        if let Ok(bytes) = fs::read(local_path) {
-            let head = &bytes[..bytes.len().min(PREFIX_READ_BYTES)];
-            let orient = read_exif_orientation(head);
-            if let Some(exif_thumb) = extract_exif_thumbnail(head) {
-                if resize_and_save_jpeg_oriented(&exif_thumb, out_path, orient).is_ok() {
-                    return true;
-                }
+        if let Some(head) = read_file_prefix(local_path, PREFIX_READ_BYTES) {
+            let orient = read_exif_orientation(&head);
+            if let Some(exif_thumb) = extract_exif_thumbnail(&head)
+                && resize_and_save_jpeg_oriented(&exif_thumb, out_path, orient).is_ok()
+            {
+                return true;
             }
-            if resize_and_save_jpeg_oriented(&bytes, out_path, orient).is_ok() {
+            if let Ok(bytes) = fs::read(local_path)
+                && resize_and_save_jpeg_oriented(&bytes, out_path, orient).is_ok()
+            {
                 return true;
             }
         }
