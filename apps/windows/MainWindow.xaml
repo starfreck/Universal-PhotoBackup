@@ -215,13 +215,15 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="4" VerticalAlignment="Center">
-                                    <TextBlock x:Name="AiWorkLabel" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="AiWorkLabel" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                                     <ProgressBar x:Name="AiWorkProgress" Maximum="1.0" Value="0" />
                                 </StackPanel>
-                                <Button x:Name="AiWorkDismissBtn" Grid.Column="1" Content="Dismiss" Visibility="Collapsed" Click="OnAiWorkDismissClick" />
-                                <Button x:Name="AiWorkActionBtn" Grid.Column="2" Content="Pause" Click="OnAiWorkActionClick" />
+                                <Button x:Name="AiWorkCopyBtn" Grid.Column="1" Content="Copy Error" Visibility="Collapsed" Click="OnAiWorkCopyClick" />
+                                <Button x:Name="AiWorkDismissBtn" Grid.Column="2" Content="Dismiss" Visibility="Collapsed" Click="OnAiWorkDismissClick" />
+                                <Button x:Name="AiWorkActionBtn" Grid.Column="3" Content="Pause" Click="OnAiWorkActionClick" />
                             </Grid>
                         </Border>
                         <Border x:Name="PersonDetailBar" Visibility="Collapsed" CornerRadius="8" Padding="10,6"
@@ -240,7 +242,11 @@
                                 <Button x:Name="PersonUnassignSelBtn" Content="Not This Person" Visibility="Collapsed" Click="OnUnassignSelectedPersonClick" />
                             </StackPanel>
                         </Border>
-                        <InfoBar x:Name="StatusBanner" IsOpen="False" IsClosable="True" />
+                        <InfoBar x:Name="StatusBanner" IsOpen="False" IsClosable="True">
+                            <InfoBar.ActionButton>
+                                <Button x:Name="StatusBannerCopyBtn" Content="Copy Error" Visibility="Collapsed" Click="OnStatusBannerCopyClick" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
                     </StackPanel>
 
                     <Border x:Name="EmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Visibility="Collapsed">

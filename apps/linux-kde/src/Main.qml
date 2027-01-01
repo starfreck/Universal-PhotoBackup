@@ -141,6 +141,13 @@ Kirigami.ApplicationWindow {
                     Layout.fillWidth: true
                 }
 
+                Controls.ToolButton {
+                    visible: bridge.statusIsError
+                    icon.name: "edit-copy"
+                    text: "Copy Error"
+                    onClicked: bridge.copyToClipboard(bridge.statusLine)
+                }
+
                 Controls.TextField {
                     id: searchField
                     visible: !(bridge.activeSection === "people" && bridge.selectedPersonClusterId < 0)
@@ -244,6 +251,12 @@ Kirigami.ApplicationWindow {
                         highlighted: true
                         text: "Index Now"
                         onClicked: bridge.startAiIndexNow()
+                    }
+                    Controls.Button {
+                        visible: bridge.aiNoticeMessage.length > 0
+                        text: "Copy Error"
+                        icon.name: "edit-copy"
+                        onClicked: bridge.copyToClipboard(bridge.aiNoticeMessage)
                     }
                     Controls.Button {
                         visible: bridge.showAiUnindexedBar || bridge.aiNoticeMessage.length > 0
@@ -414,6 +427,13 @@ Kirigami.ApplicationWindow {
                 type: Kirigami.MessageType.Warning
                 text: bridge.importAlertText
                 showCloseButton: true
+                actions: [
+                    Kirigami.Action {
+                        text: "Copy Error"
+                        icon.name: "edit-copy"
+                        onTriggered: bridge.copyToClipboard(bridge.importAlertText)
+                    }
+                ]
                 onVisibleChanged: if (!visible && bridge.importAlertText.length > 0) bridge.importAlertText = ""
             }
 

@@ -1,3 +1,4 @@
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -65,6 +66,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(int aiUnindexedCount READ aiUnindexedCount NOTIFY aiChanged)
     Q_PROPERTY(bool showAiUnindexedBar READ showAiUnindexedBar NOTIFY aiChanged)
     Q_PROPERTY(QString aiNoticeMessage READ aiNoticeMessage NOTIFY aiChanged)
+    Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
     Q_PROPERTY(bool aiHasIndex READ aiHasIndex NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasModels READ aiHasModels NOTIFY aiChanged)
     Q_PROPERTY(int aiIndexedCount READ aiIndexedCount NOTIFY aiChanged)
@@ -216,6 +218,14 @@ public:
             && aiNoticeMessage_.isEmpty() && !aiUnindexedDismissed_ && aiUnindexedCount() > 0;
     }
     QString aiNoticeMessage() const { return aiNoticeMessage_; }
+    bool statusIsError() const {
+        return statusLine_.startsWith("Error:") || statusLine_.startsWith("AI error:")
+            || statusLine_.startsWith("AI indexing skipped") || statusLine_.startsWith("Warning:")
+            || statusLine_.contains("failed");
+    }
+    Q_INVOKABLE void copyToClipboard(const QString& text) {
+        if (!text.isEmpty()) QGuiApplication::clipboard()->setText(text);
+    }
     bool aiHasIndex() const { return aiDbBytes_ > 0 || aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0; }
     bool aiHasModels() const { return aiReady_ || aiModelsBytes_ > 0; }
     int aiIndexedCount() const { return aiIndexedCount_; }

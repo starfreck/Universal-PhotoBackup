@@ -197,6 +197,15 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         Title = "Universal PhotoBackup";
+        StatusBanner.RegisterPropertyChangedCallback(InfoBar.SeverityProperty, (_, _) =>
+        {
+            if (StatusBannerCopyBtn is not null)
+            {
+                StatusBannerCopyBtn.Visibility = (StatusBanner.Severity is InfoBarSeverity.Error or InfoBarSeverity.Warning)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+        });
         try
         {
             var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
@@ -1700,6 +1709,7 @@ public sealed partial class MainWindow : Window
             AiWorkLabel.Text = _aiDownloadDetail;
             AiWorkProgress.Visibility = Visibility.Visible;
             AiWorkProgress.Value = _aiDownloadProgress;
+            AiWorkCopyBtn.Visibility = Visibility.Collapsed;
             AiWorkDismissBtn.Visibility = Visibility.Collapsed;
             AiWorkActionBtn.Visibility = Visibility.Collapsed;
         }
@@ -1710,6 +1720,7 @@ public sealed partial class MainWindow : Window
             AiWorkLabel.Text = $"Indexing AI: {_aiIndexDone} / {_aiIndexTotal}";
             AiWorkProgress.Visibility = Visibility.Visible;
             AiWorkProgress.Value = Math.Min(1.0, (double)_aiIndexDone / tot);
+            AiWorkCopyBtn.Visibility = Visibility.Collapsed;
             AiWorkDismissBtn.Visibility = Visibility.Collapsed;
             AiWorkActionBtn.Visibility = Visibility.Visible;
             AiWorkActionBtn.Content = "Pause";
@@ -1719,6 +1730,7 @@ public sealed partial class MainWindow : Window
             AiWorkBar.Visibility = Visibility.Visible;
             AiWorkLabel.Text = _aiNoticeMessage;
             AiWorkProgress.Visibility = Visibility.Collapsed;
+            AiWorkCopyBtn.Visibility = Visibility.Visible;
             AiWorkDismissBtn.Visibility = Visibility.Visible;
             AiWorkActionBtn.Visibility = Visibility.Collapsed;
         }
@@ -1727,6 +1739,7 @@ public sealed partial class MainWindow : Window
             AiWorkBar.Visibility = Visibility.Visible;
             AiWorkLabel.Text = $"{unindexed} backed-up item(s) ready for AI indexing";
             AiWorkProgress.Visibility = Visibility.Collapsed;
+            AiWorkCopyBtn.Visibility = Visibility.Collapsed;
             AiWorkDismissBtn.Visibility = Visibility.Visible;
             AiWorkActionBtn.Visibility = Visibility.Visible;
             AiWorkActionBtn.Content = "Index Now";
@@ -1735,6 +1748,24 @@ public sealed partial class MainWindow : Window
         {
             AiWorkBar.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private static void CopyToClipboard(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        pkg.SetText(text);
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+    }
+
+    private void OnAiWorkCopyClick(object sender, RoutedEventArgs e) => CopyToClipboard(_aiNoticeMessage);
+
+    private void OnStatusBannerCopyClick(object sender, RoutedEventArgs e)
+    {
+        var txt = string.IsNullOrWhiteSpace(StatusBanner.Title)
+            ? StatusBanner.Message
+            : $"{StatusBanner.Title}: {StatusBanner.Message}";
+        CopyToClipboard(txt);
     }
 
     private void OnAiWorkDismissClick(object sender, RoutedEventArgs e)
@@ -2304,6 +2335,15 @@ public sealed partial class MainWindow : Window
                 else
                 {
                     Title = "Universal PhotoBackup";
+        StatusBanner.RegisterPropertyChangedCallback(InfoBar.SeverityProperty, (_, _) =>
+        {
+            if (StatusBannerCopyBtn is not null)
+            {
+                StatusBannerCopyBtn.Visibility = (StatusBanner.Severity is InfoBarSeverity.Error or InfoBarSeverity.Warning)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+        });
                     _backupDir = null;
                     UpdateFolderGateUI();
                 }

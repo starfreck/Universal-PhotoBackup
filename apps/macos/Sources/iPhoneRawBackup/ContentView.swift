@@ -175,6 +175,9 @@ struct ContentView: View {
             get: { store.alertMessage != nil },
             set: { if !$0 { store.alertMessage = nil } }
         )) {
+            Button("Copy Error") {
+                copyErrorToPasteboard(store.alertMessage ?? "")
+            }
             Button("OK", role: .cancel) { store.alertMessage = nil }
         } message: {
             Text(store.alertMessage ?? "")
@@ -530,7 +533,12 @@ struct DeviceDetailView: View {
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
+                            .textSelection(.enabled)
                         Spacer()
+                        Button("Copy Error") {
+                            copyErrorToPasteboard(notice)
+                        }
+                        .controlSize(.small)
                         Button("Dismiss") {
                             session.aiNoticeMessage = nil
                         }
@@ -620,6 +628,13 @@ struct DeviceDetailView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .textSelection(.enabled)
+                    if isErrorStatusLine(session.statusLine) {
+                        Button("Copy Error") {
+                            copyErrorToPasteboard(session.statusLine)
+                        }
+                        .controlSize(.mini)
+                    }
                     Spacer()
                     if session.dedupSavedBytes > 0 {
                         Text("Saved \(ByteCountFormatter.string(fromByteCount: Int64(session.dedupSavedBytes), countStyle: .file)) via BLAKE3")
@@ -677,6 +692,9 @@ struct DeviceDetailView: View {
             get: { session.importAlertMessage != nil },
             set: { if !$0 { session.importAlertMessage = nil; session.importAlertTitle = nil } }
         )) {
+            Button("Copy Error") {
+                copyErrorToPasteboard(session.importAlertMessage ?? "")
+            }
             Button("OK", role: .cancel) {
                 session.importAlertMessage = nil
                 session.importAlertTitle = nil
@@ -1305,4 +1323,18 @@ struct PhotoTileView: View {
         case .failed: .red
         }
     }
+}
+
+private func copyErrorToPasteboard(_ text: String) {
+    guard !text.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+}
+
+private func isErrorStatusLine(_ line: String) -> Bool {
+    line.hasPrefix("Error:")
+        || line.hasPrefix("AI error:")
+        || line.hasPrefix("AI indexing skipped")
+        || line.hasPrefix("Warning:")
+        || line.contains("failed")
 }

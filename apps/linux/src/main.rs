@@ -844,7 +844,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .label("Ready")
         .halign(gtk4::Align::Start)
         .hexpand(true)
+        .selectable(true)
         .css_classes(["caption", "dim-label"])
+        .build();
+    let status_copy_btn = gtk4::Button::builder()
+        .label("Copy Error")
+        .visible(false)
         .build();
     let filter_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
@@ -910,6 +915,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_bottom(8)
         .build();
     subbar.append(&status_label);
+    subbar.append(&status_copy_btn);
     subbar.append(&search_entry);
     subbar.append(&filter_box);
     subbar.append(&layout_box);
@@ -1137,6 +1143,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     let ai_work_label = gtk4::Label::builder()
         .label("")
         .halign(gtk4::Align::Start)
+        .selectable(true)
         .css_classes(["caption"])
         .build();
     let ai_work_progress = gtk4::ProgressBar::builder()
@@ -1153,6 +1160,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .css_classes(["suggested-action"])
         .visible(false)
         .build();
+    let ai_work_copy_btn = gtk4::Button::builder()
+        .label("Copy Error")
+        .visible(false)
+        .build();
     let ai_work_dismiss_btn = gtk4::Button::builder()
         .label("Dismiss")
         .visible(false)
@@ -1162,6 +1173,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     ai_work_bar.append(&ai_work_progress);
     ai_work_bar.append(&ai_work_pause_btn);
     ai_work_bar.append(&ai_work_start_btn);
+    ai_work_bar.append(&ai_work_copy_btn);
     ai_work_bar.append(&ai_work_dismiss_btn);
 
     let people_bar = gtk4::Box::builder()
@@ -1285,6 +1297,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let sidebar_list = sidebar_list.clone();
         let title_widget = title_widget.clone();
         let status_label = status_label.clone();
+        let status_copy_btn = status_copy_btn.clone();
         let progress_bar = progress_bar.clone();
         let import_btn = import_btn.clone();
         let verify_btn = verify_btn.clone();
@@ -1310,6 +1323,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let ai_work_progress = ai_work_progress.clone();
         let ai_work_pause_btn = ai_work_pause_btn.clone();
         let ai_work_start_btn = ai_work_start_btn.clone();
+        let ai_work_copy_btn = ai_work_copy_btn.clone();
         let ai_work_dismiss_btn = ai_work_dismiss_btn.clone();
         let insp_move_person = insp_move_person.clone();
         let insp_not_person = insp_not_person.clone();
@@ -1466,6 +1480,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_work_progress.set_fraction(st.ai_download_fraction.clamp(0.0, 1.0));
                 ai_work_pause_btn.set_visible(false);
                 ai_work_start_btn.set_visible(false);
+                ai_work_copy_btn.set_visible(false);
                 ai_work_dismiss_btn.set_visible(false);
             } else if sess.ai_indexing {
                 ai_work_bar.set_visible(true);
@@ -1475,6 +1490,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_work_progress.set_fraction((sess.ai_index_done as f64 / tot as f64).clamp(0.0, 1.0));
                 ai_work_pause_btn.set_visible(true);
                 ai_work_start_btn.set_visible(false);
+                ai_work_copy_btn.set_visible(false);
                 ai_work_dismiss_btn.set_visible(false);
             } else if let Some(notice) = &sess.ai_notice_message {
                 ai_work_bar.set_visible(true);
@@ -1482,6 +1498,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_work_progress.set_visible(false);
                 ai_work_pause_btn.set_visible(false);
                 ai_work_start_btn.set_visible(false);
+                ai_work_copy_btn.set_visible(true);
                 ai_work_dismiss_btn.set_visible(true);
             } else if st.ai_enabled && st.ai_ready && !sess.ai_unindexed_dismissed && unindexed_total > 0 {
                 ai_work_bar.set_visible(true);
@@ -1491,6 +1508,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_work_progress.set_visible(false);
                 ai_work_pause_btn.set_visible(false);
                 ai_work_start_btn.set_visible(true);
+                ai_work_copy_btn.set_visible(false);
                 ai_work_dismiss_btn.set_visible(true);
             } else {
                 ai_work_bar.set_visible(false);
@@ -1542,6 +1560,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             title_widget.set_title(&sess.device.name);
             title_widget.set_subtitle(folder_name);
             status_label.set_text(&sess.status_line);
+            let show_status_copy = sess.status_line.starts_with("Error:")
+                || sess.status_line.starts_with("AI error:")
+                || sess.status_line.starts_with("AI indexing skipped")
+                || sess.status_line.starts_with("Warning:")
+                || sess.status_line.contains("failed");
+            status_copy_btn.set_visible(show_status_copy);
             progress_bar.set_visible(sess.is_running);
             progress_bar.set_fraction(sess.progress_fraction);
             let pct_num = (sess.progress_fraction * 100.0).round() as i32;
@@ -2294,6 +2318,31 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 }
             }
             ref_ui();
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        ai_work_copy_btn.connect_clicked(move |btn| {
+            let st = st.borrow();
+            if let Some(u) = &st.selected_udid
+                && let Some(s) = st.sessions.get(u)
+                && let Some(msg) = &s.ai_notice_message
+            {
+                btn.clipboard().set_text(msg);
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(&state);
+        status_copy_btn.connect_clicked(move |btn| {
+            let st = st.borrow();
+            if let Some(u) = &st.selected_udid
+                && let Some(s) = st.sessions.get(u)
+            {
+                btn.clipboard().set_text(&s.status_line);
+            }
         });
     }
 
@@ -3454,7 +3503,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 .default_response("ok")
                 .close_response("ok")
                 .build();
+            alert.add_response("copy", "Copy Error");
             alert.add_response("ok", "OK");
+            let win_copy = win_tick.clone();
+            let body_copy = body.clone();
+            alert.connect_response(Some("copy"), move |_, _| {
+                win_copy.clipboard().set_text(&body_copy);
+            });
             alert.present(Some(&win_tick));
         }
         if changed {
