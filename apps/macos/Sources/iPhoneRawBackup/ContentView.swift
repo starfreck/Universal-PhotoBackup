@@ -186,45 +186,9 @@ struct DeviceDetailView: View {
 
     private let columns = [GridItem(.adaptive(minimum: 136, maximum: 176), spacing: 8)]
 
-    private var failedCount: Int {
-        session.items.filter { $0.status == .failed }.count
-    }
-
-    private var backedUpItemsOnDevice: [MediaItemInfo] {
-        session.items.filter { $0.status == .backedUp && !$0.isAae }
-    }
-
-    private var filteredItems: [MediaItemInfo] {
-        let query = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let useAi = store.aiEnabled && query.count >= 2 && session.aiSearchQuery == query && !session.aiSearchScores.isEmpty
-        let matches = session.items.filter { item in
-            let matchesFilter: Bool = switch session.filter {
-            case .all: !item.isAae
-            case .pending: !item.isAae && item.status == .pending
-            case .backedUp: !item.isAae && item.status == .backedUp
-            case .archived: !item.isAae && item.status == .archived
-            case .failed: item.status == .failed
-            case .aae: item.isAae
-            }
-            guard matchesFilter else { return false }
-            if session.selectedPersonClusterId != nil && !session.personFilterPaths.contains(item.remotePath) {
-                return false
-            }
-            if query.isEmpty { return true }
-            if item.fileName.localizedCaseInsensitiveContains(query) { return true }
-            return useAi && session.aiSearchScores[item.remotePath] != nil
-        }
-        if useAi {
-            return matches.sorted { a, b in
-                let aName = a.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
-                let bName = b.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
-                let aScore = aName + (session.aiSearchScores[a.remotePath] ?? 0)
-                let bScore = bName + (session.aiSearchScores[b.remotePath] ?? 0)
-                return aScore > bScore
-            }
-        }
-        return matches
-    }
+    private var failedCount: Int { session.failedCount }
+    private var backedUpItemsOnDevice: [MediaItemInfo] { session.backedUpOnDeviceItems }
+    private var filteredItems: [MediaItemInfo] { session.filteredItems }
 
     private var unindexedAiCount: Int {
         let p = max(0, session.aiTotalCount - session.aiIndexedCount)
@@ -312,17 +276,7 @@ struct DeviceDetailView: View {
                 Table(filteredItems, selection: $session.selectedIds) {
                     TableColumn("Name") { item in
                         HStack(spacing: 8) {
-                            if let nsImg = session.cachedThumbnail(for: session.thumbnails[item.remotePath]) {
-                                Image(nsImage: nsImg)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 24, height: 24)
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                            } else {
-                                Image(systemName: "photo")
-                                    .frame(width: 24, height: 24)
-                                    .foregroundStyle(.secondary)
-                            }
+                            ThumbRowImage(thumbStore: session.thumbStore, remotePath: item.remotePath)
                             Text(item.fileName)
                         }
                         .onAppear {
@@ -357,7 +311,7 @@ struct DeviceDetailView: View {
                         ForEach(filteredItems) { item in
                             PhotoTileView(
                                 item: item,
-                                nsImage: session.cachedThumbnail(for: session.thumbnails[item.remotePath]),
+                                thumbStore: session.thumbStore,
                                 isSelected: session.selectedIds.contains(item.id) || session.selectedItem?.id == item.id
                             )
                             .onAppear {
@@ -458,78 +412,87 @@ struct DeviceDetailView: View {
                 }
 
                 if store.aiEnabled && !session.aiPeople.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            Button {
-                                session.selectPerson(nil, cfg: cfg)
-                            } label: {
-                                Label("All People", systemImage: "person.2")
-                                    .font(.caption.weight(session.selectedPersonClusterId == nil ? .semibold : .regular))
-                                    .foregroundStyle(session.selectedPersonClusterId == nil ? Color.white : Color.primary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(session.selectedPersonClusterId == nil ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
-                            }
-                            .buttonStyle(.plain)
-
-                            ForEach(session.aiPeople) { person in
-                                let active = session.selectedPersonClusterId == person.clusterId
+                    HStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 6) {
                                 Button {
-                                    session.selectPerson(active ? nil : person.clusterId, cfg: cfg)
+                                    session.selectPerson(nil, cfg: cfg)
                                 } label: {
-                                    Text("\(person.displayName) (\(person.photoCount))")
-                                        .font(.caption.weight(active ? .semibold : .regular))
-                                        .foregroundStyle(active ? Color.white : Color.primary)
+                                    Label("All People", systemImage: "person.2")
+                                        .font(.caption.weight(session.selectedPersonClusterId == nil ? .semibold : .regular))
+                                        .foregroundStyle(session.selectedPersonClusterId == nil ? Color.white : Color.primary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 4)
-                                        .background(active ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
+                                        .background(session.selectedPersonClusterId == nil ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
                                 }
                                 .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button("Rename...") {
-                                        session.renamePersonDraft = person.name
-                                        session.renamingPerson = person
-                                    }
-                                    if session.aiPeople.count > 1 {
-                                        Menu("Merge Into...") {
-                                            ForEach(session.aiPeople.filter { $0.clusterId != person.clusterId }) { target in
-                                                Button(target.displayName) {
-                                                    session.mergePeople(sourceClusterId: person.clusterId, targetClusterId: target.clusterId, cfg: cfg)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Button("Hide Person", role: .destructive) {
-                                        session.hidePerson(clusterId: person.clusterId, cfg: cfg)
-                                    }
-                                }
-                            }
 
-                            if let selId = session.selectedPersonClusterId,
-                               let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
-                                Button("Rename") {
-                                    session.renamePersonDraft = selPerson.name
-                                    session.renamingPerson = selPerson
-                                }
-                                .controlSize(.mini)
-                                if session.aiPeople.count > 1 {
-                                    Menu("Merge...") {
-                                        ForEach(session.aiPeople.filter { $0.clusterId != selId }) { target in
-                                            Button(target.displayName) {
-                                                session.mergePeople(sourceClusterId: selId, targetClusterId: target.clusterId, cfg: cfg)
+                                ForEach(session.quickPeople) { person in
+                                    let active = session.selectedPersonClusterId == person.clusterId
+                                    Button {
+                                        session.selectPerson(active ? nil : person.clusterId, cfg: cfg)
+                                    } label: {
+                                        Text("\(person.displayName) (\(person.photoCount))")
+                                            .font(.caption.weight(active ? .semibold : .regular))
+                                            .foregroundStyle(active ? Color.white : Color.primary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(active ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Rename...") {
+                                            session.renamePersonDraft = person.name
+                                            session.renamingPerson = person
+                                        }
+                                        if session.aiPeople.count > 1 {
+                                            Button("Merge Into...") {
+                                                session.mergingPerson = person
                                             }
                                         }
+                                        Button("Hide Person", role: .destructive) {
+                                            session.hidePerson(clusterId: person.clusterId, cfg: cfg)
+                                        }
                                     }
-                                    .controlSize(.mini)
                                 }
-                                Button("Hide", role: .destructive) {
-                                    session.hidePerson(clusterId: selId, cfg: cfg)
-                                }
-                                .controlSize(.mini)
                             }
+                            .padding(.horizontal, 2)
                         }
-                        .padding(.horizontal, 2)
+                        .frame(maxWidth: .infinity)
+
+                        if session.loadingPersonClusterId != nil {
+                            ProgressView().controlSize(.small)
+                        }
+
+                        if let selId = session.selectedPersonClusterId,
+                           let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
+                            Button {
+                                session.renamePersonDraft = selPerson.name
+                                session.renamingPerson = selPerson
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                            .controlSize(.small)
+                            if session.aiPeople.count > 1 {
+                                Button("Merge...") {
+                                    session.mergingPerson = selPerson
+                                }
+                                .controlSize(.small)
+                            }
+                            Button("Hide", role: .destructive) {
+                                session.hidePerson(clusterId: selId, cfg: cfg)
+                            }
+                            .controlSize(.small)
+                        }
+
+                        Button {
+                            session.showPeopleSheet = true
+                        } label: {
+                            Label("People (\(session.aiPeople.count))", systemImage: "person.crop.rectangle.stack")
+                        }
+                        .controlSize(.small)
                     }
+                    .frame(height: 28)
                 }
 
                 if store.aiDownloading || session.aiDownloading {
@@ -697,6 +660,12 @@ struct DeviceDetailView: View {
             }
         } message: {
             Text("Enter a name for this person.")
+        }
+        .sheet(isPresented: $session.showPeopleSheet) {
+            PeopleManagerSheet(session: session, cfg: cfg)
+        }
+        .sheet(item: $session.mergingPerson) { source in
+            MergePersonSheet(session: session, source: source, cfg: cfg)
         }
         .onChange(of: session.searchText) { _, newQuery in
             if store.aiEnabled {
@@ -881,7 +850,7 @@ struct DeviceDetailView: View {
                 }
                 .padding(16)
                 .inspectorColumnWidth(min: 240, ideal: 280, max: 520)
-                .task(id: "\(item.remotePath)|\(item.destName ?? "")|\(session.thumbnails[item.remotePath]?.path ?? "")") {
+                .task(id: "\(item.remotePath)|\(item.destName ?? "")|\(session.thumbStore.urls[item.remotePath]?.path ?? "")") {
                     session.loadInspectorImage(for: item, backupDir: cfg.backupDir)
                 }
             }
@@ -893,7 +862,7 @@ struct DeviceDetailView: View {
             QuickLookCoordinator.shared.preview(
                 url: URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dest)
             )
-        } else if let thumb = session.thumbnails[item.remotePath] {
+        } else if let thumb = session.thumbStore.urls[item.remotePath] {
             QuickLookCoordinator.shared.preview(url: thumb)
         }
     }
@@ -908,9 +877,158 @@ struct DeviceDetailView: View {
     }
 }
 
+struct ThumbRowImage: View {
+    @ObservedObject var thumbStore: ThumbnailStore
+    let remotePath: String
+
+    var body: some View {
+        if let nsImg = thumbStore.cachedImage(for: remotePath) {
+            Image(nsImage: nsImg)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 24, height: 24)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+        } else {
+            Image(systemName: "photo")
+                .frame(width: 24, height: 24)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct PeopleManagerSheet: View {
+    @ObservedObject var session: DeviceSession
+    let cfg: DeviceConfig
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var search = PeopleSearchBox()
+
+    private var visiblePeople: [AiPersonInfo] {
+        let q = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty { return Array(session.aiPeople.prefix(200)) }
+        return session.aiPeople.filter {
+            $0.displayName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("People (\(session.aiPeople.count))").font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+            }
+            TextField("Search people by name or #...", text: $search.query)
+                .textFieldStyle(.roundedBorder)
+            List(visiblePeople) { person in
+                HStack(spacing: 10) {
+                    Button {
+                        session.selectPerson(person.clusterId, cfg: cfg)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text(person.displayName)
+                                .font(.body.weight(person.name.isEmpty ? .regular : .semibold))
+                            Spacer()
+                            Text("\(person.photoCount) photos")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Button("Rename") {
+                        search.renaming = person
+                        search.draft = person.name
+                    }
+                    .controlSize(.small)
+                    if session.aiPeople.count > 1 {
+                        Button("Merge...") {
+                            dismiss()
+                            session.mergingPerson = person
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("Hide", role: .destructive) {
+                        session.hidePerson(clusterId: person.clusterId, cfg: cfg)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 480, minHeight: 420)
+        .alert("Rename Person", isPresented: Binding(
+            get: { search.renaming != nil },
+            set: { if !$0 { search.renaming = nil } }
+        )) {
+            TextField("Name", text: $search.draft)
+            Button("Save") {
+                if let target = search.renaming {
+                    session.renamePerson(clusterId: target.clusterId, name: search.draft, cfg: cfg)
+                    search.renaming = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                search.renaming = nil
+            }
+        } message: {
+            Text("Enter a name for this person.")
+        }
+    }
+}
+
+struct MergePersonSheet: View {
+    @ObservedObject var session: DeviceSession
+    let source: AiPersonInfo
+    let cfg: DeviceConfig
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var search = PeopleSearchBox()
+
+    private var targets: [AiPersonInfo] {
+        let q = search.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pool = session.aiPeople.filter { $0.clusterId != source.clusterId }
+        if q.isEmpty { return Array(pool.prefix(200)) }
+        return pool.filter { $0.displayName.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Merge \(source.displayName) Into").font(.headline)
+                Spacer()
+                Button("Cancel") { dismiss() }
+            }
+            TextField("Search target person...", text: $search.query)
+                .textFieldStyle(.roundedBorder)
+            List(targets) { target in
+                Button {
+                    session.mergePeople(sourceClusterId: source.clusterId, targetClusterId: target.clusterId, cfg: cfg)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(target.displayName)
+                        Spacer()
+                        Text("\(target.photoCount) photos").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 400, minHeight: 380)
+    }
+}
+
+@MainActor
+final class PeopleSearchBox: ObservableObject {
+    @Published var query: String = ""
+    @Published var renaming: AiPersonInfo?
+    @Published var draft: String = ""
+}
+
 struct PhotoTileView: View {
     let item: MediaItemInfo
-    let nsImage: NSImage?
+    @ObservedObject var thumbStore: ThumbnailStore
     let isSelected: Bool
 
     private var fileExt: String {
@@ -929,7 +1047,7 @@ struct PhotoTileView: View {
                     Rectangle()
                         .fill(.quaternary)
 
-                    if let nsImg = nsImage {
+                    if let nsImg = thumbStore.cachedImage(for: item.remotePath) {
                         Image(nsImage: nsImg)
                             .resizable()
                             .scaledToFill()

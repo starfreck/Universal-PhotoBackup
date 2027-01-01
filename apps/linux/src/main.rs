@@ -161,11 +161,22 @@ struct DeviceSession {
     ai_unindexed_dismissed: bool,
     ai_people: Vec<AiPersonDto>,
     selected_person_cluster_id: Option<i64>,
+    loading_person_cluster_id: Option<i64>,
     person_filter_paths: HashSet<String>,
+    person_paths_cache: HashMap<i64, HashSet<String>>,
     ai_search_query: String,
     ai_search_scores: HashMap<String, f32>,
     ai_search_timestamps: HashMap<String, u64>,
     ai_search_gen: u64,
+}
+
+fn person_display_name(p: &AiPersonDto) -> String {
+    let trimmed = p.name.trim();
+    if trimmed.is_empty() {
+        format!("Person #{}", p.cluster_id)
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn item_matches_filter(
@@ -289,7 +300,9 @@ impl DeviceSession {
             ai_unindexed_dismissed: false,
             ai_people: Vec::new(),
             selected_person_cluster_id: None,
+            loading_person_cluster_id: None,
             person_filter_paths: HashSet::new(),
+            person_paths_cache: HashMap::new(),
             ai_search_query: String::new(),
             ai_search_scores: HashMap::new(),
             ai_search_timestamps: HashMap::new(),
@@ -1341,11 +1354,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             people_bar.set_visible(show_people);
             if show_people {
                 people_syncing.set(true);
-                let mut labels: Vec<String> = Vec::with_capacity(sess.ai_people.len() + 1);
+                let visible_people: Vec<&AiPersonDto> = sess.ai_people.iter().take(200).collect();
+                let mut labels: Vec<String> = Vec::with_capacity(visible_people.len() + 1);
                 labels.push("All People".to_string());
                 let mut sel_idx: u32 = 0;
-                for (i, p) in sess.ai_people.iter().enumerate() {
-                    labels.push(format!("{} ({})", p.name, p.photo_count));
+                for (i, p) in visible_people.iter().enumerate() {
+                    labels.push(format!("{} ({})", person_display_name(p), p.photo_count));
                     if sess.selected_person_cluster_id == Some(p.cluster_id) {
                         sel_idx = (i + 1) as u32;
                     }
@@ -2081,20 +2095,26 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     && let Some(s) = st.sessions.get_mut(&u)
                 {
                     if sel_idx == 0 {
+                        s.loading_person_cluster_id = None;
                         s.selected_person_cluster_id = None;
                         s.person_filter_paths.clear();
                         need_refresh = true;
                     } else if let Some(person) = s.ai_people.get((sel_idx - 1) as usize).cloned() {
-                        s.selected_person_cluster_id = Some(person.cluster_id);
-                        s.person_filter_paths.clear();
-                        if let Some(w) = &mut s.worker {
-                            w.send(&WorkerCommand::AiPersonPhotos {
-                                udid: u,
-                                backup_dir: cfg.backup_dir,
-                                cluster_id: person.cluster_id,
-                            });
+                        if let Some(cached) = s.person_paths_cache.get(&person.cluster_id).cloned() {
+                            s.loading_person_cluster_id = None;
+                            s.selected_person_cluster_id = Some(person.cluster_id);
+                            s.person_filter_paths = cached;
+                            need_refresh = true;
+                        } else {
+                            s.loading_person_cluster_id = Some(person.cluster_id);
+                            if let Some(w) = &mut s.worker {
+                                w.send(&WorkerCommand::AiPersonPhotos {
+                                    udid: u,
+                                    backup_dir: cfg.backup_dir,
+                                    cluster_id: person.cluster_id,
+                                });
+                            }
                         }
-                        need_refresh = true;
                     }
                 }
             }
@@ -2157,12 +2177,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 let Some(cfg) = st.configs.get(&u) else { return; };
                 let Some(s) = st.sessions.get(&u) else { return; };
                 let Some(cid) = s.selected_person_cluster_id else { return; };
-                let cur = s.ai_people.iter().find(|p| p.cluster_id == cid).map(|p| p.name.clone()).unwrap_or_default();
+                let cur = s.ai_people.iter().find(|p| p.cluster_id == cid).map(person_display_name).unwrap_or_default();
                 let targets: Vec<(i64, String)> = s
                     .ai_people
                     .iter()
                     .filter(|p| p.cluster_id != cid)
-                    .map(|p| (p.cluster_id, format!("{} ({})", p.name, p.photo_count)))
+                    .take(200)
+                    .map(|p| (p.cluster_id, format!("{} ({})", person_display_name(p), p.photo_count)))
                     .collect();
                 (u, cfg.backup_dir.clone(), cid, cur, targets)
             };
@@ -2189,7 +2210,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     if let Some(&(target_id, _)) = targets.get(idx) {
                         let mut st = st_cb.borrow_mut();
                         if let Some(s) = st.sessions.get_mut(&udid) {
-                            s.selected_person_cluster_id = Some(target_id);
+                            s.person_paths_cache.remove(&cid);
+                            s.person_paths_cache.remove(&target_id);
+                            s.loading_person_cluster_id = Some(target_id);
                             if let Some(w) = &mut s.worker {
                                 w.send(&WorkerCommand::AiMergePeople {
                                     udid: udid.clone(),
@@ -2484,6 +2507,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 s.ai_video_total_count = *video_total_count;
                                 s.ai_people_count = *people_count;
                                 s.ai_db_bytes = *ai_db_bytes;
+                                s.person_paths_cache.clear();
                                 s.ai_indexing = *indexing;
                             }
                             continue;
@@ -2560,6 +2584,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 s.ai_index_done = *indexed + *video_indexed;
                                 s.ai_index_total = *total + *video_total;
                                 s.ai_db_bytes = *ai_db_bytes;
+                                s.person_paths_cache.clear();
                                 if let Some(dir) = bdir
                                     && let Some(w) = &mut s.worker
                                 {
@@ -2599,10 +2624,16 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             remote_paths,
                             ..
                         } => {
-                            if let Some(s) = st.sessions.get_mut(&udid)
-                                && s.selected_person_cluster_id == Some(*cluster_id)
-                            {
-                                s.person_filter_paths = remote_paths.iter().cloned().collect();
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                let set: HashSet<String> = remote_paths.iter().cloned().collect();
+                                s.person_paths_cache.insert(*cluster_id, set.clone());
+                                if s.loading_person_cluster_id == Some(*cluster_id)
+                                    || s.selected_person_cluster_id == Some(*cluster_id)
+                                {
+                                    s.loading_person_cluster_id = None;
+                                    s.selected_person_cluster_id = Some(*cluster_id);
+                                    s.person_filter_paths = set;
+                                }
                             }
                             continue;
                         }

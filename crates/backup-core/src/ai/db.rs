@@ -459,59 +459,31 @@ impl AiDatabase {
 
     /// Lists non-hidden person clusters sorted by named first, then photo count descending.
     pub fn list_people(&self, backup_dir: &Path) -> Result<Vec<PersonClusterSummary>, BackupError> {
-        let by_hash = load_hash_to_files(backup_dir)?;
+        let idx_path = backup_dir.join(META_DIR_NAME).join(INDEX_DB_NAME);
+        if !idx_path.exists() {
+            return Ok(Vec::new());
+        }
+        let _guard = AttachedIndex::attach(&self.conn, &idx_path)?;
         let mut stmt = self.conn.prepare(
-            "SELECT c.cluster_id, c.name, c.hidden, f.blake3_hex
+            "SELECT c.cluster_id, c.name, COUNT(DISTINCT f.blake3_hex) AS cnt, MIN(b.dest_name) AS cover
              FROM face_clusters c
              JOIN faces f ON f.cluster_id = c.cluster_id
+             JOIN idx_db.backed_up_files b ON b.blake3_hex = f.blake3_hex
              WHERE c.hidden = 0
-             ORDER BY c.cluster_id ASC, f.confidence DESC",
+             GROUP BY c.cluster_id
+             ORDER BY (CASE WHEN TRIM(c.name) != '' THEN 1 ELSE 0 END) DESC, cnt DESC, c.cluster_id ASC",
         )?;
-
-        struct Accum {
-            name: String,
-            hidden: bool,
-            hashes: HashSet<String>,
-            cover_dest: Option<String>,
-        }
-        let mut map: HashMap<i64, Accum> = HashMap::new();
         let mut rows = stmt.query([])?;
+        let mut list = Vec::new();
         while let Some(row) = rows.next()? {
-            let cid: i64 = row.get(0)?;
-            let name: String = row.get(1)?;
-            let hidden: i64 = row.get(2)?;
-            let hash: String = row.get(3)?;
-            if !by_hash.contains_key(&hash) {
-                continue;
-            }
-            let entry = map.entry(cid).or_insert_with(|| Accum {
-                name,
-                hidden: hidden != 0,
-                hashes: HashSet::new(),
-                cover_dest: by_hash.get(&hash).and_then(|v| v.first()).map(|p| p.1.clone()),
+            list.push(PersonClusterSummary {
+                cluster_id: row.get(0)?,
+                name: row.get(1)?,
+                photo_count: row.get::<_, i64>(2)?.max(0) as usize,
+                cover_dest_name: row.get(3)?,
+                hidden: false,
             });
-            entry.hashes.insert(hash);
         }
-
-        let mut list: Vec<PersonClusterSummary> = map
-            .into_iter()
-            .map(|(cluster_id, acc)| PersonClusterSummary {
-                cluster_id,
-                name: acc.name,
-                photo_count: acc.hashes.len(),
-                cover_dest_name: acc.cover_dest,
-                hidden: acc.hidden,
-            })
-            .collect();
-
-        list.sort_by(|a, b| {
-            let a_named = !a.name.trim().is_empty();
-            let b_named = !b.name.trim().is_empty();
-            b_named
-                .cmp(&a_named)
-                .then_with(|| b.photo_count.cmp(&a.photo_count))
-                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
-        });
         Ok(list)
     }
 
@@ -564,21 +536,40 @@ impl AiDatabase {
         backup_dir: &Path,
         cluster_id: i64,
     ) -> Result<Vec<String>, BackupError> {
-        let by_hash = load_hash_to_files(backup_dir)?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT blake3_hex FROM faces WHERE cluster_id = ?1")?;
+        let idx_path = backup_dir.join(META_DIR_NAME).join(INDEX_DB_NAME);
+        if !idx_path.exists() {
+            return Ok(Vec::new());
+        }
+        let _guard = AttachedIndex::attach(&self.conn, &idx_path)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT b.remote_path
+             FROM faces f
+             JOIN idx_db.backed_up_files b ON b.blake3_hex = f.blake3_hex
+             WHERE f.cluster_id = ?1",
+        )?;
         let mut rows = stmt.query(params![cluster_id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let hash: String = row.get(0)?;
-            if let Some(files) = by_hash.get(&hash) {
-                for (rp, _) in files {
-                    out.push(rp.clone());
-                }
-            }
+            out.push(row.get(0)?);
         }
         Ok(out)
+    }
+}
+
+struct AttachedIndex<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> AttachedIndex<'a> {
+    fn attach(conn: &'a Connection, idx_path: &Path) -> Result<Self, BackupError> {
+        conn.execute("ATTACH DATABASE ?1 AS idx_db", params![idx_path.to_string_lossy().as_ref()])?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for AttachedIndex<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.execute("DETACH DATABASE idx_db", []);
     }
 }
 

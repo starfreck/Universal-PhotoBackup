@@ -138,7 +138,9 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<string, double> _aiSearchScores = new();
     private readonly List<(long ClusterId, string Name, int PhotoCount)> _aiPeople = new();
     private long? _selectedPersonClusterId;
+    private long? _loadingPersonClusterId;
     private readonly HashSet<string> _personFilterPaths = new();
+    private readonly Dictionary<long, HashSet<string>> _personPathsCache = new();
     private bool _suppressPersonEvent;
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
@@ -809,16 +811,27 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "ai_person_photos")
         {
-            if (root.TryGetProperty("cluster_id", out var c) && c.GetInt64() == _selectedPersonClusterId
-                && root.TryGetProperty("remote_paths", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            if (root.TryGetProperty("cluster_id", out var c)
+                && root.TryGetProperty("remote_paths", out var arr)
+                && arr.ValueKind == JsonValueKind.Array)
             {
-                _personFilterPaths.Clear();
+                var cid = c.GetInt64();
+                var set = new HashSet<string>();
                 foreach (var rp in arr.EnumerateArray())
                 {
                     var s = rp.GetString();
-                    if (!string.IsNullOrEmpty(s)) _personFilterPaths.Add(s);
+                    if (!string.IsNullOrEmpty(s)) set.Add(s);
                 }
-                RefreshViews();
+                _personPathsCache[cid] = set;
+                if (cid == _loadingPersonClusterId || cid == _selectedPersonClusterId)
+                {
+                    _loadingPersonClusterId = null;
+                    _selectedPersonClusterId = cid;
+                    _personFilterPaths.Clear();
+                    foreach (var s in set) _personFilterPaths.Add(s);
+                    RefreshPeopleBar();
+                    RefreshViews();
+                }
             }
         }
         else if (type == "ai_search_results")
@@ -1347,7 +1360,9 @@ public sealed partial class MainWindow : Window
                 _aiPeopleCount = 0;
                 _aiPeople.Clear();
                 _selectedPersonClusterId = null;
+                _loadingPersonClusterId = null;
                 _personFilterPaths.Clear();
+                _personPathsCache.Clear();
                 _aiDbBytes = 0;
                 _aiSearchQuery = "";
                 _aiSearchScores.Clear();
@@ -1620,7 +1635,8 @@ public sealed partial class MainWindow : Window
         PeopleFilterCombo.Items.Clear();
         PeopleFilterCombo.Items.Add("All People");
         int selIdx = 0;
-        for (int i = 0; i < _aiPeople.Count; i++)
+        var maxCount = Math.Min(_aiPeople.Count, 200);
+        for (int i = 0; i < maxCount; i++)
         {
             var p = _aiPeople[i];
             var label = string.IsNullOrWhiteSpace(p.Name) ? $"Person #{p.ClusterId}" : p.Name;
@@ -1640,8 +1656,9 @@ public sealed partial class MainWindow : Window
     {
         if (_suppressPersonEvent || PeopleFilterCombo is null || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
         var idx = PeopleFilterCombo.SelectedIndex;
-        if (idx <= 0 || idx - 1 >= _aiPeople.Count)
+        if (idx <= 0 || idx - 1 >= Math.Min(_aiPeople.Count, 200))
         {
+            _loadingPersonClusterId = null;
             _selectedPersonClusterId = null;
             _personFilterPaths.Clear();
             RefreshPeopleBar();
@@ -1649,9 +1666,17 @@ public sealed partial class MainWindow : Window
             return;
         }
         var person = _aiPeople[idx - 1];
-        _selectedPersonClusterId = person.ClusterId;
-        _personFilterPaths.Clear();
-        RefreshPeopleBar();
+        if (_personPathsCache.TryGetValue(person.ClusterId, out var cached))
+        {
+            _loadingPersonClusterId = null;
+            _selectedPersonClusterId = person.ClusterId;
+            _personFilterPaths.Clear();
+            foreach (var s in cached) _personFilterPaths.Add(s);
+            RefreshPeopleBar();
+            RefreshViews();
+            return;
+        }
+        _loadingPersonClusterId = person.ClusterId;
         _worker?.Send(new { type = "ai_person_photos", udid = _activeUdid, backup_dir = _backupDir, cluster_id = person.ClusterId });
     }
 
@@ -1670,7 +1695,7 @@ public sealed partial class MainWindow : Window
     private async void OnMergePersonClick(object sender, RoutedEventArgs e)
     {
         if (_selectedPersonClusterId is not long srcCid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-        var others = _aiPeople.Where(p => p.ClusterId != srcCid).ToList();
+        var others = _aiPeople.Where(p => p.ClusterId != srcCid).Take(200).ToList();
         if (others.Count == 0) return;
         var combo = new ComboBox { MinWidth = 220 };
         foreach (var o in others)
@@ -1683,7 +1708,9 @@ public sealed partial class MainWindow : Window
         if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
         {
             var targetCid = others[combo.SelectedIndex].ClusterId;
-            _selectedPersonClusterId = targetCid;
+            _personPathsCache.Remove(srcCid);
+            _personPathsCache.Remove(targetCid);
+            _loadingPersonClusterId = targetCid;
             _worker?.Send(new { type = "ai_merge_people", udid = _activeUdid, backup_dir = _backupDir, source_cluster_id = srcCid, target_cluster_id = targetCid });
             _worker?.Send(new { type = "ai_person_photos", udid = _activeUdid, backup_dir = _backupDir, cluster_id = targetCid });
         }
@@ -1692,6 +1719,8 @@ public sealed partial class MainWindow : Window
     private void OnHidePersonClick(object sender, RoutedEventArgs e)
     {
         if (_selectedPersonClusterId is not long cid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        _personPathsCache.Remove(cid);
+        _loadingPersonClusterId = null;
         _selectedPersonClusterId = null;
         _personFilterPaths.Clear();
         _worker?.Send(new { type = "ai_hide_person", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, hidden = true });

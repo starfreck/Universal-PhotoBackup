@@ -275,13 +275,42 @@ final class WorkerClient {
 }
 
 @MainActor
+final class ThumbnailStore: ObservableObject {
+    @Published var urls: [String: URL] = [:]
+    private let imageCache = NSCache<NSString, NSImage>()
+
+    func cachedImage(for remotePath: String) -> NSImage? {
+        guard let url = urls[remotePath] else { return nil }
+        let key = url.path as NSString
+        if let cached = imageCache.object(forKey: key) {
+            return cached
+        }
+        guard let img = NSImage(contentsOf: url) else { return nil }
+        imageCache.setObject(img, forKey: key)
+        return img
+    }
+}
+
+@MainActor
 final class DeviceSession: ObservableObject {
     let device: ConnectedDevice
-    @Published var items: [MediaItemInfo] = []
-    @Published var thumbnails: [String: URL] = [:]
-    @Published var filter: FilterMode = .all
+    let thumbStore = ThumbnailStore()
+    @Published var items: [MediaItemInfo] = [] {
+        didSet {
+            rebuildItemCounts()
+            rebuildFilteredItems()
+        }
+    }
+    @Published private(set) var filteredItems: [MediaItemInfo] = []
+    @Published private(set) var failedCount: Int = 0
+    @Published private(set) var backedUpOnDeviceItems: [MediaItemInfo] = []
+    @Published var filter: FilterMode = .all {
+        didSet { rebuildFilteredItems() }
+    }
     @Published var viewMode: ViewMode = .grid
-    @Published var searchText: String = ""
+    @Published var searchText: String = "" {
+        didSet { rebuildFilteredItems() }
+    }
     @Published var isRunning = false
     @Published var isVerifying = false
     @Published var isImporting = false
@@ -317,7 +346,9 @@ final class DeviceSession: ObservableObject {
     @Published var aiIndexProgressTotal: Int = 0
     @Published var aiPeopleCount: Int = 0
     @Published var aiPeople: [AiPersonInfo] = []
+    @Published private(set) var quickPeople: [AiPersonInfo] = []
     @Published var selectedPersonClusterId: Int64?
+    @Published var loadingPersonClusterId: Int64?
     @Published var personFilterPaths: Set<String> = []
     @Published var aiDbBytes: UInt64 = 0
     @Published var aiIndexing: Bool = false
@@ -327,12 +358,14 @@ final class DeviceSession: ObservableObject {
     @Published var aiSearchQuery: String = ""
     @Published var renamingPerson: AiPersonInfo?
     @Published var renamePersonDraft: String = ""
+    @Published var mergingPerson: AiPersonInfo?
+    @Published var showPeopleSheet: Bool = false
+    var personPathsCache: [Int64: Set<String>] = [:]
     var onAiGlobalEvent: (([String: Any]) -> Void)?
 
     var mockSourceDir: String?
     private var worker: WorkerClient?
     private var lastConfig: DeviceConfig?
-    private let thumbnailCache = NSCache<NSString, NSImage>()
     private var inspectorLoadTask: Task<Void, Never>?
     private var inspectorLoadKey: String?
     private var requestedThumbs: Set<String> = []
@@ -419,10 +452,107 @@ final class DeviceSession: ObservableObject {
         ])
     }
 
+    func rebuildItemCounts() {
+        var failed = 0
+        var backed: [MediaItemInfo] = []
+        backed.reserveCapacity(items.count / 2)
+        for item in items {
+            if item.status == .failed { failed += 1 }
+            if item.status == .backedUp && !item.isAae {
+                backed.append(item)
+            }
+        }
+        failedCount = failed
+        backedUpOnDeviceItems = backed
+    }
+
+    func rebuildFilteredItems() {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aiEnabled = UserDefaults.standard.bool(forKey: "ai_search_enabled")
+        let useAi = aiEnabled && query.count >= 2 && aiSearchQuery == query && !aiSearchScores.isEmpty
+        let hasPersonFilter = selectedPersonClusterId != nil
+        var matches: [MediaItemInfo] = []
+        matches.reserveCapacity(hasPersonFilter ? personFilterPaths.count : items.count)
+        for item in items {
+            let matchesFilter: Bool = switch filter {
+            case .all: !item.isAae
+            case .pending: !item.isAae && item.status == .pending
+            case .backedUp: !item.isAae && item.status == .backedUp
+            case .archived: !item.isAae && item.status == .archived
+            case .failed: item.status == .failed
+            case .aae: item.isAae
+            }
+            if !matchesFilter { continue }
+            if hasPersonFilter && !personFilterPaths.contains(item.remotePath) {
+                continue
+            }
+            if !query.isEmpty {
+                let nameHit = item.fileName.localizedCaseInsensitiveContains(query)
+                let aiHit = useAi && aiSearchScores[item.remotePath] != nil
+                if !nameHit && !aiHit { continue }
+            }
+            matches.append(item)
+        }
+        if useAi {
+            matches.sort { a, b in
+                let aName = a.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
+                let bName = b.fileName.localizedCaseInsensitiveContains(query) ? 10.0 : 0.0
+                let aScore = aName + (aiSearchScores[a.remotePath] ?? 0)
+                let bScore = bName + (aiSearchScores[b.remotePath] ?? 0)
+                return aScore > bScore
+            }
+        }
+        filteredItems = matches
+    }
+
+    func rebuildQuickPeople() {
+        let maxChips = 60
+        if aiPeople.count <= maxChips {
+            quickPeople = aiPeople
+            return
+        }
+        var out: [AiPersonInfo] = []
+        out.reserveCapacity(maxChips)
+        var seen = Set<Int64>()
+        if let selId = selectedPersonClusterId,
+           let sel = aiPeople.first(where: { $0.clusterId == selId }) {
+            out.append(sel)
+            seen.insert(sel.clusterId)
+        }
+        for p in aiPeople where !p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if out.count >= maxChips { break }
+            if seen.insert(p.clusterId).inserted {
+                out.append(p)
+            }
+        }
+        for p in aiPeople where p.photoCount >= 2 || out.count < 24 {
+            if out.count >= maxChips { break }
+            if seen.insert(p.clusterId).inserted {
+                out.append(p)
+            }
+        }
+        quickPeople = out
+    }
+
     func selectPerson(_ clusterId: Int64?, cfg: DeviceConfig) {
-        selectedPersonClusterId = clusterId
-        personFilterPaths = []
-        guard let clusterId, !cfg.backupDir.isEmpty else { return }
+        guard let clusterId else {
+            loadingPersonClusterId = nil
+            selectedPersonClusterId = nil
+            personFilterPaths = []
+            rebuildFilteredItems()
+            rebuildQuickPeople()
+            return
+        }
+        if let cached = personPathsCache[clusterId] {
+            loadingPersonClusterId = nil
+            selectedPersonClusterId = clusterId
+            personFilterPaths = cached
+            rebuildFilteredItems()
+            rebuildQuickPeople()
+            return
+        }
+        guard !cfg.backupDir.isEmpty else { return }
+        loadingPersonClusterId = clusterId
         worker?.send([
             "type": "ai_person_photos",
             "udid": device.udid,
@@ -444,6 +574,8 @@ final class DeviceSession: ObservableObject {
 
     func mergePeople(sourceClusterId: Int64, targetClusterId: Int64, cfg: DeviceConfig) {
         guard !cfg.backupDir.isEmpty, sourceClusterId != targetClusterId else { return }
+        personPathsCache.removeValue(forKey: sourceClusterId)
+        personPathsCache.removeValue(forKey: targetClusterId)
         selectedPersonClusterId = targetClusterId
         worker?.send([
             "type": "ai_merge_people",
@@ -457,9 +589,12 @@ final class DeviceSession: ObservableObject {
 
     func hidePerson(clusterId: Int64, cfg: DeviceConfig) {
         guard !cfg.backupDir.isEmpty else { return }
+        personPathsCache.removeValue(forKey: clusterId)
         if selectedPersonClusterId == clusterId {
             selectedPersonClusterId = nil
+            loadingPersonClusterId = nil
             personFilterPaths = []
+            rebuildFilteredItems()
         }
         worker?.send([
             "type": "ai_hide_person",
@@ -486,10 +621,14 @@ final class DeviceSession: ObservableObject {
         aiVideoIndexedCount = 0
         aiPeopleCount = 0
         aiPeople = []
+        quickPeople = []
         selectedPersonClusterId = nil
+        loadingPersonClusterId = nil
         personFilterPaths = []
+        personPathsCache.removeAll()
         aiDbBytes = 0
         clearAiSearch()
+        rebuildFilteredItems()
     }
 
     func clearAiSearch() {
@@ -498,6 +637,7 @@ final class DeviceSession: ObservableObject {
         aiSearchQuery = ""
         aiSearchScores = [:]
         aiSearchTimestamps = [:]
+        rebuildFilteredItems()
     }
 
     func scheduleAiSearch(query: String, cfg: DeviceConfig) {
@@ -507,6 +647,7 @@ final class DeviceSession: ObservableObject {
             aiSearchQuery = ""
             aiSearchScores = [:]
             aiSearchTimestamps = [:]
+            rebuildFilteredItems()
             return
         }
         aiSearchTask = Task { [weak self] in
@@ -656,17 +797,6 @@ final class DeviceSession: ObservableObject {
         ])
     }
 
-    func cachedThumbnail(for url: URL?) -> NSImage? {
-        guard let url else { return nil }
-        let key = url.path as NSString
-        if let cached = thumbnailCache.object(forKey: key) {
-            return cached
-        }
-        guard let img = NSImage(contentsOf: url) else { return nil }
-        thumbnailCache.setObject(img, forKey: key)
-        return img
-    }
-
     func loadInspectorImage(for item: MediaItemInfo?, backupDir: String) {
         inspectorLoadTask?.cancel()
         inspectorLoadTask = nil
@@ -676,13 +806,13 @@ final class DeviceSession: ObservableObject {
             return
         }
         let previewURL = item.destName.map { URL(fileURLWithPath: backupDir).appendingPathComponent($0) }
-        let thumbURL = thumbnails[item.remotePath]
+        let thumbURL = thumbStore.urls[item.remotePath]
         let key = "\(item.remotePath)|\(previewURL?.path ?? "")|\(thumbURL?.path ?? "")"
         if inspectorLoadKey == key, inspectorImage != nil { return }
         inspectorLoadKey = key
 
         // Show cached thumbnail immediately while full-res decodes off MainActor.
-        inspectorImage = cachedThumbnail(for: thumbURL)
+        inspectorImage = thumbStore.cachedImage(for: item.remotePath)
 
         inspectorLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
             var loaded: NSImage?
@@ -704,7 +834,7 @@ final class DeviceSession: ObservableObject {
         lastConfig = cfg
         var added = false
         for item in batch {
-            if thumbnails[item.remotePath] == nil && !requestedThumbs.contains(item.remotePath) {
+            if thumbStore.urls[item.remotePath] == nil && !requestedThumbs.contains(item.remotePath) {
                 requestedThumbs.insert(item.remotePath)
                 pendingThumbBatch.append(item)
                 added = true
@@ -764,6 +894,7 @@ final class DeviceSession: ObservableObject {
                 }
                 self.items = decoded
             }
+            self.personPathsCache.removeAll()
             let total = event["total_files"] as? Int ?? 0
             let pending = event["pending_files"] as? Int ?? 0
             let backed = event["backed_up_files"] as? Int ?? 0
@@ -847,7 +978,7 @@ final class DeviceSession: ObservableObject {
         case "thumbnail_ready":
             if let rp = event["remote_path"] as? String,
                let tp = event["thumb_path"] as? String {
-                thumbnails[rp] = URL(fileURLWithPath: tp)
+                thumbStore.urls[rp] = URL(fileURLWithPath: tp)
             }
         case "backup_complete":
             let cancelled = event["cancelled"] as? Bool ?? false
@@ -992,6 +1123,7 @@ final class DeviceSession: ObservableObject {
             self.aiIndexProgressDone = self.aiIndexedCount + self.aiVideoIndexedCount
             self.aiIndexProgressTotal = self.aiTotalCount + self.aiVideoTotalCount
             self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.personPathsCache.removeAll()
         case "ai_search_results":
             let q = event["query"] as? String ?? ""
             var map: [String: Double] = [:]
@@ -1010,6 +1142,7 @@ final class DeviceSession: ObservableObject {
             self.aiSearchQuery = q
             self.aiSearchScores = map
             self.aiSearchTimestamps = tsMap
+            self.rebuildFilteredItems()
         case "ai_people_list":
             var parsed: [AiPersonInfo] = []
             if let arr = event["people"] as? [[String: Any]] {
@@ -1026,11 +1159,19 @@ final class DeviceSession: ObservableObject {
             }
             self.aiPeople = parsed
             self.aiPeopleCount = parsed.count
+            self.rebuildQuickPeople()
         case "ai_person_photos":
-            let cid = (event["cluster_id"] as? NSNumber)?.int64Value
-            if cid == self.selectedPersonClusterId,
+            if let cid = (event["cluster_id"] as? NSNumber)?.int64Value,
                let arr = event["remote_paths"] as? [String] {
-                self.personFilterPaths = Set(arr)
+                let set = Set(arr)
+                self.personPathsCache[cid] = set
+                if cid == self.loadingPersonClusterId || cid == self.selectedPersonClusterId {
+                    self.loadingPersonClusterId = nil
+                    self.selectedPersonClusterId = cid
+                    self.personFilterPaths = set
+                    self.rebuildFilteredItems()
+                    self.rebuildQuickPeople()
+                }
             }
         case "error":
             self.aiDownloading = false
@@ -1171,6 +1312,9 @@ final class AppStore: ObservableObject {
                 sess.pauseAiIndex()
                 sess.clearAiSearch()
             }
+        }
+        for sess in sessions.values {
+            sess.rebuildFilteredItems()
         }
     }
 

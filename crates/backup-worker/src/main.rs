@@ -952,7 +952,7 @@ async fn main() {
                 if !check_drive_mounted(&udid, &backup_dir) {
                     continue;
                 }
-                emit_people_list(&udid, &backup_dir);
+                tokio::task::spawn_blocking(move || emit_people_list(&udid, &backup_dir));
             }
             WorkerCommand::AiRenamePerson {
                 udid,
@@ -960,13 +960,15 @@ async fn main() {
                 cluster_id,
                 name,
             } => {
-                let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
-                if db_path.exists()
-                    && let Ok(mut db) = AiDatabase::open_path(&db_path)
-                {
-                    let _ = db.rename_person(cluster_id, &name);
-                }
-                emit_people_list(&udid, &backup_dir);
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    if db_path.exists()
+                        && let Ok(mut db) = AiDatabase::open_path(&db_path)
+                    {
+                        let _ = db.rename_person(cluster_id, &name);
+                    }
+                    emit_people_list(&udid, &backup_dir);
+                });
             }
             WorkerCommand::AiMergePeople {
                 udid,
@@ -974,14 +976,16 @@ async fn main() {
                 source_cluster_id,
                 target_cluster_id,
             } => {
-                let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
-                if db_path.exists()
-                    && let Ok(mut db) = AiDatabase::open_path(&db_path)
-                {
-                    let _ = db.merge_people(source_cluster_id, target_cluster_id);
-                }
-                emit_ai_status(&udid, Some(&backup_dir), false);
-                emit_people_list(&udid, &backup_dir);
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    if db_path.exists()
+                        && let Ok(mut db) = AiDatabase::open_path(&db_path)
+                    {
+                        let _ = db.merge_people(source_cluster_id, target_cluster_id);
+                    }
+                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_people_list(&udid, &backup_dir);
+                });
             }
             WorkerCommand::AiHidePerson {
                 udid,
@@ -989,32 +993,36 @@ async fn main() {
                 cluster_id,
                 hidden,
             } => {
-                let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
-                if db_path.exists()
-                    && let Ok(mut db) = AiDatabase::open_path(&db_path)
-                {
-                    let _ = db.hide_person(cluster_id, hidden);
-                }
-                emit_ai_status(&udid, Some(&backup_dir), false);
-                emit_people_list(&udid, &backup_dir);
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    if db_path.exists()
+                        && let Ok(mut db) = AiDatabase::open_path(&db_path)
+                    {
+                        let _ = db.hide_person(cluster_id, hidden);
+                    }
+                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_people_list(&udid, &backup_dir);
+                });
             }
             WorkerCommand::AiPersonPhotos {
                 udid,
                 backup_dir,
                 cluster_id,
             } => {
-                let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
-                let remote_paths = if db_path.exists() {
-                    AiDatabase::open_path(&db_path)
-                        .and_then(|db| db.remote_paths_for_person(&backup_dir, cluster_id))
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                emit_event(&WorkerEvent::AiPersonPhotos {
-                    udid,
-                    cluster_id,
-                    remote_paths,
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    let remote_paths = if db_path.exists() {
+                        AiDatabase::open_path(&db_path)
+                            .and_then(|db| db.remote_paths_for_person(&backup_dir, cluster_id))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    emit_event(&WorkerEvent::AiPersonPhotos {
+                        udid,
+                        cluster_id,
+                        remote_paths,
+                    });
                 });
             }
         }
