@@ -27,6 +27,18 @@ pub fn is_apple_usb_vendor(vid: u16) -> bool {
     vid == APPLE_USB_VID
 }
 
+/// Returns true if a Windows WPD PnP ID belongs to an external/internal storage drive or
+/// volume (HDD, SSD, USB flash drive, SD card reader) rather than a real USB MTP phone.
+pub fn is_non_phone_wpd_pnp(pnp_id: &str) -> bool {
+    let lower = pnp_id.to_ascii_lowercase();
+    lower.contains("wpdbusenum")
+        || lower.contains("usbstor")
+        || lower.contains("storage#volume")
+        || lower.contains("scsi#disk")
+        || lower.contains("disk&ven_")
+        || !lower.contains("usb#vid_")
+}
+
 /// Builds a stable `android:` UDID from USB/WPD serial, or falls back to a deterministic VID/PID/model hash.
 pub fn make_android_udid(
     serial: Option<&str>,
@@ -1481,7 +1493,7 @@ mod wpd {
 
             for ptr in pnp_ptrs.into_iter().take(count as usize) {
                 let pnp_id = take_pwstr_free(ptr);
-                if pnp_id.is_empty() || is_apple_pnp(&pnp_id) {
+                if pnp_id.is_empty() || is_apple_pnp(&pnp_id) || is_non_phone_wpd_pnp(&pnp_id) {
                     continue;
                 }
                 let wide_id = to_wide(&pnp_id);
@@ -1539,7 +1551,7 @@ mod wpd {
 
             for ptr in pnp_ptrs.into_iter().take(count as usize) {
                 let pnp_id = take_pwstr_free(ptr);
-                if pnp_id.is_empty() || is_apple_pnp(&pnp_id) {
+                if pnp_id.is_empty() || is_apple_pnp(&pnp_id) || is_non_phone_wpd_pnp(&pnp_id) {
                     continue;
                 }
                 let wide_id = to_wide(&pnp_id);
@@ -2445,5 +2457,22 @@ mod tests {
         assert_eq!(di.manufacturer, "Google");
         assert_eq!(di.model, "Pixel 8");
         assert_eq!(di.serial_number, "ABC123");
+    }
+
+    #[test]
+    fn filters_out_external_drives_and_volumes_from_wpd() {
+        assert!(is_non_phone_wpd_pnp(
+            r"\\?\swd#wpdbusenum#_??_usbstor#disk&ven_wd&prod_elements_2621&rev_1034#575841#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(is_non_phone_wpd_pnp(
+            r"\\?\swd#wpdbusenum#{12345678-0000-0000-0000-000000000000}#0000000000100000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(is_non_phone_wpd_pnp(r"\\?\scsi#disk&ven_samsung&prod_t7#1234"));
+        assert!(!is_non_phone_wpd_pnp(
+            r"\\?\usb#vid_18d1&pid_4ee1#abc123456#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
+        assert!(!is_non_phone_wpd_pnp(
+            r"\\?\usb#vid_04e8&pid_6860&mi_00#7&12345&0&0000#{6ac27878-a6fa-4155-ba85-f98f491d4f33}"
+        ));
     }
 }
