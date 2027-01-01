@@ -157,6 +157,12 @@ public sealed partial class MainWindow : Window
     private bool _aiPromptDismissed;
     private bool _aiFacesEnabled = true;
     private bool _aiVideosEnabled = true;
+    private string _aiPackId = "light";
+    private string? _aiDbPackId;
+    private bool _aiLightReady;
+    private bool _aiAccurateReady;
+    private ulong _aiLightBytes;
+    private ulong _aiAccurateBytes;
     private bool _aiReady;
     private ulong _aiModelsBytes;
     private bool _aiDownloading;
@@ -264,6 +270,8 @@ public sealed partial class MainWindow : Window
                 if (doc.RootElement.TryGetProperty("ai_prompt_dismissed", out var pd)) _aiPromptDismissed = pd.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_faces_enabled", out var af)) _aiFacesEnabled = af.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_videos_enabled", out var av)) _aiVideosEnabled = av.GetBoolean();
+                if (doc.RootElement.TryGetProperty("ai_pack_id", out var ap) && ap.GetString() is string pid)
+                    _aiPackId = pid == "accurate" ? "accurate" : "light";
             }
         }
         catch { }
@@ -301,7 +309,7 @@ public sealed partial class MainWindow : Window
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
-        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi, ai_enabled = _aiEnabled, ai_prompt_dismissed = _aiPromptDismissed, ai_faces_enabled = _aiFacesEnabled, ai_videos_enabled = _aiVideosEnabled })); } catch { }
+        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi, ai_enabled = _aiEnabled, ai_prompt_dismissed = _aiPromptDismissed, ai_faces_enabled = _aiFacesEnabled, ai_videos_enabled = _aiVideosEnabled, ai_pack_id = _aiPackId })); } catch { }
     }
 
     private void ApplyConfig(string udid)
@@ -790,6 +798,11 @@ public sealed partial class MainWindow : Window
         {
             _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
             _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
+            _aiDbPackId = root.TryGetProperty("db_pack_id", out var dp) ? dp.GetString() : null;
+            _aiLightReady = root.TryGetProperty("light_ready", out var lr) ? lr.GetBoolean() : _aiLightReady;
+            _aiAccurateReady = root.TryGetProperty("accurate_ready", out var ar) ? ar.GetBoolean() : _aiAccurateReady;
+            _aiLightBytes = root.TryGetProperty("light_bytes", out var lb) ? lb.GetUInt64() : _aiLightBytes;
+            _aiAccurateBytes = root.TryGetProperty("accurate_bytes", out var ab) ? ab.GetUInt64() : _aiAccurateBytes;
             _aiIndexedCount = root.TryGetProperty("indexed_count", out var ic) ? ic.GetInt32() : 0;
             _aiTotalCount = root.TryGetProperty("total_count", out var tc) ? tc.GetInt32() : 0;
             _aiVideoIndexedCount = root.TryGetProperty("video_indexed_count", out var vic) ? vic.GetInt32() : 0;
@@ -825,6 +838,8 @@ public sealed partial class MainWindow : Window
             _aiDownloadDetail = "";
             _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
             _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
+            _aiLightReady = root.TryGetProperty("light_ready", out var lr) ? lr.GetBoolean() : _aiLightReady;
+            _aiAccurateReady = root.TryGetProperty("accurate_ready", out var ar) ? ar.GetBoolean() : _aiAccurateReady;
             _aiSettingsRefreshUi?.Invoke();
             UpdateAiPromptBanner();
         }
@@ -1210,7 +1225,7 @@ public sealed partial class MainWindow : Window
                         && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
                     {
                         EnsureWorkerStarted();
-                        _worker?.Send(new { type = "ai_search", udid = _activeUdid, backup_dir = _backupDir, query = qNow, limit = 200 });
+                        _worker?.Send(new { type = "ai_search", udid = _activeUdid, backup_dir = _backupDir, query = qNow, limit = 200, pack_id = _aiPackId });
                     }
                 };
             }
@@ -1385,14 +1400,18 @@ public sealed partial class MainWindow : Window
             var monthSw = new ToggleSwitch { Header = "Organize New Backups by Month (YYYY/MM/)", IsOn = _organizeByMonth };
             var wifiSw = new ToggleSwitch { Header = "Allow Wi-Fi Sync (Experimental)", IsOn = _allowWifi };
             EnsureWorkerStarted();
-            _worker?.Send(new { type = "ai_status", udid = _activeUdid ?? "global", backup_dir = _backupDir });
+            _worker?.Send(new { type = "ai_status", udid = _activeUdid ?? "global", backup_dir = _backupDir, pack_id = _aiPackId });
             var aiSw = new ToggleSwitch { Header = "Enable On-Device AI Search & People (Opt-In)", IsOn = _aiEnabled };
+            var aiPackBox = new ComboBox { Header = "AI Model Pack", HorizontalAlignment = HorizontalAlignment.Stretch };
+            aiPackBox.Items.Add("Light / Fast (~128 MB)");
+            aiPackBox.Items.Add("Accurate (~432 MB)");
+            aiPackBox.SelectedIndex = _aiPackId == "accurate" ? 1 : 0;
             var aiFacesSw = new ToggleSwitch { Header = "Detect Faces & People", IsOn = _aiFacesEnabled };
             var aiVideosSw = new ToggleSwitch { Header = "Index Video Keyframes", IsOn = _aiVideosEnabled };
             var aiDownloadBar = new ProgressBar { Maximum = 1.0, Value = _aiDownloadProgress, Visibility = _aiDownloading ? Visibility.Visible : Visibility.Collapsed };
             var aiStatusText = new TextBlock
             {
-                Text = "100% offline semantic search, face clustering, and video keyframes (~165 MB download). Turn off or delete models anytime.",
+                Text = "100% offline semantic search, face clustering, and video keyframes. Switching packs clears existing vectors in the active folder.",
                 TextWrapping = TextWrapping.Wrap,
                 Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style
             };
@@ -1403,14 +1422,17 @@ public sealed partial class MainWindow : Window
             var aiBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
             var aiIndexBtn = new Button { Content = "Index Photos & Videos Now" };
             var aiClearIdxBtn = new Button { Content = "Remove Folder AI Index" };
+            var aiRemoveUnusedBtn = new Button { Visibility = Visibility.Collapsed };
             var aiDeleteModelsBtn = new Button { Content = "Delete AI Models & Runtime" };
             aiBtnRow.Children.Add(aiIndexBtn);
             aiBtnRow.Children.Add(aiClearIdxBtn);
+            aiBtnRow.Children.Add(aiRemoveUnusedBtn);
             aiBtnRow.Children.Add(aiDeleteModelsBtn);
 
             void RefreshAiUi()
             {
                 aiSw.IsOn = _aiEnabled;
+                aiPackBox.SelectedIndex = _aiPackId == "accurate" ? 1 : 0;
                 aiFacesSw.Visibility = _aiEnabled ? Visibility.Visible : Visibility.Collapsed;
                 aiVideosSw.Visibility = _aiEnabled ? Visibility.Visible : Visibility.Collapsed;
                 aiDownloadBar.Visibility = _aiDownloading ? Visibility.Visible : Visibility.Collapsed;
@@ -1421,11 +1443,25 @@ public sealed partial class MainWindow : Window
                 }
                 else if (_aiReady)
                 {
-                    aiStatusText.Text = $"Models ready ({_aiModelsBytes / (1024.0 * 1024.0):F1} MB). Turn off or delete models anytime.";
+                    var label = _aiPackId == "accurate" ? "Accurate" : "Light / Fast";
+                    aiStatusText.Text = $"{label} ready ({_aiModelsBytes / (1024.0 * 1024.0):F1} MB total). Turn off or delete models anytime.";
                 }
                 else
                 {
-                    aiStatusText.Text = "Models not downloaded yet (~165 MB download when enabled).";
+                    var est = _aiPackId == "accurate" ? "~432 MB" : "~128 MB";
+                    aiStatusText.Text = $"Pack not downloaded yet ({est} download when enabled).";
+                }
+                var unusedIsAcc = _aiPackId != "accurate";
+                var unusedBytes = unusedIsAcc ? _aiAccurateBytes : _aiLightBytes;
+                if (unusedBytes > 0)
+                {
+                    var unusedName = unusedIsAcc ? "Accurate" : "Light / Fast";
+                    aiRemoveUnusedBtn.Content = $"Remove {unusedName} ({unusedBytes / (1024.0 * 1024.0):F0} MB)";
+                    aiRemoveUnusedBtn.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    aiRemoveUnusedBtn.Visibility = Visibility.Collapsed;
                 }
                 var hasFolder = !string.IsNullOrEmpty(_backupDir) && _activeUdid is not null;
                 var vidInfo = _aiVideoTotalCount > 0 ? $" • {_aiVideoIndexedCount}/{_aiVideoTotalCount} videos" : "";
@@ -1441,6 +1477,61 @@ public sealed partial class MainWindow : Window
             _aiSettingsRefreshUi = RefreshAiUi;
             RefreshAiUi();
 
+            bool packUpdating = false;
+            aiPackBox.SelectionChanged += async (_, _) =>
+            {
+                if (packUpdating) return;
+                var target = aiPackBox.SelectedIndex == 1 ? "accurate" : "light";
+                if (target == _aiPackId) return;
+                var clearExisting = false;
+                if ((_aiIndexedCount > 0 || _aiDbBytes > 0) && !string.IsNullOrEmpty(_aiDbPackId) && _aiDbPackId != target)
+                {
+                    var confirm = new ContentDialog
+                    {
+                        Title = "Switch AI Model Pack?",
+                        Content = "Switching AI model pack will clear this folder's existing AI index and face clusters so vectors never mix. You can re-index right after.",
+                        PrimaryButtonText = "Clear & Switch",
+                        CloseButtonText = "Cancel",
+                        XamlRoot = Content.XamlRoot
+                    };
+                    if (await confirm.ShowAsync() != ContentDialogResult.Primary)
+                    {
+                        packUpdating = true;
+                        aiPackBox.SelectedIndex = _aiPackId == "accurate" ? 1 : 0;
+                        packUpdating = false;
+                        return;
+                    }
+                    clearExisting = true;
+                }
+                _aiPackId = target;
+                SaveConfigs();
+                EnsureWorkerStarted();
+                if (clearExisting && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
+                {
+                    _worker?.Send(new { type = "ai_clear_index", udid = _activeUdid, backup_dir = _backupDir });
+                }
+                var packReady = target == "accurate" ? _aiAccurateReady : _aiLightReady;
+                _aiReady = packReady;
+                if (_aiEnabled && !packReady)
+                {
+                    _aiDownloading = true;
+                    _aiDownloadDetail = "Starting download...";
+                    _worker?.Send(new { type = "ai_download_models", udid = _activeUdid ?? "global", backup_dir = _backupDir, pack_id = target });
+                }
+                else
+                {
+                    _worker?.Send(new { type = "ai_status", udid = _activeUdid ?? "global", backup_dir = _backupDir, pack_id = target });
+                }
+                RefreshAiUi();
+                UpdateAiPromptBanner();
+            };
+            aiRemoveUnusedBtn.Click += (_, _) =>
+            {
+                var other = _aiPackId == "accurate" ? "light" : "accurate";
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "ai_delete_models", udid = _activeUdid ?? "global", backup_dir = _backupDir, pack_id = other });
+            };
+
             aiFacesSw.Toggled += (_, _) => { _aiFacesEnabled = aiFacesSw.IsOn; SaveConfigs(); };
             aiVideosSw.Toggled += (_, _) => { _aiVideosEnabled = aiVideosSw.IsOn; SaveConfigs(); UpdateAiPromptBanner(); };
             aiSw.Toggled += (_, _) =>
@@ -1455,7 +1546,7 @@ public sealed partial class MainWindow : Window
                         _aiDownloading = true;
                         _aiDownloadDetail = "Starting download...";
                         EnsureWorkerStarted();
-                        _worker?.Send(new { type = "ai_download_models", udid = _activeUdid ?? "global", backup_dir = _backupDir });
+                        _worker?.Send(new { type = "ai_download_models", udid = _activeUdid ?? "global", backup_dir = _backupDir, pack_id = _aiPackId });
                     }
                 }
                 else
@@ -1484,7 +1575,7 @@ public sealed partial class MainWindow : Window
                 else
                 {
                     _aiIndexing = true;
-                    _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled });
+                    _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled, pack_id = _aiPackId });
                 }
                 RefreshAiUi();
                 UpdateAiPromptBanner();
@@ -1633,6 +1724,7 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(migrateBtn);
             panel.Children.Add(wifiSw);
             panel.Children.Add(aiSw);
+            panel.Children.Add(aiPackBox);
             panel.Children.Add(aiFacesSw);
             panel.Children.Add(aiVideosSw);
             panel.Children.Add(aiDownloadBar);
@@ -1791,7 +1883,7 @@ public sealed partial class MainWindow : Window
             _aiIndexing = true;
             _aiUnindexedDismissed = false;
             _aiNoticeMessage = null;
-            _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled });
+            _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled, pack_id = _aiPackId });
         }
         UpdateAiWorkBar();
     }

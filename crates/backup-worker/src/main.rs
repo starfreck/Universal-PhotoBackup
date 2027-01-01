@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use backup_core::ai::{
-    AI_DB_NAME, AiDatabase, DEFAULT_SEARCH_MIN_SCORE, FaceEngine, MODEL_ID, MobileClipEngine,
-    ai_cache_dir, ai_db_size_bytes, ai_disk_usage_bytes, cleanup_pending_deletes, delete_ai_assets,
-    delete_ai_db, ensure_ai_assets_downloaded, folder_ai_counts, index_backup_folder, is_ai_ready,
-    is_face_ai_ready,
+    AI_DB_NAME, AiDatabase, DEFAULT_SEARCH_MIN_SCORE, FaceEngine, MobileClipEngine, ModelPack,
+    ai_cache_dir, ai_db_size_bytes, ai_disk_usage_bytes, cleanup_pending_deletes,
+    delete_ai_assets, delete_ai_db, delete_pack_assets, ensure_pack_assets_downloaded,
+    folder_ai_counts_for_pack, index_backup_folder, is_pack_face_ready, is_pack_ready,
+    migrate_legacy_light_assets, pack_disk_usage_bytes,
 };
 use backup_core::android::{AndroidMediaSource, is_android_udid, list_android_devices};
 use backup_core::device::{
@@ -36,14 +37,19 @@ fn emit_event(event: &WorkerEvent) {
     }
 }
 
-fn emit_ai_status(udid: &str, backup_dir: Option<&std::path::Path>, indexing: bool) {
+fn emit_ai_status(
+    udid: &str,
+    backup_dir: Option<&std::path::Path>,
+    indexing: bool,
+    pack: ModelPack,
+) {
     let counts = backup_dir
-        .and_then(|d| folder_ai_counts(d).ok())
+        .and_then(|d| folder_ai_counts_for_pack(d, pack).ok())
         .unwrap_or_default();
     let ai_db_bytes = backup_dir.map(ai_db_size_bytes).unwrap_or(0);
     emit_event(&WorkerEvent::AiStatus {
         udid: udid.to_string(),
-        ready: is_ai_ready(),
+        ready: is_pack_ready(pack),
         models_bytes: ai_disk_usage_bytes(),
         indexed_count: counts.indexed_photos,
         total_count: counts.total_photos,
@@ -52,6 +58,12 @@ fn emit_ai_status(udid: &str, backup_dir: Option<&std::path::Path>, indexing: bo
         people_count: counts.people_count,
         ai_db_bytes,
         indexing,
+        pack_id: pack.id().to_string(),
+        db_pack_id: counts.db_pack_id,
+        light_ready: is_pack_ready(ModelPack::Light),
+        accurate_ready: is_pack_ready(ModelPack::Accurate),
+        light_bytes: pack_disk_usage_bytes(ModelPack::Light),
+        accurate_bytes: pack_disk_usage_bytes(ModelPack::Accurate),
     });
 }
 
@@ -320,6 +332,7 @@ async fn main() {
     let mut face_engine: Option<Arc<FaceEngine>> = None;
 
     cleanup_pending_deletes();
+    migrate_legacy_light_assets();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -740,20 +753,37 @@ async fn main() {
                     }),
                 }
             }
-            WorkerCommand::AiStatus { udid, backup_dir } => {
+            WorkerCommand::AiStatus {
+                udid,
+                backup_dir,
+                pack_id,
+            } => {
+                let pack = pack_id
+                    .as_deref()
+                    .map(ModelPack::from_id)
+                    .unwrap_or(ModelPack::Light);
                 let indexing = active_ai_task
                     .as_ref()
                     .map(|(_, h)| !h.is_finished())
                     .unwrap_or(false);
-                emit_ai_status(&udid, backup_dir.as_deref(), indexing);
+                emit_ai_status(&udid, backup_dir.as_deref(), indexing, pack);
             }
-            WorkerCommand::AiDownloadModels { udid, backup_dir } => {
+            WorkerCommand::AiDownloadModels {
+                udid,
+                backup_dir,
+                pack_id,
+            } => {
                 stop_ai_task(&mut active_ai_task).await;
+                let pack = pack_id
+                    .as_deref()
+                    .map(ModelPack::from_id)
+                    .unwrap_or(ModelPack::Light);
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                 let udid_ev = udid.clone();
                 let handle = tokio::spawn(async move {
                     let udid_prog = udid_ev.clone();
-                    match ensure_ai_assets_downloaded(
+                    match ensure_pack_assets_downloaded(
+                        pack,
                         move |downloaded_bytes, total_bytes, file| {
                             emit_event(&WorkerEvent::AiDownloadProgress {
                                 udid: udid_prog.clone(),
@@ -769,10 +799,13 @@ async fn main() {
                         Ok(_) => {
                             emit_event(&WorkerEvent::AiDownloadComplete {
                                 udid: udid_ev.clone(),
-                                ready: is_ai_ready(),
+                                ready: is_pack_ready(pack),
                                 models_bytes: ai_disk_usage_bytes(),
+                                pack_id: pack.id().to_string(),
+                                light_ready: is_pack_ready(ModelPack::Light),
+                                accurate_ready: is_pack_ready(ModelPack::Accurate),
                             });
-                            emit_ai_status(&udid_ev, backup_dir.as_deref(), false);
+                            emit_ai_status(&udid_ev, backup_dir.as_deref(), false, pack);
                         }
                         Err(err) => emit_event(&WorkerEvent::Error {
                             udid: udid_ev,
@@ -782,12 +815,28 @@ async fn main() {
                 });
                 active_ai_task = Some((cancel_tx, handle));
             }
-            WorkerCommand::AiDeleteModels { udid, backup_dir } => {
+            WorkerCommand::AiDeleteModels {
+                udid,
+                backup_dir,
+                pack_id,
+            } => {
                 stop_ai_task(&mut active_ai_task).await;
-                face_engine = None;
-                ai_engine = None;
-                match delete_ai_assets() {
-                    Ok(_) => emit_ai_status(&udid, backup_dir.as_deref(), false),
+                let res = if let Some(pid) = pack_id.as_deref() {
+                    let target = ModelPack::from_id(pid);
+                    if face_engine.as_ref().is_some_and(|e| e.pack() == target) {
+                        face_engine = None;
+                    }
+                    if ai_engine.as_ref().is_some_and(|e| e.pack() == target) {
+                        ai_engine = None;
+                    }
+                    delete_pack_assets(target).map(|_| target)
+                } else {
+                    face_engine = None;
+                    ai_engine = None;
+                    delete_ai_assets().map(|_| ModelPack::Light)
+                };
+                match res {
+                    Ok(pack) => emit_ai_status(&udid, backup_dir.as_deref(), false, pack),
                     Err(err) => emit_event(&WorkerEvent::Error {
                         udid,
                         message: err.to_string(),
@@ -799,24 +848,33 @@ async fn main() {
                 backup_dir,
                 index_faces,
                 index_videos,
+                pack_id,
             } => {
                 stop_ai_task(&mut active_ai_task).await;
                 if !check_drive_mounted(&udid, &backup_dir) {
                     continue;
                 }
-                if !is_ai_ready() {
+                let pack = pack_id
+                    .as_deref()
+                    .map(ModelPack::from_id)
+                    .unwrap_or(ModelPack::Light);
+                if !is_pack_ready(pack) {
                     emit_event(&WorkerEvent::Error {
                         udid,
-                        message: "On-device AI models are not downloaded yet. Enable AI in Settings first.".into(),
+                        message: format!(
+                            "AI model pack '{}' is not downloaded yet. Download it in Settings first.",
+                            pack.display_name()
+                        ),
                     });
                     continue;
                 }
-                let need_face_download = index_faces && !is_face_ai_ready();
+                let need_face_download = index_faces && !is_pack_face_ready(pack);
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
                 if need_face_download {
                     let udid_prog = udid.clone();
-                    let dl_res = ensure_ai_assets_downloaded(
+                    let dl_res = ensure_pack_assets_downloaded(
+                        pack,
                         move |downloaded_bytes, total_bytes, file| {
                             emit_event(&WorkerEvent::AiDownloadProgress {
                                 udid: udid_prog.clone(),
@@ -837,14 +895,18 @@ async fn main() {
                     }
                     emit_event(&WorkerEvent::AiDownloadComplete {
                         udid: udid.clone(),
-                        ready: is_ai_ready(),
+                        ready: is_pack_ready(pack),
                         models_bytes: ai_disk_usage_bytes(),
+                        pack_id: pack.id().to_string(),
+                        light_ready: is_pack_ready(ModelPack::Light),
+                        accurate_ready: is_pack_ready(ModelPack::Accurate),
                     });
                 }
 
-                if ai_engine.is_none() {
+                if ai_engine.as_ref().is_none_or(|e| e.pack() != pack) {
+                    ai_engine = None;
                     let cache_dir = ai_cache_dir();
-                    match tokio::task::spawn_blocking(move || MobileClipEngine::load(&cache_dir)).await {
+                    match tokio::task::spawn_blocking(move || MobileClipEngine::load_pack(&cache_dir, pack)).await {
                         Ok(Ok(engine)) => ai_engine = Some(Arc::new(engine)),
                         Ok(Err(err)) => {
                             emit_event(&WorkerEvent::Error { udid, message: err.to_string() });
@@ -856,9 +918,10 @@ async fn main() {
                         }
                     }
                 }
-                if index_faces && face_engine.is_none() && is_face_ai_ready() {
+                if index_faces && face_engine.as_ref().is_none_or(|e| e.pack() != pack) && is_pack_face_ready(pack) {
+                    face_engine = None;
                     let cache_dir = ai_cache_dir();
-                    match tokio::task::spawn_blocking(move || FaceEngine::load(&cache_dir)).await {
+                    match tokio::task::spawn_blocking(move || FaceEngine::load_pack(&cache_dir, pack)).await {
                         Ok(Ok(fe)) => face_engine = Some(Arc::new(fe)),
                         Ok(Err(err)) => {
                             emit_event(&WorkerEvent::Error { udid, message: err.to_string() });
@@ -917,8 +980,9 @@ async fn main() {
                                 failed_samples: summary.failed_samples,
                                 cancelled: summary.cancelled,
                                 ai_db_bytes: ai_db_size_bytes(&backup_dir),
+                                pack_id: pack.id().to_string(),
                             });
-                            emit_ai_status(&udid_ev, Some(&backup_dir), false);
+                            emit_ai_status(&udid_ev, Some(&backup_dir), false, pack);
                             emit_people_list(&udid_ev, &backup_dir);
                         }
                         Ok(Err(err)) => emit_event(&WorkerEvent::Error {
@@ -935,15 +999,23 @@ async fn main() {
             }
             WorkerCommand::AiPauseIndex { udid } => {
                 stop_ai_task(&mut active_ai_task).await;
+                let pack = ai_engine
+                    .as_ref()
+                    .map(|e| e.pack())
+                    .unwrap_or(ModelPack::Light);
                 face_engine = None;
                 ai_engine = None;
-                emit_ai_status(&udid, None, false);
+                emit_ai_status(&udid, None, false, pack);
             }
             WorkerCommand::AiClearIndex { udid, backup_dir } => {
                 stop_ai_task(&mut active_ai_task).await;
+                let pack = ai_engine
+                    .as_ref()
+                    .map(|e| e.pack())
+                    .unwrap_or(ModelPack::Light);
                 match delete_ai_db(&backup_dir) {
                     Ok(_) => {
-                        emit_ai_status(&udid, Some(&backup_dir), false);
+                        emit_ai_status(&udid, Some(&backup_dir), false, pack);
                         emit_people_list(&udid, &backup_dir);
                     }
                     Err(err) => emit_event(&WorkerEvent::Error {
@@ -957,9 +1029,14 @@ async fn main() {
                 backup_dir,
                 query,
                 limit,
+                pack_id,
             } => {
+                let pack = pack_id
+                    .as_deref()
+                    .map(ModelPack::from_id)
+                    .unwrap_or(ModelPack::Light);
                 let trimmed = query.trim().to_string();
-                if trimmed.is_empty() || !is_ai_ready() {
+                if trimmed.is_empty() || !is_pack_ready(pack) {
                     emit_event(&WorkerEvent::AiSearchResults {
                         udid,
                         query,
@@ -967,9 +1044,10 @@ async fn main() {
                     });
                     continue;
                 }
-                if ai_engine.is_none() {
+                if ai_engine.as_ref().is_none_or(|e| e.pack() != pack) {
+                    ai_engine = None;
                     let cache_dir = ai_cache_dir();
-                    match tokio::task::spawn_blocking(move || MobileClipEngine::load(&cache_dir)).await {
+                    match tokio::task::spawn_blocking(move || MobileClipEngine::load_pack(&cache_dir, pack)).await {
                         Ok(Ok(engine)) => ai_engine = Some(Arc::new(engine)),
                         Ok(Err(err)) => {
                             emit_event(&WorkerEvent::Error { udid, message: err.to_string() });
@@ -998,7 +1076,13 @@ async fn main() {
                     }
                     let q_vec = engine.embed_text(&q_clone)?;
                     let db = AiDatabase::open_path(&db_path)?;
-                    db.search_similar(&bdir, &q_vec, MODEL_ID, max_hits, DEFAULT_SEARCH_MIN_SCORE)
+                    let search_model = db
+                        .active_pack_id()?
+                        .as_deref()
+                        .map(ModelPack::from_id)
+                        .unwrap_or(pack)
+                        .model_id();
+                    db.search_similar(&bdir, &q_vec, search_model, max_hits, DEFAULT_SEARCH_MIN_SCORE)
                 })
                 .await;
                 match res {
@@ -1056,6 +1140,7 @@ async fn main() {
                 source_cluster_id,
                 target_cluster_id,
             } => {
+                let pack = ai_engine.as_ref().map(|e| e.pack()).unwrap_or(ModelPack::Light);
                 tokio::task::spawn_blocking(move || {
                     let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
                     if db_path.exists()
@@ -1063,7 +1148,7 @@ async fn main() {
                     {
                         let _ = db.merge_people(source_cluster_id, target_cluster_id);
                     }
-                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_ai_status(&udid, Some(&backup_dir), false, pack);
                     emit_people_list(&udid, &backup_dir);
                 });
             }
@@ -1073,6 +1158,7 @@ async fn main() {
                 cluster_id,
                 hidden,
             } => {
+                let pack = ai_engine.as_ref().map(|e| e.pack()).unwrap_or(ModelPack::Light);
                 tokio::task::spawn_blocking(move || {
                     let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
                     if db_path.exists()
@@ -1080,7 +1166,7 @@ async fn main() {
                     {
                         let _ = db.hide_person(cluster_id, hidden);
                     }
-                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_ai_status(&udid, Some(&backup_dir), false, pack);
                     emit_people_list(&udid, &backup_dir);
                 });
             }
@@ -1111,6 +1197,7 @@ async fn main() {
                 cluster_id,
                 remote_paths,
             } => {
+                let pack = ai_engine.as_ref().map(|e| e.pack()).unwrap_or(ModelPack::Light);
                 tokio::task::spawn_blocking(move || {
                     let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
                     if db_path.exists()
@@ -1126,7 +1213,7 @@ async fn main() {
                             remote_paths: updated_paths,
                         });
                     }
-                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_ai_status(&udid, Some(&backup_dir), false, pack);
                     emit_people_list(&udid, &backup_dir);
                 });
             }
@@ -1137,6 +1224,7 @@ async fn main() {
                 target_cluster_id,
                 remote_paths,
             } => {
+                let pack = ai_engine.as_ref().map(|e| e.pack()).unwrap_or(ModelPack::Light);
                 tokio::task::spawn_blocking(move || {
                     let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
                     if db_path.exists()
@@ -1165,7 +1253,7 @@ async fn main() {
                             remote_paths: dst_paths,
                         });
                     }
-                    emit_ai_status(&udid, Some(&backup_dir), false);
+                    emit_ai_status(&udid, Some(&backup_dir), false, pack);
                     emit_people_list(&udid, &backup_dir);
                 });
             }

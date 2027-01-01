@@ -560,7 +560,7 @@ struct DeviceDetailView: View {
                         }
                         .controlSize(.small)
                         Button("Index Now") {
-                            session.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled)
+                            session.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled, packId: store.aiPackId)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)

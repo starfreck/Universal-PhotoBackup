@@ -11,7 +11,9 @@ use tokenizers::{EncodeOptions, Tokenizer};
 
 use crate::BackupError;
 use crate::ai::db::l2_normalize;
-use crate::ai::models::{ort_library_path, text_model_path, tokenizer_path, vision_model_path};
+use crate::ai::models::{
+    ModelPack, ort_library_path, text_model_path_for, tokenizer_path_for, vision_model_path_for,
+};
 
 pub const CLIP_IMAGE_SIZE: u32 = 256;
 pub const CLIP_CONTEXT_LEN: usize = 77;
@@ -43,10 +45,49 @@ fn ensure_ort_env(ai_dir: &Path) -> Result<&'static ort::environment::Environmen
 }
 
 pub(crate) fn build_cpu_session(ai_dir: &Path, model_file: &Path) -> Result<Session, BackupError> {
+    build_accelerated_session(ai_dir, model_file, false)
+}
+
+/// Builds an ONNX Runtime session using CoreML (macOS) or DirectML (Windows) for fixed-shape
+/// vision/face models when `prefer_gpu` is true, falling back cleanly to CPU EP on error.
+pub(crate) fn build_accelerated_session(
+    ai_dir: &Path,
+    model_file: &Path,
+    prefer_gpu: bool,
+) -> Result<Session, BackupError> {
     let env = ensure_ort_env(ai_dir)?;
+
+    if prefer_gpu {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(builder) = Session::builder(env)
+                && let Ok(mut builder) = builder.with_execution_providers([
+                    ort::ep::CoreML::default()
+                        .with_static_input_shapes(true)
+                        .build(),
+                    ort::ep::CPU::default().build(),
+                ])
+                && let Ok(sess) = builder.commit_from_file(model_file)
+            {
+                return Ok(sess);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(builder) = Session::builder(env)
+                && let Ok(mut builder) = builder.with_execution_providers([
+                    ort::ep::DirectML::default().build(),
+                    ort::ep::CPU::default().build(),
+                ])
+                && let Ok(sess) = builder.commit_from_file(model_file)
+            {
+                return Ok(sess);
+            }
+        }
+    }
+
     let builder = Session::builder(env)
         .map_err(|e| BackupError::Device(format!("ORT SessionBuilder failed: {e}")))?;
-    // FastViT/MobileCLIP2 & ArcFace FP32 activations stay numerically identical across all OSes on CPU EP.
     let builder = builder
         .with_execution_providers([ort::ep::CPU::default().build()])
         .map_err(|e| BackupError::Device(format!("CPU EP config failed: {e}")))?;
@@ -58,27 +99,39 @@ pub(crate) fn build_cpu_session(ai_dir: &Path, model_file: &Path) -> Result<Sess
         .map_err(|e| BackupError::Device(format!("Failed loading ONNX model {}: {e}", model_file.display())))
 }
 
-/// Thread-safe loaded MobileCLIP2-S0 vision + text ONNX engine.
+/// Thread-safe loaded MobileCLIP2 vision + text ONNX engine (`light` S0 or `accurate` S2).
 ///
 /// Dropped immediately on AI Opt-Out so model RAM is freed while keeping any idle cost zero.
 pub struct MobileClipEngine {
+    pack: ModelPack,
     vision: Mutex<Session>,
     text: Mutex<Session>,
     tokenizer: Tokenizer,
 }
 
 impl MobileClipEngine {
-    pub fn load(ai_dir: &Path) -> Result<Self, BackupError> {
-        let vision = build_cpu_session(ai_dir, &vision_model_path(ai_dir))?;
-        let text = build_cpu_session(ai_dir, &text_model_path(ai_dir))?;
-        let tokenizer = tokenizers::from_file(tokenizer_path(ai_dir))
+    pub fn load(ai_root: &Path) -> Result<Self, BackupError> {
+        Self::load_pack(ai_root, ModelPack::Light)
+    }
+
+    pub fn load_pack(ai_root: &Path, pack: ModelPack) -> Result<Self, BackupError> {
+        // Vision model has fixed [1,3,256,256] shape -> safe for CoreML/DirectML GPU EP.
+        let vision = build_accelerated_session(ai_root, &vision_model_path_for(ai_root, pack), true)?;
+        // Text encoder stays on CPU EP for quantized INT8 numerical stability.
+        let text = build_cpu_session(ai_root, &text_model_path_for(ai_root, pack))?;
+        let tokenizer = tokenizers::from_file(tokenizer_path_for(ai_root, pack))
             .map_err(|e| BackupError::Device(format!("Failed loading CLIP tokenizer: {e}")))?;
 
         Ok(Self {
+            pack,
             vision: Mutex::new(vision),
             text: Mutex::new(text),
             tokenizer,
         })
+    }
+
+    pub fn pack(&self) -> ModelPack {
+        self.pack
     }
 
     pub fn embed_image(&self, img: &DynamicImage) -> Result<Vec<f32>, BackupError> {
@@ -202,10 +255,10 @@ mod tests {
         use crate::ai::models::ai_cache_dir;
 
         let dir = ai_cache_dir();
-        if !crate::ai::models::is_ai_ready_in(&dir) {
+        if !crate::ai::models::is_pack_ready_in(&dir, ModelPack::Light) {
             return;
         }
-        let engine = MobileClipEngine::load(&dir).unwrap();
+        let engine = MobileClipEngine::load_pack(&dir, ModelPack::Light).unwrap();
         {
             let v = engine.vision.lock().unwrap();
             eprintln!("VISION in={:?} out={:?}", v.inputs(), v.outputs());

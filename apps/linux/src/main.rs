@@ -367,6 +367,7 @@ impl DeviceSession {
             w.send(&WorkerCommand::AiStatus {
                 udid: udid.clone(),
                 backup_dir: Some(bdir.clone()),
+                pack_id: Some(load_ai_pack_id()),
             });
             w.send(&WorkerCommand::AiListPeople {
                 udid,
@@ -519,6 +520,12 @@ struct AppState {
     ai_enabled: bool,
     ai_faces_enabled: bool,
     ai_videos_enabled: bool,
+    ai_pack_id: String,
+    ai_db_pack_id: Option<String>,
+    ai_light_ready: bool,
+    ai_accurate_ready: bool,
+    ai_light_bytes: u64,
+    ai_accurate_bytes: u64,
     ai_prompt_dismissed: bool,
     ai_ready: bool,
     ai_models_bytes: u64,
@@ -586,6 +593,28 @@ fn load_ai_dismissed() -> bool {
 
 fn save_ai_dismissed(val: bool) {
     save_bool_pref("ai_prompt_dismissed", val);
+}
+
+fn load_ai_pack_id() -> String {
+    let p = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("uphotobackup")
+        .join("ai_pack_id");
+    match fs::read_to_string(p) {
+        Ok(s) if s.trim() == "accurate" => "accurate".to_string(),
+        _ => "light".to_string(),
+    }
+}
+
+fn save_ai_pack_id(val: &str) {
+    let p = dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("uphotobackup")
+        .join("ai_pack_id");
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(p, if val == "accurate" { "accurate" } else { "light" });
 }
 
 fn worker_binary() -> PathBuf {
@@ -737,6 +766,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         ai_enabled: load_ai_enabled(),
         ai_faces_enabled: load_bool_pref("ai_faces_enabled", true),
         ai_videos_enabled: load_bool_pref("ai_videos_enabled", true),
+        ai_pack_id: load_ai_pack_id(),
+        ai_db_pack_id: None,
+        ai_light_ready: false,
+        ai_accurate_ready: false,
+        ai_light_bytes: 0,
+        ai_accurate_bytes: 0,
         ai_prompt_dismissed: load_ai_dismissed(),
         ai_ready: false,
         ai_models_bytes: 0,
@@ -2082,6 +2117,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     let Some(cfg) = st.configs.get(&udid).cloned() else {
                         return;
                     };
+                    let pid = st.ai_pack_id.clone();
                     if let Some(s) = st.sessions.get_mut(&udid)
                         && s.ai_search_gen == search_gen
                     {
@@ -2093,6 +2129,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                     backup_dir: cfg.backup_dir,
                                     query: q,
                                     limit: Some(200),
+                                    pack_id: Some(pid),
                                 });
                             }
                         }
@@ -2132,7 +2169,12 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 if !st.ai_ready {
                     st.ai_downloading = true;
                     st.ai_download_detail = "Starting download...".into();
-                    st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDownloadModels { udid, backup_dir });
+                    let pid = st.ai_pack_id.clone();
+                    st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiDownloadModels {
+                        udid,
+                        backup_dir,
+                        pack_id: Some(pid),
+                    });
                 }
             }
             ref_ap();
@@ -2277,6 +2319,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     let mut st = st.borrow_mut();
                     let faces = st.ai_faces_enabled;
                     let videos = st.ai_videos_enabled;
+                    let pid = st.ai_pack_id.clone();
                     if let Some(u) = st.selected_udid.clone()
                         && let Some(cfg) = st.configs.get(&u).cloned()
                         && !cfg.backup_dir.as_os_str().is_empty()
@@ -2291,6 +2334,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 backup_dir: cfg.backup_dir,
                                 index_faces: faces,
                                 index_videos: videos,
+                                pack_id: Some(pid),
                             });
                         }
                     }
@@ -2981,10 +3025,20 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             people_count,
                             ai_db_bytes,
                             indexing,
+                            db_pack_id,
+                            light_ready,
+                            accurate_ready,
+                            light_bytes,
+                            accurate_bytes,
                             ..
                         } => {
                             st.ai_ready = *ready;
                             st.ai_models_bytes = *models_bytes;
+                            st.ai_db_pack_id = db_pack_id.clone();
+                            st.ai_light_ready = *light_ready;
+                            st.ai_accurate_ready = *accurate_ready;
+                            st.ai_light_bytes = *light_bytes;
+                            st.ai_accurate_bytes = *accurate_bytes;
                             st.ai_downloading = false;
                             st.ai_download_fraction = 0.0;
                             if let Some(s) = st.sessions.get_mut(&udid) {
@@ -3019,6 +3073,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         WorkerEvent::AiDownloadComplete {
                             ready,
                             models_bytes,
+                            light_ready,
+                            accurate_ready,
                             ..
                         } => {
                             st.ai_downloading = false;
@@ -3026,6 +3082,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             st.ai_download_detail.clear();
                             st.ai_ready = *ready;
                             st.ai_models_bytes = *models_bytes;
+                            st.ai_light_ready = *light_ready;
+                            st.ai_accurate_ready = *accurate_ready;
+                            let pid = st.ai_pack_id.clone();
                             let bdir = st.configs.get(&udid).map(|c| c.backup_dir.clone());
                             if let Some(s) = st.sessions.get_mut(&udid)
                                 && let Some(w) = &mut s.worker
@@ -3033,6 +3092,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 w.send(&WorkerCommand::AiStatus {
                                     udid: udid.clone(),
                                     backup_dir: bdir.clone(),
+                                    pack_id: Some(pid),
                                 });
                                 if let Some(dir) = bdir {
                                     w.send(&WorkerCommand::AiListPeople {
@@ -3951,6 +4011,18 @@ fn open_settings_dialog(
         .css_classes(["destructive-action"])
         .valign(gtk4::Align::Center)
         .build();
+    let ai_pack_list = gtk4::StringList::new(&["Light / Fast (~128 MB)", "Accurate (~432 MB)"]);
+    let ai_pack_row = adw::ComboRow::builder()
+        .title("AI Model Pack")
+        .model(&ai_pack_list)
+        .selected(if state.borrow().ai_pack_id == "accurate" { 1 } else { 0 })
+        .build();
+    let ai_unused_pack_btn = gtk4::Button::builder()
+        .label("Remove Unused Pack")
+        .valign(gtk4::Align::Center)
+        .visible(false)
+        .build();
+    ai_models_row.add_suffix(&ai_unused_pack_btn);
     ai_models_row.add_suffix(&ai_delete_models_btn);
 
     let ai_folder_row = adw::ActionRow::builder()
@@ -3970,7 +4042,133 @@ fn open_settings_dialog(
     ai_folder_row.add_suffix(&ai_index_btn);
     ai_folder_row.add_suffix(&ai_clear_btn);
 
-    state.borrow_mut().send_ai_cmd(|udid, backup_dir| WorkerCommand::AiStatus { udid, backup_dir });
+    let init_pack = state.borrow().ai_pack_id.clone();
+    state.borrow_mut().send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiStatus {
+        udid,
+        backup_dir,
+        pack_id: Some(init_pack),
+    });
+
+    {
+        let st_pk = Rc::clone(&state);
+        let ref_pk = Rc::clone(&refresh_ui);
+        let dlg_ref = dialog.clone();
+        let pack_guard = Rc::new(std::cell::Cell::new(false));
+        ai_pack_row.connect_selected_notify(move |row| {
+            if pack_guard.get() {
+                return;
+            }
+            let target = if row.selected() == 1 { "accurate" } else { "light" };
+            let (curr, need_confirm) = {
+                let st = st_pk.borrow();
+                let need = st.selected_udid.as_ref().and_then(|u| st.sessions.get(u)).is_some_and(|s| {
+                    (s.ai_indexed_count > 0 || s.ai_db_bytes > 0)
+                        && st.ai_db_pack_id.as_deref().is_some_and(|p| p != target)
+                });
+                (st.ai_pack_id.clone(), need)
+            };
+            if target == curr {
+                return;
+            }
+            if need_confirm {
+                let alert = adw::AlertDialog::builder()
+                    .heading("Switch AI Model Pack?")
+                    .body("Switching AI model pack will clear this folder's existing AI index and face clusters so vectors never mix. You can re-index right after.")
+                    .default_response("cancel")
+                    .close_response("cancel")
+                    .build();
+                alert.add_response("cancel", "Cancel");
+                alert.add_response("switch", "Clear & Switch");
+                alert.set_response_appearance("switch", adw::ResponseAppearance::Destructive);
+                let st_c = Rc::clone(&st_pk);
+                let ref_c = Rc::clone(&ref_pk);
+                let row_c = row.clone();
+                let guard_c = Rc::clone(&pack_guard);
+                let curr_c = curr.clone();
+                let target_s = target.to_string();
+                alert.connect_response(None, move |_, resp| {
+                    if resp == "switch" {
+                        let mut st = st_c.borrow_mut();
+                        st.ai_pack_id = target_s.clone();
+                        save_ai_pack_id(&target_s);
+                        if let Some(u) = st.selected_udid.clone()
+                            && let Some(cfg) = st.configs.get(&u).cloned()
+                            && !cfg.backup_dir.as_os_str().is_empty()
+                            && let Some(s) = st.sessions.get_mut(&u)
+                            && let Some(w) = &mut s.worker
+                        {
+                            w.send(&WorkerCommand::AiClearIndex {
+                                udid: u,
+                                backup_dir: cfg.backup_dir,
+                            });
+                        }
+                        let ready = if target_s == "accurate" { st.ai_accurate_ready } else { st.ai_light_ready };
+                        st.ai_ready = ready;
+                        let pid = target_s.clone();
+                        if st.ai_enabled && !ready {
+                            st.ai_downloading = true;
+                            st.ai_download_detail = "Starting download...".into();
+                            st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiDownloadModels {
+                                udid,
+                                backup_dir,
+                                pack_id: Some(pid),
+                            });
+                        } else {
+                            st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiStatus {
+                                udid,
+                                backup_dir,
+                                pack_id: Some(pid),
+                            });
+                        }
+                        drop(st);
+                        ref_c();
+                    } else {
+                        guard_c.set(true);
+                        row_c.set_selected(if curr_c == "accurate" { 1 } else { 0 });
+                        guard_c.set(false);
+                    }
+                });
+                alert.present(Some(&dlg_ref));
+                return;
+            }
+            {
+                let mut st = st_pk.borrow_mut();
+                st.ai_pack_id = target.to_string();
+                save_ai_pack_id(target);
+                let ready = if target == "accurate" { st.ai_accurate_ready } else { st.ai_light_ready };
+                st.ai_ready = ready;
+                let pid = target.to_string();
+                if st.ai_enabled && !ready {
+                    st.ai_downloading = true;
+                    st.ai_download_detail = "Starting download...".into();
+                    st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiDownloadModels {
+                        udid,
+                        backup_dir,
+                        pack_id: Some(pid),
+                    });
+                } else {
+                    st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiStatus {
+                        udid,
+                        backup_dir,
+                        pack_id: Some(pid),
+                    });
+                }
+            }
+            ref_pk();
+        });
+    }
+    {
+        let st_un = Rc::clone(&state);
+        ai_unused_pack_btn.connect_clicked(move |_| {
+            let mut st = st_un.borrow_mut();
+            let other = if st.ai_pack_id == "accurate" { "light" } else { "accurate" }.to_string();
+            st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiDeleteModels {
+                udid,
+                backup_dir,
+                pack_id: Some(other),
+            });
+        });
+    }
 
     {
         let st_ai = Rc::clone(&state);
@@ -3987,7 +4185,12 @@ fn open_settings_dialog(
                     if !st.ai_ready {
                         st.ai_downloading = true;
                         st.ai_download_detail = "Starting download...".into();
-                        st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDownloadModels { udid, backup_dir });
+                        let pid = st.ai_pack_id.clone();
+                        st.send_ai_cmd(move |udid, backup_dir| WorkerCommand::AiDownloadModels {
+                            udid,
+                            backup_dir,
+                            pack_id: Some(pid),
+                        });
                     }
                 } else {
                     for (u, s) in st.sessions.iter_mut() {
@@ -4054,7 +4257,11 @@ fn open_settings_dialog(
                     s.selected_person_cluster_id = None;
                     s.person_filter_paths.clear();
                 }
-                st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDeleteModels { udid, backup_dir });
+                st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDeleteModels {
+                    udid,
+                    backup_dir,
+                    pack_id: None,
+                });
             }
             sw_ref.set_active(false);
             ref_del();
@@ -4071,6 +4278,7 @@ fn open_settings_dialog(
             if cfg.backup_dir.as_os_str().is_empty() {
                 return;
             }
+            let pid = st.ai_pack_id.clone();
             if let Some(s) = st.sessions.get_mut(&u) {
                 if s.ai_indexing {
                     s.ai_indexing = false;
@@ -4085,6 +4293,7 @@ fn open_settings_dialog(
                             backup_dir: cfg.backup_dir,
                             index_faces: faces,
                             index_videos: videos,
+                            pack_id: Some(pid),
                         });
                     }
                 }
@@ -4125,6 +4334,7 @@ fn open_settings_dialog(
     }
 
     ai_group.add(&sw_ai);
+    ai_group.add(&ai_pack_row);
     ai_group.add(&sw_ai_faces);
     ai_group.add(&sw_ai_videos);
     ai_group.add(&ai_models_row);
@@ -4142,6 +4352,7 @@ fn open_settings_dialog(
         let m_row = ai_models_row.clone();
         let dl_prog = ai_dl_progress.clone();
         let f_row = ai_folder_row.clone();
+        let unused_btn = ai_unused_pack_btn.clone();
         let del_btn = ai_delete_models_btn.clone();
         let idx_btn = ai_index_btn.clone();
         let clr_btn = ai_clear_btn.clone();
@@ -4159,10 +4370,21 @@ fn open_settings_dialog(
             } else {
                 dl_prog.set_visible(false);
                 if st.ai_ready {
-                    m_row.set_subtitle(&format!("Downloaded ({mb:.1} MB)"));
+                    let label = if st.ai_pack_id == "accurate" { "Accurate" } else { "Light / Fast" };
+                    m_row.set_subtitle(&format!("{label} ready ({mb:.1} MB total)"));
                 } else {
                     m_row.set_subtitle("Not downloaded");
                 }
+            }
+            let unused_is_acc = st.ai_pack_id != "accurate";
+            let unused_bytes = if unused_is_acc { st.ai_accurate_bytes } else { st.ai_light_bytes };
+            if unused_bytes > 0 {
+                let u_mb = unused_bytes as f64 / (1024.0 * 1024.0);
+                let u_name = if unused_is_acc { "Accurate" } else { "Light / Fast" };
+                unused_btn.set_label(&format!("Remove {u_name} ({u_mb:.0} MB)"));
+                unused_btn.set_visible(true);
+            } else {
+                unused_btn.set_visible(false);
             }
             del_btn.set_sensitive(st.ai_ready || st.ai_models_bytes > 0);
 

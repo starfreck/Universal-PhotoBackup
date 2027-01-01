@@ -13,7 +13,7 @@ use crate::index::BackupIndex;
 use crate::lock::{INDEX_DB_NAME, META_DIR_NAME};
 
 pub const AI_DB_NAME: &str = "ai.db";
-pub const AI_SCHEMA_VERSION: u32 = 3;
+pub const AI_SCHEMA_VERSION: u32 = 4;
 const FACE_CLUSTER_COSINE_THRESHOLD: f32 = 0.42;
 
 /// One semantic search result matched against `.uphotobackup/index.db`.
@@ -125,10 +125,127 @@ impl AiDatabase {
                 );",
             )?;
         }
+        if version < 4 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ai_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );",
+            )?;
+        }
         if version < AI_SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {AI_SCHEMA_VERSION};"))?;
         }
         Ok(Self { conn })
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, BackupError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM ai_meta WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), BackupError> {
+        self.conn.execute(
+            "INSERT INTO ai_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the active pack id stored in `ai.db`, inferring legacy `light` if pre-v4 embeddings exist.
+    pub fn active_pack_id(&self) -> Result<Option<String>, BackupError> {
+        if let Some(p) = self.get_meta("pack_id")? {
+            return Ok(Some(p));
+        }
+        let existing_model: Option<String> = self
+            .conn
+            .prepare("SELECT model_id FROM image_embeddings LIMIT 1")?
+            .query_row([], |r| r.get(0))
+            .ok();
+        Ok(existing_model.map(|m| {
+            if m.contains("s2") {
+                "accurate".to_string()
+            } else {
+                "light".to_string()
+            }
+        }))
+    }
+
+    pub fn set_active_pack_id(&mut self, pack_id: &str) -> Result<(), BackupError> {
+        self.set_meta("pack_id", pack_id)
+    }
+
+    /// Conservative centroid merge pass to collapse obvious duplicate person clusters.
+    pub fn merge_similar_clusters(&mut self, cosine_threshold: f32) -> Result<usize, BackupError> {
+        let mut centroids: Vec<(i64, Vec<f32>, usize)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.cluster_id, f.vector FROM faces f
+                 JOIN face_clusters c ON f.cluster_id = c.cluster_id
+                 WHERE c.hidden = 0 AND f.cluster_id IS NOT NULL",
+            )?;
+            let mut sums: HashMap<i64, (Vec<f32>, usize)> = HashMap::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cid: i64 = row.get(0)?;
+                let blob: Vec<u8> = row.get(1)?;
+                let mut vec = Vec::new();
+                if blob.len() % 4 == 0 && !blob.is_empty() {
+                    let dim = blob.len() / 4;
+                    if le_bytes_into_f32(&blob, dim, &mut vec) {
+                        let entry = sums.entry(cid).or_insert_with(|| (vec![0.0f32; dim], 0));
+                        if entry.0.len() == dim {
+                            for (a, b) in entry.0.iter_mut().zip(vec.iter()) {
+                                *a += *b;
+                            }
+                            entry.1 += 1;
+                        }
+                    }
+                }
+            }
+            let mut out: Vec<(i64, Vec<f32>, usize)> = sums
+                .into_iter()
+                .map(|(cid, (mut sum, cnt))| {
+                    l2_normalize(&mut sum);
+                    (cid, sum, cnt)
+                })
+                .collect();
+            out.sort_by(|a, b| b.2.cmp(&a.2));
+            out
+        };
+
+        let mut merged_count = 0usize;
+        let mut retired: HashSet<i64> = HashSet::new();
+        for i in 0..centroids.len() {
+            if retired.contains(&centroids[i].0) {
+                continue;
+            }
+            for j in (i + 1)..centroids.len() {
+                if retired.contains(&centroids[j].0) {
+                    continue;
+                }
+                if centroids[i].1.len() != centroids[j].1.len() {
+                    continue;
+                }
+                let sim = dot_product(&centroids[i].1, &centroids[j].1);
+                if sim >= cosine_threshold {
+                    let target_id = centroids[i].0;
+                    let source_id = centroids[j].0;
+                    let _ = self.merge_people(source_id, target_id);
+                    retired.insert(source_id);
+                    merged_count += 1;
+                }
+            }
+        }
+        let _ = &mut centroids;
+        Ok(merged_count)
     }
 
     pub fn indexed_hashes(&self, model_id: &str) -> Result<HashSet<String>, BackupError> {

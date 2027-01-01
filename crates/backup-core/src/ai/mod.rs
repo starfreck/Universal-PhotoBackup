@@ -15,8 +15,10 @@ pub use db::{
 };
 pub use faces::FaceEngine;
 pub use models::{
-    MODEL_ID, ai_cache_dir, ai_disk_usage_bytes, cleanup_pending_deletes, delete_ai_assets,
-    ensure_ai_assets_downloaded, is_ai_ready, is_face_ai_ready,
+    MODEL_ID, ModelPack, ai_cache_dir, ai_disk_usage_bytes, cleanup_pending_deletes,
+    delete_ai_assets, delete_pack_assets, ensure_pack_assets_downloaded, is_ai_ready,
+    is_face_ai_ready, is_pack_face_ready, is_pack_ready, migrate_legacy_light_assets,
+    pack_disk_usage_bytes,
 };
 pub use video::extract_video_keyframes;
 
@@ -44,17 +46,25 @@ pub fn is_indexable_video_ext(path_or_name: &str) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v")
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FolderAiCounts {
     pub indexed_photos: usize,
     pub total_photos: usize,
     pub indexed_videos: usize,
     pub total_videos: usize,
     pub people_count: usize,
+    pub db_pack_id: Option<String>,
 }
 
 /// Counts unique indexable photos, videos, already-indexed items, and discovered people in `backup_dir`.
 pub fn folder_ai_counts(backup_dir: &Path) -> Result<FolderAiCounts, BackupError> {
+    folder_ai_counts_for_pack(backup_dir, ModelPack::Light)
+}
+
+pub fn folder_ai_counts_for_pack(
+    backup_dir: &Path,
+    pack: ModelPack,
+) -> Result<FolderAiCounts, BackupError> {
     let meta_dir = backup_dir.join(META_DIR_NAME);
     if !meta_dir.join(INDEX_DB_NAME).exists() {
         return Ok(FolderAiCounts::default());
@@ -82,18 +92,26 @@ pub fn folder_ai_counts(backup_dir: &Path) -> Result<FolderAiCounts, BackupError
             indexed_videos: 0,
             total_videos,
             people_count: 0,
+            db_pack_id: None,
         });
     }
     let db = AiDatabase::open_path(&ai_db_path)?;
+    let db_pack_id = db.active_pack_id()?;
+    let count_model = db_pack_id
+        .as_deref()
+        .map(ModelPack::from_id)
+        .unwrap_or(pack)
+        .model_id();
     let skipped = db.skipped_hashes().unwrap_or_default();
     let eff_photos = total_photos.saturating_sub(photo_hashes.intersection(&skipped).count());
     let eff_videos = total_videos.saturating_sub(video_hashes.intersection(&skipped).count());
     Ok(FolderAiCounts {
-        indexed_photos: db.count_embeddings(MODEL_ID)?.min(eff_photos),
+        indexed_photos: db.count_embeddings(count_model)?.min(eff_photos),
         total_photos: eff_photos,
-        indexed_videos: db.count_video_embeddings(MODEL_ID)?.min(eff_videos),
+        indexed_videos: db.count_video_embeddings(count_model)?.min(eff_videos),
         total_videos: eff_videos,
         people_count: db.count_visible_people()?,
+        db_pack_id,
     })
 }
 
@@ -141,7 +159,19 @@ where
     let existing_files = crate::sync::collect_existing_rel_paths(backup_dir);
     let mut ai_db = AiDatabase::open_for_backup(backup_dir)?;
 
-    let already_clip = ai_db.indexed_hashes(MODEL_ID)?;
+    let pack = clip_engine.pack();
+    let model_id = pack.model_id();
+    if let Some(existing_pack) = ai_db.active_pack_id()?
+        && existing_pack != pack.id()
+    {
+        return Err(BackupError::Device(format!(
+            "Folder AI index uses pack '{existing_pack}'. Clear and re-index before switching to '{}'.",
+            pack.id()
+        )));
+    }
+    ai_db.set_active_pack_id(pack.id())?;
+
+    let already_clip = ai_db.indexed_hashes(model_id)?;
     let already_skipped = ai_db.skipped_hashes()?;
     let already_faces = if face_engine.is_some() {
         ai_db.scanned_face_hashes()?
@@ -149,7 +179,7 @@ where
         HashSet::new()
     };
     let already_videos = if index_videos {
-        ai_db.indexed_video_hashes(MODEL_ID)?
+        ai_db.indexed_video_hashes(model_id)?
     } else {
         HashSet::new()
     };
@@ -270,7 +300,7 @@ where
                         Ok(vec) => {
                             pending_clip_batch.push((job.hash.clone(), vec));
                             if pending_clip_batch.len() >= 8 {
-                                let _ = ai_db.upsert_batch(MODEL_ID, &pending_clip_batch);
+                                let _ = ai_db.upsert_batch(model_id, &pending_clip_batch);
                                 pending_clip_batch.clear();
                             }
                         }
@@ -299,7 +329,7 @@ where
     }
 
     if !pending_clip_batch.is_empty() {
-        ai_db.upsert_batch(MODEL_ID, &pending_clip_batch)?;
+        ai_db.upsert_batch(model_id, &pending_clip_batch)?;
     }
 
     if !cancelled && index_videos && !video_jobs.is_empty() {
@@ -334,7 +364,7 @@ where
                 }
             }
             if !embs.is_empty() {
-                ai_db.upsert_video_frames(MODEL_ID, &hash, &embs)?;
+                ai_db.upsert_video_frames(model_id, &hash, &embs)?;
             }
             done_units += 1;
             on_progress(done_units, total_units);
@@ -352,13 +382,17 @@ where
         }
     }
 
+    if !cancelled && face_engine.is_some() {
+        let _ = ai_db.merge_similar_clusters(0.62);
+    }
+
     if *cancel.borrow() {
         cancelled = true;
     }
     on_progress(done_units, total_units);
 
-    let indexed_photos = ai_db.count_embeddings(MODEL_ID)?.min(total_photos);
-    let indexed_videos = ai_db.count_video_embeddings(MODEL_ID)?.min(total_videos);
+    let indexed_photos = ai_db.count_embeddings(model_id)?.min(total_photos);
+    let indexed_videos = ai_db.count_video_embeddings(model_id)?.min(total_videos);
     let people_count = ai_db.count_visible_people()?;
 
     Ok(AiIndexSummary {

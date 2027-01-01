@@ -414,9 +414,14 @@ final class DeviceSession: ObservableObject {
     @Published var importAlertTitle: String?
     @Published var importAlertMessage: String?
 
-    // Local On-Device AI (Opt-In semantic search via MobileCLIP2-S0)
+    // Local On-Device AI (Opt-In semantic search via selectable model packs)
     @Published var aiReady: Bool = false
     @Published var aiModelsBytes: UInt64 = 0
+    @Published var aiDbPackId: String?
+    @Published var aiLightReady: Bool = false
+    @Published var aiAccurateReady: Bool = false
+    @Published var aiLightBytes: UInt64 = 0
+    @Published var aiAccurateBytes: UInt64 = 0
     @Published var aiDownloading: Bool = false
     @Published var aiDownloadProgress: Double = 0
     @Published var aiDownloadDetail: String = ""
@@ -495,9 +500,10 @@ final class DeviceSession: ObservableObject {
         refreshAiStatus(cfg: cfg)
     }
 
-    func refreshAiStatus(cfg: DeviceConfig) {
+    func refreshAiStatus(cfg: DeviceConfig, packId: String? = nil) {
         lastConfig = cfg
-        var cmd: [String: Any] = ["type": "ai_status", "udid": device.udid]
+        let effPack = packId ?? UserDefaults.standard.string(forKey: "ai_pack_id") ?? "light"
+        var cmd: [String: Any] = ["type": "ai_status", "udid": device.udid, "pack_id": effPack]
         if !cfg.backupDir.isEmpty {
             cmd["backup_dir"] = cfg.backupDir
             worker?.send(["type": "ai_list_people", "udid": device.udid, "backup_dir": cfg.backupDir])
@@ -505,28 +511,37 @@ final class DeviceSession: ObservableObject {
         worker?.send(cmd)
     }
 
-    func downloadAiModels(cfg: DeviceConfig?) {
+    func downloadAiModels(cfg: DeviceConfig?, packId: String? = nil) {
+        let effPack = packId ?? UserDefaults.standard.string(forKey: "ai_pack_id") ?? "light"
         aiDownloading = true
         aiDownloadProgress = 0
         aiDownloadDetail = "Starting download..."
-        var cmd: [String: Any] = ["type": "ai_download_models", "udid": device.udid]
+        var cmd: [String: Any] = ["type": "ai_download_models", "udid": device.udid, "pack_id": effPack]
         if let dir = cfg?.backupDir, !dir.isEmpty { cmd["backup_dir"] = dir }
         worker?.send(cmd)
     }
 
-    func deleteAiModels(cfg: DeviceConfig?) {
+    func deleteAiModels(cfg: DeviceConfig?, packId: String? = nil) {
         var cmd: [String: Any] = ["type": "ai_delete_models", "udid": device.udid]
         if let dir = cfg?.backupDir, !dir.isEmpty { cmd["backup_dir"] = dir }
+        if let packId { cmd["pack_id"] = packId }
         worker?.send(cmd)
-        aiReady = false
-        aiModelsBytes = 0
-        aiIndexing = false
-        aiDownloading = false
-        clearAiSearch()
+        if packId == nil {
+            aiReady = false
+            aiModelsBytes = 0
+            aiLightReady = false
+            aiAccurateReady = false
+            aiLightBytes = 0
+            aiAccurateBytes = 0
+            aiIndexing = false
+            aiDownloading = false
+            clearAiSearch()
+        }
     }
 
-    func startAiIndex(cfg: DeviceConfig, indexFaces: Bool = true, indexVideos: Bool = true) {
+    func startAiIndex(cfg: DeviceConfig, indexFaces: Bool = true, indexVideos: Bool = true, packId: String? = nil) {
         guard !cfg.backupDir.isEmpty else { return }
+        let effPack = packId ?? UserDefaults.standard.string(forKey: "ai_pack_id") ?? "light"
         lastConfig = cfg
         aiIndexing = true
         aiUnindexedDismissed = false
@@ -539,6 +554,7 @@ final class DeviceSession: ObservableObject {
             "backup_dir": cfg.backupDir,
             "index_faces": indexFaces,
             "index_videos": indexVideos,
+            "pack_id": effPack,
         ])
     }
 
@@ -905,12 +921,14 @@ final class DeviceSession: ObservableObject {
         aiSearchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled, let self else { return }
+            let effPack = UserDefaults.standard.string(forKey: "ai_pack_id") ?? "light"
             self.worker?.send([
                 "type": "ai_search",
                 "udid": self.device.udid,
                 "backup_dir": cfg.backupDir,
                 "query": trimmed,
                 "limit": 200,
+                "pack_id": effPack,
             ])
         }
     }
@@ -1428,6 +1446,11 @@ final class DeviceSession: ObservableObject {
         case "ai_status":
             self.aiReady = event["ready"] as? Bool ?? false
             self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.aiDbPackId = event["db_pack_id"] as? String
+            self.aiLightReady = event["light_ready"] as? Bool ?? false
+            self.aiAccurateReady = event["accurate_ready"] as? Bool ?? false
+            self.aiLightBytes = (event["light_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.aiAccurateBytes = (event["accurate_bytes"] as? NSNumber)?.uint64Value ?? 0
             self.aiIndexedCount = event["indexed_count"] as? Int ?? 0
             self.aiTotalCount = event["total_count"] as? Int ?? 0
             self.aiVideoIndexedCount = event["video_indexed_count"] as? Int ?? 0
@@ -1453,6 +1476,8 @@ final class DeviceSession: ObservableObject {
             self.aiDownloadDetail = ""
             self.aiReady = event["ready"] as? Bool ?? false
             self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            self.aiLightReady = event["light_ready"] as? Bool ?? self.aiLightReady
+            self.aiAccurateReady = event["accurate_ready"] as? Bool ?? self.aiAccurateReady
             onAiGlobalEvent?(event)
         case "ai_index_progress":
             self.aiIndexing = true
@@ -1605,6 +1630,16 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(aiVideosEnabled, forKey: "ai_videos_enabled")
         }
     }
+    @Published var aiPackId: String = UserDefaults.standard.string(forKey: "ai_pack_id") ?? "light" {
+        didSet {
+            UserDefaults.standard.set(aiPackId, forKey: "ai_pack_id")
+        }
+    }
+    @Published var aiLightReady: Bool = false
+    @Published var aiAccurateReady: Bool = false
+    @Published var aiLightBytes: UInt64 = 0
+    @Published var aiAccurateBytes: UInt64 = 0
+    @Published var pendingPackSwitch: String?
     @Published var aiReady: Bool = false
     @Published var aiModelsBytes: UInt64 = 0
     @Published var aiDownloading: Bool = false
@@ -1633,6 +1668,10 @@ final class AppStore: ObservableObject {
         case "ai_status":
             aiReady = event["ready"] as? Bool ?? false
             aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            aiLightReady = event["light_ready"] as? Bool ?? aiLightReady
+            aiAccurateReady = event["accurate_ready"] as? Bool ?? aiAccurateReady
+            aiLightBytes = (event["light_bytes"] as? NSNumber)?.uint64Value ?? aiLightBytes
+            aiAccurateBytes = (event["accurate_bytes"] as? NSNumber)?.uint64Value ?? aiAccurateBytes
             aiDownloading = false
         case "ai_download_progress":
             let dl = (event["downloaded_bytes"] as? NSNumber)?.doubleValue ?? 0
@@ -1649,9 +1688,13 @@ final class AppStore: ObservableObject {
             aiDownloadDetail = ""
             aiReady = event["ready"] as? Bool ?? false
             aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
+            aiLightReady = event["light_ready"] as? Bool ?? aiLightReady
+            aiAccurateReady = event["accurate_ready"] as? Bool ?? aiAccurateReady
             for sess in sessions.values {
                 sess.aiReady = aiReady
                 sess.aiModelsBytes = aiModelsBytes
+                sess.aiLightReady = aiLightReady
+                sess.aiAccurateReady = aiAccurateReady
             }
         case "error":
             aiDownloading = false
@@ -1665,9 +1708,59 @@ final class AppStore: ObservableObject {
 
     func refreshAiStatus(udid: String?) {
         if let udid, let sess = sessions[udid], let cfg = configs[udid] {
-            sess.refreshAiStatus(cfg: cfg)
+            sess.refreshAiStatus(cfg: cfg, packId: aiPackId)
         } else {
-            ensureAiControlWorker()?.send(["type": "ai_status", "udid": "global"])
+            ensureAiControlWorker()?.send(["type": "ai_status", "udid": "global", "pack_id": aiPackId])
+        }
+    }
+
+    func requestPackSwitch(to newPack: String, activeUdid: String?) {
+        guard newPack != aiPackId else { return }
+        if let udid = activeUdid,
+           let sess = sessions[udid],
+           (sess.aiIndexedCount > 0 || sess.aiDbBytes > 0),
+           let existingPack = sess.aiDbPackId,
+           existingPack != newPack {
+            pendingPackSwitch = newPack
+            return
+        }
+        applyPackSwitch(to: newPack, activeUdid: activeUdid, clearFolderIndex: false)
+    }
+
+    func confirmPackSwitch(activeUdid: String?) {
+        guard let target = pendingPackSwitch else { return }
+        pendingPackSwitch = nil
+        applyPackSwitch(to: target, activeUdid: activeUdid, clearFolderIndex: true)
+    }
+
+    private func applyPackSwitch(to newPack: String, activeUdid: String?, clearFolderIndex: Bool) {
+        aiPackId = newPack
+        let packReady = (newPack == "accurate") ? aiAccurateReady : aiLightReady
+        aiReady = packReady
+        if let udid = activeUdid, let sess = sessions[udid], let cfg = configs[udid] {
+            if clearFolderIndex && !cfg.backupDir.isEmpty {
+                sess.clearAiIndex(cfg: cfg)
+            }
+            if aiEnabled && !packReady {
+                sess.downloadAiModels(cfg: cfg, packId: newPack)
+            } else {
+                sess.refreshAiStatus(cfg: cfg, packId: newPack)
+            }
+        } else if aiEnabled && !packReady {
+            aiDownloading = true
+            aiDownloadProgress = 0
+            aiDownloadDetail = "Starting download..."
+            ensureAiControlWorker()?.send(["type": "ai_download_models", "udid": "global", "pack_id": newPack])
+        } else {
+            ensureAiControlWorker()?.send(["type": "ai_status", "udid": "global", "pack_id": newPack])
+        }
+    }
+
+    func deleteUnusedPack(_ packId: String, activeUdid: String?) {
+        if let udid = activeUdid, let sess = sessions[udid] {
+            sess.deleteAiModels(cfg: configs[udid], packId: packId)
+        } else {
+            ensureAiControlWorker()?.send(["type": "ai_delete_models", "udid": "global", "pack_id": packId])
         }
     }
 
@@ -1675,17 +1768,18 @@ final class AppStore: ObservableObject {
         aiEnabled = enabled
         if enabled {
             aiPromptDismissed = false
+            let packReady = (aiPackId == "accurate") ? aiAccurateReady : aiLightReady
             if let udid = activeUdid, let sess = sessions[udid] {
-                if !aiReady && !sess.aiReady {
-                    sess.downloadAiModels(cfg: configs[udid])
+                if !packReady {
+                    sess.downloadAiModels(cfg: configs[udid], packId: aiPackId)
                 } else {
-                    sess.refreshAiStatus(cfg: configs[udid] ?? DeviceConfig(backupDir: ""))
+                    sess.refreshAiStatus(cfg: configs[udid] ?? DeviceConfig(backupDir: ""), packId: aiPackId)
                 }
-            } else if !aiReady {
+            } else if !packReady {
                 aiDownloading = true
                 aiDownloadProgress = 0
                 aiDownloadDetail = "Starting download..."
-                ensureAiControlWorker()?.send(["type": "ai_download_models", "udid": "global"])
+                ensureAiControlWorker()?.send(["type": "ai_download_models", "udid": "global", "pack_id": aiPackId])
             }
         } else {
             for sess in sessions.values {
@@ -1712,6 +1806,10 @@ final class AppStore: ObservableObject {
         }
         aiReady = false
         aiModelsBytes = 0
+        aiLightReady = false
+        aiAccurateReady = false
+        aiLightBytes = 0
+        aiAccurateBytes = 0
         aiDownloading = false
         aiDownloadDetail = ""
     }

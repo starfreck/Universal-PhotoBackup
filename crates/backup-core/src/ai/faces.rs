@@ -8,13 +8,14 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::BackupError;
-use crate::ai::clip::build_cpu_session;
+use crate::ai::clip::build_accelerated_session;
 use crate::ai::db::l2_normalize;
-use crate::ai::models::{face_det_model_path, face_rec_model_path};
+use crate::ai::models::{ModelPack, face_det_model_path_for, face_rec_model_path_for};
 
 pub const DET_INPUT_SIZE: u32 = 640;
 pub const REC_INPUT_SIZE: u32 = 112;
-const DET_SCORE_THRESHOLD: f32 = 0.55;
+const DET_SCORE_THRESHOLD: f32 = 0.62;
+const MIN_FACE_SIZE_NORM: f32 = 0.035;
 const DET_NMS_IOU_THRESHOLD: f32 = 0.40;
 const MAX_FACES_PER_IMAGE: usize = 20;
 
@@ -51,25 +52,35 @@ struct RawDetection {
 
 /// Thread-safe ONNX face detection + recognition engine.
 pub struct FaceEngine {
+    pack: ModelPack,
     detector: Mutex<Session>,
     recognizer: Mutex<Session>,
 }
 
 impl FaceEngine {
-    pub fn load(ai_dir: &Path) -> Result<Self, BackupError> {
-        let det_path = face_det_model_path(ai_dir);
-        let rec_path = face_rec_model_path(ai_dir);
+    pub fn load(ai_root: &Path) -> Result<Self, BackupError> {
+        Self::load_pack(ai_root, ModelPack::Light)
+    }
+
+    pub fn load_pack(ai_root: &Path, pack: ModelPack) -> Result<Self, BackupError> {
+        let det_path = face_det_model_path_for(ai_root, pack);
+        let rec_path = face_rec_model_path_for(ai_root, pack);
         if !det_path.exists() || !rec_path.exists() {
             return Err(BackupError::Device(
                 "Face AI models are not downloaded yet; enable On-Device AI in Settings".into(),
             ));
         }
-        let detector = build_cpu_session(ai_dir, &det_path)?;
-        let recognizer = build_cpu_session(ai_dir, &rec_path)?;
+        let detector = build_accelerated_session(ai_root, &det_path, true)?;
+        let recognizer = build_accelerated_session(ai_root, &rec_path, true)?;
         Ok(Self {
+            pack,
             detector: Mutex::new(detector),
             recognizer: Mutex::new(recognizer),
         })
+    }
+
+    pub fn pack(&self) -> ModelPack {
+        self.pack
     }
 
     /// Detects faces in `img`, aligns each 112x112 crop via 5-point landmarks, and embeds via MobileFaceNet.
@@ -151,14 +162,17 @@ impl FaceEngine {
             let y1 = (det.y1 / scale / orig_h).clamp(0.0, 1.0);
             let x2 = (det.x2 / scale / orig_w).clamp(0.0, 1.0);
             let y2 = (det.y2 / scale / orig_h).clamp(0.0, 1.0);
-            if x2 <= x1 || y2 <= y1 {
+            let w = x2 - x1;
+            let h = y2 - y1;
+            // Skip tiny blurry crowd/background faces to keep People clusters clean.
+            if w < MIN_FACE_SIZE_NORM || h < MIN_FACE_SIZE_NORM {
                 continue;
             }
             results.push(DetectedFace {
                 x: x1,
                 y: y1,
-                w: x2 - x1,
-                h: y2 - y1,
+                w,
+                h,
                 confidence: det.score,
                 embedding: emb,
             });

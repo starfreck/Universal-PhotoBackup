@@ -175,11 +175,19 @@ struct SettingsView: View {
                     get: { store.aiEnabled },
                     set: { store.setAiEnabled($0, activeUdid: activeSettingsUdid) }
                 ))
+                Picker("Model Pack", selection: Binding(
+                    get: { store.aiPackId },
+                    set: { store.requestPackSwitch(to: $0, activeUdid: activeSettingsUdid) }
+                )) {
+                    Text("Light / Fast (~128 MB)").tag("light")
+                    Text("Accurate (~432 MB)").tag("accurate")
+                }
+                .pickerStyle(.segmented)
                 if store.aiEnabled {
                     Toggle("Detect Faces & People", isOn: $store.aiFacesEnabled)
                     Toggle("Index Video Keyframes", isOn: $store.aiVideosEnabled)
                 }
-                Text("100% offline semantic search, face clustering, and video keyframes (~165 MB download). Turn off anytime or remove models below to reclaim space.")
+                Text("100% offline semantic search, face clustering, and video keyframes. Switching packs clears existing vectors in the active folder so models never mix.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -192,9 +200,20 @@ struct SettingsView: View {
                     }
                 } else if store.aiReady {
                     let modelSize = ByteCountFormatter.string(fromByteCount: Int64(store.aiModelsBytes), countStyle: .file)
-                    LabeledContent("Downloaded Models & Runtime", value: modelSize)
+                    let activeLabel = store.aiPackId == "accurate" ? "Accurate" : "Light / Fast"
+                    LabeledContent("Downloaded Models & Runtime", value: "\(activeLabel) • \(modelSize)")
                 } else {
                     LabeledContent("Models & Runtime", value: "Not downloaded")
+                }
+
+                let unusedPack = store.aiPackId == "accurate" ? "light" : "accurate"
+                let unusedBytes = unusedPack == "accurate" ? store.aiAccurateBytes : store.aiLightBytes
+                if unusedBytes > 0 {
+                    let unusedStr = ByteCountFormatter.string(fromByteCount: Int64(unusedBytes), countStyle: .file)
+                    let unusedName = unusedPack == "accurate" ? "Accurate" : "Light / Fast"
+                    Button("Remove Unused \(unusedName) Pack (\(unusedStr))") {
+                        store.deleteUnusedPack(unusedPack, activeUdid: activeSettingsUdid)
+                    }
                 }
 
                 if let udid = activeSettingsUdid,
@@ -216,7 +235,7 @@ struct SettingsView: View {
                                 }
                             } else {
                                 Button("Index Photos & Videos Now") {
-                                    sess.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled)
+                                    sess.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled, packId: store.aiPackId)
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
@@ -237,6 +256,20 @@ struct SettingsView: View {
             }
             .onAppear {
                 store.refreshAiStatus(udid: activeSettingsUdid)
+            }
+            .alert("Switch AI Model Pack?", isPresented: Binding(
+                get: { store.pendingPackSwitch != nil },
+                set: { if !$0 { store.pendingPackSwitch = nil } }
+            )) {
+                Button("Clear & Switch", role: .destructive) {
+                    store.confirmPackSwitch(activeUdid: activeSettingsUdid)
+                }
+                Button("Cancel", role: .cancel) {
+                    store.pendingPackSwitch = nil
+                }
+            } message: {
+                let targetName = store.pendingPackSwitch == "accurate" ? "Accurate (~432 MB)" : "Light / Fast (~128 MB)"
+                Text("Switching to \(targetName) will clear this folder's existing AI index and face clusters so vectors from different models never mix. You can re-index right after.")
             }
             Section("Safety & Deduplication") {
                 LabeledContent("Folder Lock", value: "1 Device = 1 Folder")

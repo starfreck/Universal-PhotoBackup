@@ -55,6 +55,9 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool aiEnabled READ aiEnabled WRITE setAiEnabled NOTIFY aiChanged)
     Q_PROPERTY(bool aiFacesEnabled READ aiFacesEnabled WRITE setAiFacesEnabled NOTIFY aiChanged)
     Q_PROPERTY(bool aiVideosEnabled READ aiVideosEnabled WRITE setAiVideosEnabled NOTIFY aiChanged)
+    Q_PROPERTY(QString aiPackId READ aiPackId NOTIFY aiChanged)
+    Q_PROPERTY(QString pendingPackSwitch READ pendingPackSwitch NOTIFY aiChanged)
+    Q_PROPERTY(QString unusedPackLabel READ unusedPackLabel NOTIFY aiChanged)
     Q_PROPERTY(bool aiReady READ aiReady NOTIFY aiChanged)
     Q_PROPERTY(bool showAiPrompt READ showAiPrompt NOTIFY aiChanged)
     Q_PROPERTY(bool aiDownloading READ aiDownloading NOTIFY aiChanged)
@@ -190,6 +193,15 @@ public:
     bool aiEnabled() const { return aiEnabled_; }
     bool aiFacesEnabled() const { return aiFacesEnabled_; }
     bool aiVideosEnabled() const { return aiVideosEnabled_; }
+    QString aiPackId() const { return aiPackId_; }
+    QString pendingPackSwitch() const { return pendingPackSwitch_; }
+    QString unusedPackLabel() const {
+        const bool otherIsAccurate = (aiPackId_ != "accurate");
+        const double bytes = otherIsAccurate ? aiAccurateBytes_ : aiLightBytes_;
+        if (bytes <= 0.0) return QString();
+        const QString name = otherIsAccurate ? QStringLiteral("Accurate") : QStringLiteral("Light / Fast");
+        return QString("Remove Unused %1 Pack (%2 MB)").arg(name).arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+    }
     bool aiReady() const { return aiReady_; }
     bool showAiPrompt() const {
         return !aiEnabled_ && !aiPromptDismissed_ && !aiDownloading_
@@ -380,11 +392,12 @@ public:
         if (v) {
             aiPromptDismissed_ = false;
             saveBoolPref("ai_prompt_dismissed", false);
-            if (!aiReady_) {
+            const bool packReady = (aiPackId_ == "accurate") ? aiAccurateReady_ : aiLightReady_;
+            if (!packReady) {
                 aiDownloading_ = true;
                 aiDownloadFraction_ = 0.0;
                 aiDownloadDetail_ = QStringLiteral("Starting download...");
-                QJsonObject cmd{{"type", "ai_download_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}};
+                QJsonObject cmd{{"type", "ai_download_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}, {"pack_id", aiPackId_}};
                 if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
                 send(cmd);
             }
@@ -407,6 +420,58 @@ public:
     void setAiVideosEnabled(bool v) {
         aiVideosEnabled_ = v;
         saveBoolPref("ai_videos_enabled", v);
+        emit aiChanged();
+    }
+
+    Q_INVOKABLE void requestPackSwitch(const QString& newPack) {
+        if (newPack == aiPackId_) return;
+        if ((aiIndexedCount_ > 0 || aiDbBytes_ > 0) && !aiDbPackId_.isEmpty() && aiDbPackId_ != newPack) {
+            pendingPackSwitch_ = newPack;
+            emit aiChanged();
+            return;
+        }
+        applyPackSwitch(newPack, false);
+    }
+
+    Q_INVOKABLE void confirmPackSwitch() {
+        if (pendingPackSwitch_.isEmpty()) return;
+        const QString target = pendingPackSwitch_;
+        pendingPackSwitch_.clear();
+        applyPackSwitch(target, true);
+    }
+
+    Q_INVOKABLE void cancelPackSwitch() {
+        pendingPackSwitch_.clear();
+        emit aiChanged();
+    }
+
+    Q_INVOKABLE void removeUnusedPack() {
+        const QString other = (aiPackId_ == "accurate") ? QStringLiteral("light") : QStringLiteral("accurate");
+        QJsonObject cmd{{"type", "ai_delete_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}, {"pack_id", other}};
+        if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
+        send(cmd);
+    }
+
+    void applyPackSwitch(const QString& newPack, bool clearIndex) {
+        aiPackId_ = newPack;
+        saveStringPref("ai_pack_id", newPack);
+        if (clearIndex && !activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+            send({{"type", "ai_clear_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+        }
+        const bool packReady = (newPack == "accurate") ? aiAccurateReady_ : aiLightReady_;
+        aiReady_ = packReady;
+        if (aiEnabled_ && !packReady) {
+            aiDownloading_ = true;
+            aiDownloadFraction_ = 0.0;
+            aiDownloadDetail_ = QStringLiteral("Starting download...");
+            QJsonObject cmd{{"type", "ai_download_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}, {"pack_id", newPack}};
+            if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
+            send(cmd);
+        } else {
+            QJsonObject cmd{{"type", "ai_status"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}, {"pack_id", newPack}};
+            if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
+            send(cmd);
+        }
         emit aiChanged();
     }
 
@@ -674,7 +739,7 @@ public:
             aiUnindexedDismissed_ = false;
             aiNoticeMessage_.clear();
             aiIndexing_ = true;
-            send({{"type", "ai_start_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"index_faces", aiFacesEnabled_}, {"index_videos", aiVideosEnabled_}});
+            send({{"type", "ai_start_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"index_faces", aiFacesEnabled_}, {"index_videos", aiVideosEnabled_}, {"pack_id", aiPackId_}});
         }
         emit aiChanged();
     }
@@ -1116,6 +1181,18 @@ private:
         aiPromptDismissed_ = loadBoolPref("ai_prompt_dismissed", false);
         aiFacesEnabled_ = loadBoolPref("ai_faces_enabled", true);
         aiVideosEnabled_ = loadBoolPref("ai_videos_enabled", true);
+        aiPackId_ = configs_["_prefs"].toObject()["ai_pack_id"].toString("light");
+        if (aiPackId_ != "accurate") aiPackId_ = QStringLiteral("light");
+    }
+
+    void saveStringPref(const QString& key, const QString& val) {
+        QJsonObject prefs = configs_["_prefs"].toObject();
+        prefs[key] = val;
+        configs_["_prefs"] = prefs;
+        QFile f(configPath());
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QJsonDocument(configs_).toJson(QJsonDocument::Indented));
+        }
     }
 
     void saveActiveConfig() {
@@ -1425,6 +1502,11 @@ private:
         } else if (type == "ai_status") {
             aiReady_ = ev["ready"].toBool(false);
             aiModelsBytes_ = ev["models_bytes"].toDouble(0.0);
+            aiDbPackId_ = ev["db_pack_id"].toString();
+            aiLightReady_ = ev["light_ready"].toBool(aiLightReady_);
+            aiAccurateReady_ = ev["accurate_ready"].toBool(aiAccurateReady_);
+            aiLightBytes_ = ev["light_bytes"].toDouble(aiLightBytes_);
+            aiAccurateBytes_ = ev["accurate_bytes"].toDouble(aiAccurateBytes_);
             aiIndexedCount_ = ev["indexed_count"].toInt(0);
             aiTotalCount_ = ev["total_count"].toInt(0);
             aiVideoIndexedCount_ = ev["video_indexed_count"].toInt(0);
@@ -1451,8 +1533,10 @@ private:
             aiDownloadDetail_.clear();
             aiReady_ = ev["ready"].toBool(false);
             aiModelsBytes_ = ev["models_bytes"].toDouble(0.0);
+            aiLightReady_ = ev["light_ready"].toBool(aiLightReady_);
+            aiAccurateReady_ = ev["accurate_ready"].toBool(aiAccurateReady_);
             if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
-                send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+                send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"pack_id", aiPackId_}});
                 send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
             }
             emit aiChanged();
@@ -1626,6 +1710,13 @@ private:
     bool aiEnabled_{false};
     bool aiFacesEnabled_{true};
     bool aiVideosEnabled_{true};
+    QString aiPackId_{"light"};
+    QString aiDbPackId_;
+    QString pendingPackSwitch_;
+    bool aiLightReady_{false};
+    bool aiAccurateReady_{false};
+    double aiLightBytes_{0.0};
+    double aiAccurateBytes_{0.0};
     bool aiPromptDismissed_{false};
     bool aiReady_{false};
     double aiModelsBytes_{0.0};

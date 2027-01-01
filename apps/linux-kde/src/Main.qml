@@ -623,6 +623,19 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    Controls.Dialog {
+        id: packSwitchDialog
+        title: "Switch AI Model Pack?"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        visible: bridge.pendingPackSwitch.length > 0
+        Controls.Label {
+            wrapMode: Text.Wrap
+            text: "Switching AI model pack will clear this folder's existing AI index and face clusters so vectors never mix. You can re-index right after."
+        }
+        onAccepted: bridge.confirmPackSwitch()
+        onRejected: bridge.cancelPackSwitch()
+    }
+
     Kirigami.OverlaySheet {
         id: settingsSheet
         title: "Settings"
@@ -652,6 +665,12 @@ Kirigami.ApplicationWindow {
             }
             Controls.Switch { Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
             Controls.Switch { Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
+            Controls.ComboBox {
+                Kirigami.FormData.label: "AI Model Pack:"
+                model: ["Light / Fast (~128 MB)", "Accurate (~432 MB)"]
+                currentIndex: bridge.aiPackId === "accurate" ? 1 : 0
+                onActivated: bridge.requestPackSwitch(currentIndex === 1 ? "accurate" : "light")
+            }
             Controls.Switch { Kirigami.FormData.label: "Detect Faces & People:"; checked: bridge.aiFacesEnabled; onToggled: bridge.aiFacesEnabled = checked }
             Controls.Switch { Kirigami.FormData.label: "Index Video Keyframes:"; checked: bridge.aiVideosEnabled; onToggled: bridge.aiVideosEnabled = checked }
             Controls.Label {
@@ -684,6 +703,11 @@ Kirigami.ApplicationWindow {
                     text: "Remove Index"
                     enabled: bridge.backupDir.length > 0 && bridge.aiHasIndex
                     onClicked: bridge.clearAiIndex()
+                }
+                Controls.Button {
+                    text: bridge.unusedPackLabel
+                    visible: bridge.unusedPackLabel.length > 0
+                    onClicked: bridge.removeUnusedPack()
                 }
                 Controls.Button {
                     text: "Delete Models"

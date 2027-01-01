@@ -93,18 +93,24 @@ pub enum WorkerCommand {
         udid: String,
         #[serde(default)]
         backup_dir: Option<PathBuf>,
+        #[serde(default)]
+        pack_id: Option<String>,
     },
-    /// Opt-In: download MobileCLIP2-S0 ONNX models and ONNX Runtime on demand.
+    /// Opt-In: download selected AI model pack ONNX models and shared ONNX Runtime on demand.
     AiDownloadModels {
         udid: String,
         #[serde(default)]
         backup_dir: Option<PathBuf>,
+        #[serde(default)]
+        pack_id: Option<String>,
     },
-    /// Opt-Out: cancel indexing, unload ONNX sessions, and delete downloaded models & runtime.
+    /// Opt-Out: cancel indexing, unload ONNX sessions, and delete downloaded models (or only one pack).
     AiDeleteModels {
         udid: String,
         #[serde(default)]
         backup_dir: Option<PathBuf>,
+        #[serde(default)]
+        pack_id: Option<String>,
     },
     /// Incrementally index unindexed backed-up photos (and optional faces/videos) into `.uphotobackup/ai.db`.
     AiStartIndex {
@@ -114,6 +120,8 @@ pub enum WorkerCommand {
         index_faces: bool,
         #[serde(default)]
         index_videos: bool,
+        #[serde(default)]
+        pack_id: Option<String>,
     },
     /// Pause active AI indexing and unload ONNX sessions from RAM.
     AiPauseIndex {
@@ -131,6 +139,8 @@ pub enum WorkerCommand {
         query: String,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        pack_id: Option<String>,
     },
     /// List detected person clusters in `.uphotobackup/ai.db`.
     AiListPeople {
@@ -359,6 +369,18 @@ pub enum WorkerEvent {
         people_count: usize,
         ai_db_bytes: u64,
         indexing: bool,
+        #[serde(default)]
+        pack_id: String,
+        #[serde(default)]
+        db_pack_id: Option<String>,
+        #[serde(default)]
+        light_ready: bool,
+        #[serde(default)]
+        accurate_ready: bool,
+        #[serde(default)]
+        light_bytes: u64,
+        #[serde(default)]
+        accurate_bytes: u64,
     },
     AiDownloadProgress {
         udid: String,
@@ -370,6 +392,12 @@ pub enum WorkerEvent {
         udid: String,
         ready: bool,
         models_bytes: u64,
+        #[serde(default)]
+        pack_id: String,
+        #[serde(default)]
+        light_ready: bool,
+        #[serde(default)]
+        accurate_ready: bool,
     },
     AiIndexProgress {
         udid: String,
@@ -391,6 +419,8 @@ pub enum WorkerEvent {
         failed_samples: Vec<String>,
         cancelled: bool,
         ai_db_bytes: u64,
+        #[serde(default)]
+        pack_id: String,
     },
     AiSearchResults {
         udid: String,
