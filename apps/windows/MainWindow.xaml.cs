@@ -1425,12 +1425,15 @@ public sealed partial class MainWindow : Window
         if (AiPromptBanner is null) return;
         var shouldShow = !_aiEnabled && !_aiPromptDismissed && !_aiDownloading
             && (_aiIndexedCount > 0 || _aiDbBytes > 0);
-        AiPromptBanner.IsOpen = shouldShow;
+        AiPromptBanner.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
         if (shouldShow)
         {
-            AiPromptBanner.Message = _aiReady
-                ? $"This folder has an AI search index ({_aiIndexedCount} photos). Enable AI Search here?"
-                : $"This folder has an AI search index ({_aiIndexedCount} photos). Download ~150 MB models to enable AI Search?";
+            if (AiPromptText is not null)
+            {
+                AiPromptText.Text = _aiReady
+                    ? $"This folder has an AI search index ({_aiIndexedCount} photos). Enable AI Search here?"
+                    : $"This folder has an AI search index ({_aiIndexedCount} photos). Download ~150 MB models to enable AI Search?";
+            }
             if (AiPromptAcceptBtn is not null)
             {
                 AiPromptAcceptBtn.Content = _aiReady ? "Enable AI Search" : "Enable & Download";
