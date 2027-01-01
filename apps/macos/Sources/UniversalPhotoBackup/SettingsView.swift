@@ -312,7 +312,7 @@ struct SettingsView: View {
                 .frame(width: 84, height: 84)
             Text("Universal PhotoBackup")
                 .font(.title2.weight(.semibold))
-            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1")")
+            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.2")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("Fast, memory-safe incremental raw photo & video backup powered by Rust, idevice AFC, and BLAKE3.")

@@ -214,7 +214,7 @@ public sealed partial class MainWindow : Window
     private static string CurrentAppVersion()
     {
         var v = typeof(MainWindow).Assembly.GetName().Version;
-        return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.5.1";
+        return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.5.2";
     }
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
