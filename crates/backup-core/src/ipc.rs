@@ -230,6 +230,21 @@ pub enum WorkerCommand {
         udid: String,
         backup_dir: PathBuf,
     },
+    /// Check GitHub Releases for a newer version matching this OS and package type.
+    CheckUpdate {
+        current_version: String,
+        flavor: String,
+        #[serde(default)]
+        current_exe: Option<String>,
+    },
+    /// Download and install a matching release asset in-app.
+    InstallUpdate {
+        asset_url: String,
+        asset_name: String,
+        package_type: String,
+        #[serde(default)]
+        current_exe: Option<String>,
+    },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
     /// Terminate the worker process.
@@ -546,6 +561,26 @@ pub enum WorkerEvent {
     PlacesList {
         udid: String,
         places: Vec<PlaceSummaryDto>,
+    },
+    UpdateStatus {
+        current_version: String,
+        latest_version: String,
+        update_available: bool,
+        release_notes: String,
+        asset_name: String,
+        asset_url: String,
+        asset_size: u64,
+        package_type: String,
+        package_label: String,
+        html_url: String,
+    },
+    UpdateProgress {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    UpdateReadyToRelaunch {
+        message: String,
+        relaunch_path: Option<String>,
     },
     Error {
         udid: String,

@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(universal-photobackup-kde LANGUAGES CXX)
+project(universal-photobackup-kde VERSION 0.4.0 LANGUAGES CXX)
+if(DEFINED APP_VERSION_OVERRIDE)
+    set(APP_VERSION "${APP_VERSION_OVERRIDE}")
+else()
+    set(APP_VERSION "${PROJECT_VERSION}")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,6 +29,8 @@ qt_add_resources(universal-photobackup-kde "assets"
     FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/icon.svg"
 )
+
+target_compile_definitions(universal-photobackup-kde PRIVATE APP_VERSION="${APP_VERSION}")
 
 target_link_libraries(universal-photobackup-kde PRIVATE
     Qt6::Core

@@ -24,6 +24,15 @@
 
 class WorkerBridge : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QString appVersion READ appVersion CONSTANT)
+    Q_PROPERTY(bool updateChecking READ updateChecking NOTIFY updateChanged)
+    Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY updateChanged)
+    Q_PROPERTY(QString updateLatestVersion READ updateLatestVersion NOTIFY updateChanged)
+    Q_PROPERTY(QString updateReleaseNotes READ updateReleaseNotes NOTIFY updateChanged)
+    Q_PROPERTY(bool updateCanInstall READ updateCanInstall NOTIFY updateChanged)
+    Q_PROPERTY(bool updateDownloading READ updateDownloading NOTIFY updateChanged)
+    Q_PROPERTY(double updateProgress READ updateProgress NOTIFY updateChanged)
+    Q_PROPERTY(QString updateStatusText READ updateStatusText NOTIFY updateChanged)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
     Q_PROPERTY(QString activeDeviceName READ activeDeviceName NOTIFY settingsChanged)
     Q_PROPERTY(QVariantList items READ filteredItems NOTIFY itemsChanged)
@@ -126,6 +135,49 @@ public:
             worker_.waitForFinished(500);
             worker_.kill();
         }
+    }
+
+    QString appVersion() const {
+#ifdef APP_VERSION
+        return QStringLiteral(APP_VERSION);
+#else
+        return QStringLiteral("0.4.0");
+#endif
+    }
+    bool updateChecking() const { return updateChecking_; }
+    bool updateAvailable() const { return updateAvailable_; }
+    QString updateLatestVersion() const { return updateLatestVersion_; }
+    QString updateReleaseNotes() const { return updateReleaseNotes_; }
+    bool updateCanInstall() const { return updateAvailable_ && !updateAssetUrl_.isEmpty() && !updateDownloading_; }
+    bool updateDownloading() const { return updateDownloading_; }
+    double updateProgress() const { return updateProgress_; }
+    QString updateStatusText() const { return updateStatusText_; }
+
+    Q_INVOKABLE void checkForUpdates() {
+        updateChecking_ = true;
+        updateStatusText_ = QStringLiteral("Checking GitHub Releases...");
+        emit updateChanged();
+        send({
+            {"type", "check_update"},
+            {"current_version", appVersion()},
+            {"flavor", "kde"},
+            {"current_exe", QCoreApplication::applicationFilePath()}
+        });
+    }
+
+    Q_INVOKABLE void installUpdate() {
+        if (updateAssetUrl_.isEmpty() || updateAssetName_.isEmpty()) return;
+        updateDownloading_ = true;
+        updateProgress_ = 0.0;
+        updateStatusText_ = QStringLiteral("Starting update download...");
+        emit updateChanged();
+        send({
+            {"type", "install_update"},
+            {"asset_url", updateAssetUrl_},
+            {"asset_name", updateAssetName_},
+            {"package_type", updatePackageType_},
+            {"current_exe", QCoreApplication::applicationFilePath()}
+        });
     }
 
     QVariantList devices() const { return devices_; }
@@ -1208,6 +1260,7 @@ signals:
     void progressChanged();
     void filterChanged();
     void placesChanged();
+    void updateChanged();
     void settingsChanged();
     void aiChanged();
 
@@ -1810,11 +1863,50 @@ private:
             }
             importAlertText_ = lines.isEmpty() ? QStringLiteral("No near-duplicates found.") : lines.join("\n");
             emit statusChanged();
+        } else if (type == "update_status") {
+            updateChecking_ = false;
+            updateAvailable_ = ev["update_available"].toBool(false);
+            updateLatestVersion_ = ev["latest_version"].toString();
+            updateReleaseNotes_ = ev["release_notes"].toString();
+            updateAssetName_ = ev["asset_name"].toString();
+            updateAssetUrl_ = ev["asset_url"].toString();
+            updatePackageType_ = ev["package_type"].toString();
+            updatePackageLabel_ = ev["package_label"].toString();
+            updateStatusText_ = updateAvailable_
+                ? QString("Update available: v%1 (%2)").arg(updateLatestVersion_, updatePackageLabel_)
+                : (!updateLatestVersion_.isEmpty() ? QString("Up to date (v%1)").arg(updateLatestVersion_) : QString());
+            emit updateChanged();
+        } else if (type == "update_progress") {
+            const double dl = ev["downloaded_bytes"].toDouble(0.0);
+            const double tot = ev["total_bytes"].toDouble(0.0);
+            updateDownloading_ = true;
+            updateProgress_ = tot > 0.0 ? qBound(0.0, dl / tot, 1.0) : 0.0;
+            updateStatusText_ = tot > 0.0
+                ? QString("Downloading update: %1 / %2 MB").arg(dl / (1024.0 * 1024.0), 0, 'f', 1).arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                : QStringLiteral("Downloading update...");
+            emit updateChanged();
+        } else if (type == "update_ready_to_relaunch") {
+            updateDownloading_ = false;
+            updateProgress_ = 1.0;
+            updateStatusText_ = ev["message"].toString();
+            emit updateChanged();
+            const QString rp = ev["relaunch_path"].toString();
+            if (!rp.isEmpty()) {
+                QProcess::startDetached(rp, QStringList());
+                QTimer::singleShot(350, qApp, &QCoreApplication::quit);
+            }
         } else if (type == "error") {
+            const bool wasUpdate = updateChecking_ || updateDownloading_;
+            updateChecking_ = false;
+            updateDownloading_ = false;
+            const QString msg = ev["message"].toString();
+            if (wasUpdate) {
+                updateStatusText_ = msg;
+                emit updateChanged();
+            }
             const bool wasAiBusy = aiDownloading_ || aiIndexing_;
             aiDownloading_ = false;
             aiIndexing_ = false;
-            const QString msg = ev["message"].toString();
             if (wasAiBusy) aiNoticeMessage_ = QString("AI error: %1").arg(msg);
             emit aiChanged();
             if (isImporting_) {
@@ -1912,12 +2004,28 @@ private:
     QString aiSearchQuery_;
     QHash<QString, double> aiSearchScores_;
     QHash<QString, qint64> aiSearchTimestamps_;
+    bool updateChecking_{false};
+    bool updateAvailable_{false};
+    QString updateLatestVersion_;
+    QString updateReleaseNotes_;
+    QString updateAssetName_;
+    QString updateAssetUrl_;
+    QString updatePackageType_;
+    QString updatePackageLabel_;
+    bool updateDownloading_{false};
+    double updateProgress_{0.0};
+    QString updateStatusText_;
 };
 
 int main(int argc, char** argv) {
     QGuiApplication app(argc, argv);
     app.setOrganizationName("UniversalPhotoBackup");
     app.setApplicationName("UniversalPhotoBackup");
+#ifdef APP_VERSION
+    app.setApplicationVersion(QStringLiteral(APP_VERSION));
+#else
+    app.setApplicationVersion(QStringLiteral("0.4.0"));
+#endif
     QQuickStyle::setStyle("org.kde.desktop");
 
     WorkerBridge bridge;

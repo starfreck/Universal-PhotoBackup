@@ -9,6 +9,9 @@ pub mod lock;
 pub mod power;
 pub mod sync;
 pub mod thumbnails;
+pub mod updater;
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use thiserror::Error;
 

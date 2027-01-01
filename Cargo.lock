@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "backup-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "dirs",
@@ -130,6 +130,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "serde",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",
@@ -143,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "backup-worker"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "backup-core",
  "serde",

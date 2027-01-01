@@ -18,7 +18,7 @@ if [[ "$FLAVOR" == "gnome" ]]; then
   EXEC_NAME="universal-photobackup-gnome"
   DISPLAY_NAME="Universal PhotoBackup (GNOME)"
 elif [[ "$FLAVOR" == "kde" ]]; then
-  cmake -S "$ROOT_DIR/apps/linux-kde" -B "$ROOT_DIR/apps/linux-kde/build" -DCMAKE_BUILD_TYPE=Release
+  cmake -S "$ROOT_DIR/apps/linux-kde" -B "$ROOT_DIR/apps/linux-kde/build" -DCMAKE_BUILD_TYPE=Release -DAPP_VERSION_OVERRIDE="$VERSION"
   cmake --build "$ROOT_DIR/apps/linux-kde/build" -j"$(nproc)"
   APP_BIN="$ROOT_DIR/apps/linux-kde/build/universal-photobackup-kde"
   EXEC_NAME="universal-photobackup-kde"

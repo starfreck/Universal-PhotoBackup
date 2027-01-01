@@ -198,6 +198,24 @@ public sealed partial class MainWindow : Window
     private bool _didRescanForPlaces;
     private string _sortMode = "newest";
     private readonly List<int> _years = new();
+    private bool _updateChecking;
+    private bool _updateAvailable;
+    private string _updateLatestVersion = "";
+    private string _updateReleaseNotes = "";
+    private string _updateAssetName = "";
+    private string _updateAssetUrl = "";
+    private string _updatePackageType = "";
+    private string _updatePackageLabel = "";
+    private bool _updateDownloading;
+    private double _updateProgress;
+    private string _updateStatusText = "";
+    private Action? _updateRefreshUi;
+
+    private static string CurrentAppVersion()
+    {
+        var v = typeof(MainWindow).Assembly.GetName().Version;
+        return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.4.0";
+    }
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
@@ -833,6 +851,44 @@ public sealed partial class MainWindow : Window
                 _didRescanForPlaces = true;
                 OnScanClick(this, new RoutedEventArgs());
             }
+        }
+        else if (type == "update_status")
+        {
+            _updateChecking = false;
+            _updateAvailable = root.TryGetProperty("update_available", out var ua) && ua.GetBoolean();
+            _updateLatestVersion = root.TryGetProperty("latest_version", out var lv) ? lv.GetString() ?? "" : "";
+            _updateReleaseNotes = root.TryGetProperty("release_notes", out var rn) ? rn.GetString() ?? "" : "";
+            _updateAssetName = root.TryGetProperty("asset_name", out var an) ? an.GetString() ?? "" : "";
+            _updateAssetUrl = root.TryGetProperty("asset_url", out var au) ? au.GetString() ?? "" : "";
+            _updatePackageType = root.TryGetProperty("package_type", out var pt) ? pt.GetString() ?? "" : "";
+            _updatePackageLabel = root.TryGetProperty("package_label", out var pl) ? pl.GetString() ?? "" : "";
+            _updateStatusText = _updateAvailable
+                ? $"Update available: v{_updateLatestVersion} ({_updatePackageLabel})"
+                : (!string.IsNullOrEmpty(_updateLatestVersion) ? $"Up to date (v{_updateLatestVersion})" : "");
+            _updateRefreshUi?.Invoke();
+        }
+        else if (type == "update_progress")
+        {
+            var dl = root.TryGetProperty("downloaded_bytes", out var d) ? d.GetDouble() : 0;
+            var tot = root.TryGetProperty("total_bytes", out var t) ? t.GetDouble() : 0;
+            _updateDownloading = true;
+            _updateProgress = tot > 0 ? Math.Min(1.0, dl / tot) : 0;
+            _updateStatusText = tot > 0
+                ? $"Downloading update: {dl / (1024 * 1024):F1} / {tot / (1024 * 1024):F1} MB"
+                : "Downloading update...";
+            _updateRefreshUi?.Invoke();
+        }
+        else if (type == "update_ready_to_relaunch")
+        {
+            _updateDownloading = false;
+            _updateProgress = 1.0;
+            _updateStatusText = root.TryGetProperty("message", out var msg) ? msg.GetString() ?? "Update ready." : "Update ready.";
+            _updateRefreshUi?.Invoke();
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                await Task.Delay(400);
+                Application.Current.Exit();
+            });
         }
         else if (type == "ai_status")
         {
@@ -1966,8 +2022,63 @@ public sealed partial class MainWindow : Window
             }
             var aboutText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             aboutText.Children.Add(new TextBlock { Text = "Universal PhotoBackup", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
-            aboutText.Children.Add(new TextBlock { Text = "Version 0.1.12 • Rust + AFC / MTP + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
+            aboutText.Children.Add(new TextBlock { Text = $"Version {CurrentAppVersion()} • Rust + AFC / MTP + BLAKE3", Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style });
             aboutRow.Children.Add(aboutText);
+
+            var checkUpdateBtn = new Button { Content = "Check for Updates" };
+            var installUpdateBtn = new Button { Content = "Update & Restart", Style = Application.Current.Resources["AccentButtonStyle"] as Style, Visibility = Visibility.Collapsed };
+            var updateBar = new ProgressBar { Maximum = 1.0, Value = 0, Visibility = Visibility.Collapsed };
+            var updateStatusTxt = new TextBlock { Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style, TextWrapping = TextWrapping.Wrap };
+            var updateNotesTxt = new TextBlock { Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+            void SyncUpdateUi()
+            {
+                checkUpdateBtn.IsEnabled = !_updateChecking && !_updateDownloading;
+                checkUpdateBtn.Content = _updateChecking ? "Checking..." : "Check for Updates";
+                installUpdateBtn.Visibility = (_updateAvailable && !string.IsNullOrEmpty(_updateAssetUrl) && !_updateDownloading)
+                    ? Visibility.Visible : Visibility.Collapsed;
+                if (_updateAvailable) installUpdateBtn.Content = $"Update to v{_updateLatestVersion}";
+                updateBar.Visibility = _updateDownloading ? Visibility.Visible : Visibility.Collapsed;
+                updateBar.Value = _updateProgress;
+                updateStatusTxt.Text = _updateStatusText;
+                updateNotesTxt.Text = _updateReleaseNotes;
+                updateNotesTxt.Visibility = (_updateAvailable && !string.IsNullOrWhiteSpace(_updateReleaseNotes)) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            _updateRefreshUi = SyncUpdateUi;
+            SyncUpdateUi();
+            checkUpdateBtn.Click += (_, _) =>
+            {
+                EnsureWorkerStarted();
+                _updateChecking = true;
+                _updateStatusText = "Checking GitHub Releases...";
+                SyncUpdateUi();
+                _worker?.Send(new
+                {
+                    type = "check_update",
+                    current_version = CurrentAppVersion(),
+                    flavor = "windows",
+                    current_exe = Environment.ProcessPath
+                });
+            };
+            installUpdateBtn.Click += (_, _) =>
+            {
+                if (string.IsNullOrEmpty(_updateAssetUrl)) return;
+                EnsureWorkerStarted();
+                _updateDownloading = true;
+                _updateProgress = 0;
+                _updateStatusText = "Starting update download...";
+                SyncUpdateUi();
+                _worker?.Send(new
+                {
+                    type = "install_update",
+                    asset_url = _updateAssetUrl,
+                    asset_name = _updateAssetName,
+                    package_type = _updatePackageType,
+                    current_exe = Environment.ProcessPath
+                });
+            };
+            var updateBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            updateBtnRow.Children.Add(checkUpdateBtn);
+            updateBtnRow.Children.Add(installUpdateBtn);
 
             var devicesPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
             devicesPanel.Children.Add(folderRow);
@@ -1998,6 +2109,10 @@ public sealed partial class MainWindow : Window
 
             var aboutPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 8) };
             aboutPanel.Children.Add(aboutRow);
+            aboutPanel.Children.Add(updateBtnRow);
+            aboutPanel.Children.Add(updateBar);
+            aboutPanel.Children.Add(updateStatusTxt);
+            aboutPanel.Children.Add(updateNotesTxt);
             aboutPanel.Children.Add(tipBanner);
             aboutPanel.Children.Add(androidTipBanner);
 

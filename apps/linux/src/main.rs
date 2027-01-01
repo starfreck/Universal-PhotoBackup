@@ -608,6 +608,17 @@ struct AppState {
     ai_download_fraction: f64,
     ai_download_detail: String,
     ai_control_worker: Option<WorkerHandle>,
+    update_checking: bool,
+    update_available: bool,
+    update_latest_version: String,
+    update_release_notes: String,
+    update_asset_name: String,
+    update_asset_url: String,
+    update_package_type: String,
+    update_package_label: String,
+    update_downloading: bool,
+    update_progress: f64,
+    update_status_text: String,
 }
 
 impl AppState {
@@ -860,6 +871,17 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         ai_download_fraction: 0.0,
         ai_download_detail: String::new(),
         ai_control_worker: None,
+        update_checking: false,
+        update_available: false,
+        update_latest_version: String::new(),
+        update_release_notes: String::new(),
+        update_asset_name: String::new(),
+        update_asset_url: String::new(),
+        update_package_type: String::new(),
+        update_package_label: String::new(),
+        update_downloading: false,
+        update_progress: 0.0,
+        update_status_text: String::new(),
     }));
 
     // Sidebar widgets
@@ -4040,6 +4062,68 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         st.ai_ready = ready;
                         st.ai_models_bytes = models_bytes;
                     }
+                    WorkerEvent::UpdateStatus {
+                        latest_version,
+                        update_available,
+                        release_notes,
+                        asset_name,
+                        asset_url,
+                        package_type,
+                        package_label,
+                        ..
+                    } => {
+                        st.update_checking = false;
+                        st.update_available = update_available;
+                        st.update_latest_version = latest_version.clone();
+                        st.update_release_notes = release_notes;
+                        st.update_asset_name = asset_name;
+                        st.update_asset_url = asset_url;
+                        st.update_package_type = package_type;
+                        st.update_package_label = package_label.clone();
+                        st.update_status_text = if update_available {
+                            format!("Update available: v{latest_version} ({package_label})")
+                        } else if !latest_version.is_empty() {
+                            format!("Up to date (v{latest_version})")
+                        } else {
+                            String::new()
+                        };
+                    }
+                    WorkerEvent::UpdateProgress {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        st.update_downloading = true;
+                        st.update_progress = if total_bytes > 0 {
+                            (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        st.update_status_text = if total_bytes > 0 {
+                            format!("Downloading update: {dl_mb:.1} / {tot_mb:.1} MB")
+                        } else {
+                            "Downloading update...".to_string()
+                        };
+                    }
+                    WorkerEvent::UpdateReadyToRelaunch {
+                        message,
+                        relaunch_path,
+                    } => {
+                        st.update_downloading = false;
+                        st.update_progress = 1.0;
+                        st.update_status_text = message;
+                        if let Some(rp) = relaunch_path {
+                            let _ = Command::new(&rp).spawn();
+                            std::process::exit(0);
+                        }
+                    }
+                    WorkerEvent::Error { message, .. } => {
+                        st.update_checking = false;
+                        st.update_downloading = false;
+                        st.ai_downloading = false;
+                        st.update_status_text = message;
+                    }
                     _ => {}
                 }
             }
@@ -4994,7 +5078,7 @@ fn open_settings_dialog(
     );
     about_box.append(
         &gtk4::Label::builder()
-            .label("Version 0.1.3")
+            .label(format!("Version {}", backup_core::APP_VERSION))
             .css_classes(["caption", "dim-label"])
             .build(),
     );
@@ -5007,6 +5091,123 @@ fn open_settings_dialog(
             .css_classes(["dim-label"])
             .build(),
     );
+
+    let upd_btn_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk4::Align::Center)
+        .build();
+    let upd_check_btn = gtk4::Button::builder().label("Check for Updates").build();
+    let upd_install_btn = gtk4::Button::builder()
+        .label("Update & Relaunch")
+        .css_classes(["suggested-action"])
+        .visible(false)
+        .build();
+    upd_btn_box.append(&upd_check_btn);
+    upd_btn_box.append(&upd_install_btn);
+    let upd_progress = gtk4::ProgressBar::builder()
+        .width_request(280)
+        .visible(false)
+        .build();
+    let upd_status_lbl = gtk4::Label::builder()
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .max_width_chars(48)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let upd_notes_lbl = gtk4::Label::builder()
+        .wrap(true)
+        .halign(gtk4::Align::Start)
+        .max_width_chars(52)
+        .css_classes(["caption", "dim-label"])
+        .visible(false)
+        .build();
+    about_box.append(&upd_btn_box);
+    about_box.append(&upd_progress);
+    about_box.append(&upd_status_lbl);
+    about_box.append(&upd_notes_lbl);
+
+    {
+        let st_u = Rc::clone(&state);
+        upd_check_btn.connect_clicked(move |_| {
+            let mut st = st_u.borrow_mut();
+            st.update_checking = true;
+            st.update_status_text = "Checking GitHub Releases...".to_string();
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            if st.ai_control_worker.is_none() {
+                st.ai_control_worker = WorkerHandle::spawn().ok();
+            }
+            if let Some(w) = &mut st.ai_control_worker {
+                w.send(&WorkerCommand::CheckUpdate {
+                    current_version: backup_core::APP_VERSION.to_string(),
+                    flavor: "gnome".to_string(),
+                    current_exe: exe,
+                });
+            }
+        });
+    }
+    {
+        let st_u = Rc::clone(&state);
+        upd_install_btn.connect_clicked(move |_| {
+            let mut st = st_u.borrow_mut();
+            if st.update_asset_url.is_empty() || st.update_asset_name.is_empty() {
+                return;
+            }
+            st.update_downloading = true;
+            st.update_progress = 0.0;
+            st.update_status_text = "Starting update download...".to_string();
+            let url = st.update_asset_url.clone();
+            let name = st.update_asset_name.clone();
+            let pkg = st.update_package_type.clone();
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            if st.ai_control_worker.is_none() {
+                st.ai_control_worker = WorkerHandle::spawn().ok();
+            }
+            if let Some(w) = &mut st.ai_control_worker {
+                w.send(&WorkerCommand::InstallUpdate {
+                    asset_url: url,
+                    asset_name: name,
+                    package_type: pkg,
+                    current_exe: exe,
+                });
+            }
+        });
+    }
+    {
+        let st_u = Rc::clone(&state);
+        let alive = Rc::clone(&dialog_alive);
+        let upd_check_btn = upd_check_btn.clone();
+        let upd_install_btn = upd_install_btn.clone();
+        let upd_progress = upd_progress.clone();
+        let upd_status_lbl = upd_status_lbl.clone();
+        let upd_notes_lbl = upd_notes_lbl.clone();
+        glib::timeout_add_local(Duration::from_millis(180), move || {
+            if !alive.get() {
+                return glib::ControlFlow::Break;
+            }
+            let st = st_u.borrow();
+            upd_check_btn.set_sensitive(!st.update_checking && !st.update_downloading);
+            upd_check_btn.set_label(if st.update_checking { "Checking..." } else { "Check for Updates" });
+            let can_install = st.update_available && !st.update_asset_url.is_empty() && !st.update_downloading;
+            upd_install_btn.set_visible(can_install);
+            if can_install {
+                upd_install_btn.set_label(&format!("Update to v{}", st.update_latest_version));
+            }
+            upd_progress.set_visible(st.update_downloading);
+            upd_progress.set_fraction(st.update_progress);
+            upd_status_lbl.set_text(&st.update_status_text);
+            let show_notes = st.update_available && !st.update_release_notes.is_empty();
+            upd_notes_lbl.set_visible(show_notes);
+            if show_notes {
+                upd_notes_lbl.set_text(&st.update_release_notes);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     about_group.add(&about_box);
     about_page.add(&about_group);
 

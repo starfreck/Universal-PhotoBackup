@@ -1847,6 +1847,18 @@ final class AppStore: ObservableObject {
     @Published var aiDownloadDetail: String = ""
     @Published var pendingRemoveUdid: String?
     @Published var pendingSettingsRemoveUdid: String?
+    @Published var updateChecking: Bool = false
+    @Published var updateAvailable: Bool = false
+    @Published var updateLatestVersion: String = ""
+    @Published var updateReleaseNotes: String = ""
+    @Published var updateAssetName: String = ""
+    @Published var updateAssetUrl: String = ""
+    @Published var updatePackageType: String = ""
+    @Published var updatePackageLabel: String = ""
+    @Published var updateHtmlUrl: String = ""
+    @Published var updateDownloading: Bool = false
+    @Published var updateProgress: Double = 0
+    @Published var updateStatusText: String = ""
 
     private var aiControlWorker: WorkerClient?
 
@@ -1900,12 +1912,83 @@ final class AppStore: ObservableObject {
             }
         case "error":
             aiDownloading = false
+            updateChecking = false
+            updateDownloading = false
             if let msg = event["message"] as? String, !msg.isEmpty {
+                updateStatusText = msg
                 alertMessage = msg
+            }
+        case "update_status":
+            updateChecking = false
+            updateAvailable = event["update_available"] as? Bool ?? false
+            updateLatestVersion = event["latest_version"] as? String ?? ""
+            updateReleaseNotes = event["release_notes"] as? String ?? ""
+            updateAssetName = event["asset_name"] as? String ?? ""
+            updateAssetUrl = event["asset_url"] as? String ?? ""
+            updatePackageType = event["package_type"] as? String ?? ""
+            updatePackageLabel = event["package_label"] as? String ?? ""
+            updateHtmlUrl = event["html_url"] as? String ?? ""
+            if updateAvailable {
+                updateStatusText = "Update available: v\(updateLatestVersion) (\(updatePackageLabel))"
+            } else if !updateLatestVersion.isEmpty {
+                updateStatusText = "Up to date (v\(updateLatestVersion))"
+            }
+        case "update_progress":
+            let dl = (event["downloaded_bytes"] as? NSNumber)?.doubleValue ?? 0
+            let tot = (event["total_bytes"] as? NSNumber)?.doubleValue ?? 0
+            updateDownloading = true
+            updateProgress = tot > 0 ? min(1.0, dl / tot) : 0
+            let dlStr = ByteCountFormatter.string(fromByteCount: Int64(dl), countStyle: .file)
+            let totStr = ByteCountFormatter.string(fromByteCount: Int64(tot), countStyle: .file)
+            updateStatusText = tot > 0 ? "Downloading update: \(dlStr) / \(totStr)" : "Downloading update..."
+        case "update_ready_to_relaunch":
+            updateDownloading = false
+            updateProgress = 1.0
+            updateStatusText = event["message"] as? String ?? "Update installed."
+            if let path = event["relaunch_path"] as? String, !path.isEmpty {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                p.arguments = ["-n", path]
+                try? p.run()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    NSApp.terminate(nil)
+                }
             }
         default:
             break
         }
+    }
+
+    func checkForUpdates() {
+        let cur = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        updateChecking = true
+        updateStatusText = "Checking GitHub Releases..."
+        var cmd: [String: Any] = [
+            "type": "check_update",
+            "current_version": cur,
+            "flavor": "macos"
+        ]
+        if let exe = Bundle.main.executablePath {
+            cmd["current_exe"] = exe
+        }
+        ensureAiControlWorker()?.send(cmd)
+    }
+
+    func installUpdate() {
+        guard !updateAssetUrl.isEmpty, !updateAssetName.isEmpty else { return }
+        updateDownloading = true
+        updateProgress = 0
+        updateStatusText = "Starting update download..."
+        var cmd: [String: Any] = [
+            "type": "install_update",
+            "asset_url": updateAssetUrl,
+            "asset_name": updateAssetName,
+            "package_type": updatePackageType
+        ]
+        if let exe = Bundle.main.executablePath {
+            cmd["current_exe"] = exe
+        }
+        ensureAiControlWorker()?.send(cmd)
     }
 
     func refreshAiStatus(udid: String?) {

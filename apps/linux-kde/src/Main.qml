@@ -849,8 +849,48 @@ Kirigami.ApplicationWindow {
                 ColumnLayout {
                     spacing: 2
                     Controls.Label { text: "Universal PhotoBackup"; font.bold: true }
-                    Controls.Label { text: "Version 0.1.3 • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
+                    Controls.Label { text: "Version " + bridge.appVersion + " • Rust + idevice AFC + BLAKE3"; opacity: 0.75 }
                 }
+            }
+            RowLayout {
+                visible: settingsTabBar.currentIndex === 3
+                Kirigami.FormData.label: "Updates:"
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Button {
+                    text: bridge.updateChecking ? "Checking..." : "Check for Updates"
+                    enabled: !bridge.updateChecking && !bridge.updateDownloading
+                    onClicked: bridge.checkForUpdates()
+                }
+                Controls.Button {
+                    text: "Update to v" + bridge.updateLatestVersion + " & Relaunch"
+                    visible: bridge.updateCanInstall
+                    highlighted: true
+                    onClicked: bridge.installUpdate()
+                }
+            }
+            Controls.ProgressBar {
+                visible: settingsTabBar.currentIndex === 3 && bridge.updateDownloading
+                Kirigami.FormData.label: "Progress:"
+                from: 0
+                to: 1
+                value: bridge.updateProgress
+                Layout.fillWidth: true
+            }
+            Controls.Label {
+                visible: settingsTabBar.currentIndex === 3 && bridge.updateStatusText.length > 0
+                Kirigami.FormData.label: "Status:"
+                text: bridge.updateStatusText
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                opacity: 0.75
+            }
+            Controls.Label {
+                visible: settingsTabBar.currentIndex === 3 && bridge.updateAvailable && bridge.updateReleaseNotes.length > 0
+                Kirigami.FormData.label: "Changes:"
+                text: bridge.updateReleaseNotes
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                opacity: 0.75
             }
         }
         }

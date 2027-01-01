@@ -312,7 +312,7 @@ struct SettingsView: View {
                 .frame(width: 84, height: 84)
             Text("Universal PhotoBackup")
                 .font(.title2.weight(.semibold))
-            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3")")
+            Text("Version \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text("Fast, memory-safe incremental raw photo & video backup powered by Rust, idevice AFC, and BLAKE3.")
@@ -320,6 +320,44 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
+
+            Divider().frame(maxWidth: 360).padding(.vertical, 4)
+
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Button(store.updateChecking ? "Checking..." : "Check for Updates") {
+                        store.checkForUpdates()
+                    }
+                    .disabled(store.updateChecking || store.updateDownloading)
+
+                    if store.updateAvailable && !store.updateAssetUrl.isEmpty && !store.updateDownloading {
+                        Button("Update to v\(store.updateLatestVersion) & Relaunch") {
+                            store.installUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                if store.updateDownloading {
+                    ProgressView(value: store.updateProgress)
+                        .frame(maxWidth: 300)
+                }
+                if !store.updateStatusText.isEmpty {
+                    Text(store.updateStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if store.updateAvailable && !store.updateReleaseNotes.isEmpty {
+                    ScrollView {
+                        Text(store.updateReleaseNotes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: 380, maxHeight: 110)
+                    .padding(8)
+                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

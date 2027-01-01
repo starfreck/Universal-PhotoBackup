@@ -1381,6 +1381,76 @@ async fn main() {
                     }
                 });
             }
+            WorkerCommand::CheckUpdate {
+                current_version,
+                flavor,
+                current_exe,
+            } => {
+                tokio::spawn(async move {
+                    match backup_core::updater::check_for_updates(
+                        &current_version,
+                        &flavor,
+                        current_exe.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(res) => emit_event(&WorkerEvent::UpdateStatus {
+                            current_version: res.current_version,
+                            latest_version: res.latest_version,
+                            update_available: res.update_available,
+                            release_notes: res.release_notes,
+                            asset_name: res.asset_name,
+                            asset_url: res.asset_url,
+                            asset_size: res.asset_size,
+                            package_type: res.package_type,
+                            package_label: res.package_label,
+                            html_url: res.html_url,
+                        }),
+                        Err(e) => emit_event(&WorkerEvent::Error {
+                            udid: "global".to_string(),
+                            message: e,
+                        }),
+                    }
+                });
+            }
+            WorkerCommand::InstallUpdate {
+                asset_url,
+                asset_name,
+                package_type,
+                current_exe,
+            } => {
+                tokio::spawn(async move {
+                    let mut last_emit = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    match backup_core::updater::download_and_install_update(
+                        &asset_url,
+                        &asset_name,
+                        &package_type,
+                        current_exe.as_deref(),
+                        |dl, tot| {
+                            if last_emit.elapsed().as_millis() >= 150 || (tot > 0 && dl >= tot) {
+                                last_emit = std::time::Instant::now();
+                                emit_event(&WorkerEvent::UpdateProgress {
+                                    downloaded_bytes: dl,
+                                    total_bytes: tot,
+                                });
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok((message, relaunch_path)) => emit_event(&WorkerEvent::UpdateReadyToRelaunch {
+                            message,
+                            relaunch_path,
+                        }),
+                        Err(e) => emit_event(&WorkerEvent::Error {
+                            udid: "global".to_string(),
+                            message: e,
+                        }),
+                    }
+                });
+            }
             WorkerCommand::AiListSkipped { udid, backup_dir } => {
                 tokio::task::spawn_blocking(move || {
                     let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
