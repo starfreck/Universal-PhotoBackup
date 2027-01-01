@@ -783,6 +783,8 @@ where
             "backup finished: copied={copied_count} skipped={skipped_count} failed={failed_count} dedup_saved_bytes={dedup_bytes_run}"
         ),
     );
+    let bdir_clean = backup_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || cleanup_os_metadata_files(&bdir_clean)).await;
 
     Ok((copied_count, skipped_count, failed_count))
 }
@@ -895,6 +897,8 @@ where
     } else {
         0
     };
+    let bdir_clean = backup_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || cleanup_os_metadata_files(&bdir_clean)).await;
 
     Ok((
         verified_count,
@@ -957,12 +961,23 @@ fn canonical_media_stem(stem: &str) -> String {
     }
 }
 
-fn collect_backup_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+fn is_os_metadata_junk(name: &str) -> bool {
+    name == ".DS_Store" || name.starts_with("._")
+}
+
+fn collect_backup_files_recursive(
+    base: &Path,
+    dir: &Path,
+    mut out: Option<&mut Vec<(PathBuf, String)>>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut removed = 0usize;
     for entry in entries.flatten() {
-        if entry.file_name().to_str().is_some_and(crate::lock::is_meta_dir_name) {
+        let fname_os = entry.file_name();
+        let fname = fname_os.to_str();
+        if fname.is_some_and(crate::lock::is_meta_dir_name) {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -970,26 +985,41 @@ fn collect_backup_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(PathBu
         };
         let path = entry.path();
         if ft.is_dir() {
-            collect_backup_files_recursive(base, &path, out);
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(base)
-        {
-            out.push((path.clone(), rel.to_string_lossy().replace('\\', "/")));
+            removed += collect_backup_files_recursive(base, &path, out.as_deref_mut());
+        } else if ft.is_file() {
+            if fname.is_some_and(is_os_metadata_junk) {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+                continue;
+            }
+            if let Some(vec) = out.as_deref_mut()
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                vec.push((path, rel_str));
+            }
         }
     }
+    removed
 }
 
-/// Single-pass set of existing normalized relative paths in `backup_dir` (excludes metadata dirs).
+/// Removes macOS AppleDouble (`._*`) and `.DS_Store` files inside `backup_dir` (excluding `.uphotobackup`).
+pub fn cleanup_os_metadata_files(backup_dir: &Path) -> usize {
+    collect_backup_files_recursive(backup_dir, backup_dir, None)
+}
+
+/// Single-pass set of existing normalized relative paths in `backup_dir` (excludes metadata dirs, prunes `._*`/`.DS_Store`).
 pub(crate) fn collect_existing_rel_paths(backup_dir: &Path) -> HashSet<String> {
     let mut all_files = Vec::new();
-    collect_backup_files_recursive(backup_dir, backup_dir, &mut all_files);
+    collect_backup_files_recursive(backup_dir, backup_dir, Some(&mut all_files));
     all_files.into_iter().map(|(_, rel)| rel).collect()
 }
 
 /// Removes `.AAE` sidecar files in `backup_dir` (including subfolders) that no longer have a matching media file stem.
 pub fn prune_orphan_aae(backup_dir: &Path, index: &mut BackupIndex) -> Result<usize, BackupError> {
     let mut all_files = Vec::new();
-    collect_backup_files_recursive(backup_dir, backup_dir, &mut all_files);
+    collect_backup_files_recursive(backup_dir, backup_dir, Some(&mut all_files));
     let mut media_stems = HashSet::new();
     let mut aae_files = Vec::new();
 
@@ -1752,6 +1782,9 @@ where
         }
     }
 
+    let bdir_clean = backup_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || cleanup_os_metadata_files(&bdir_clean)).await;
+
     Ok(ImportReport {
         imported_count,
         deduped_count,
@@ -2158,4 +2191,35 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_removes_appledouble_and_ds_store_keeps_media_and_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = crate::lock::ensure_folder_lock(tmp.path(), "TEST_CLEANUP").unwrap();
+        let sub = tmp.path().join("2025").join("01");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        std::fs::write(tmp.path().join("._IMG_0001.JPG"), b"junk1").unwrap();
+        std::fs::write(tmp.path().join(".DS_Store"), b"junk2").unwrap();
+        std::fs::write(tmp.path().join("IMG_0001.JPG"), b"photo1").unwrap();
+        std::fs::write(sub.join("._IMG_0002.HEIC"), b"junk3").unwrap();
+        std::fs::write(sub.join(".DS_Store"), b"junk4").unwrap();
+        std::fs::write(sub.join("IMG_0002.HEIC"), b"photo2").unwrap();
+
+        let removed = cleanup_os_metadata_files(tmp.path());
+        assert_eq!(removed, 4);
+        assert!(!tmp.path().join("._IMG_0001.JPG").exists());
+        assert!(!tmp.path().join(".DS_Store").exists());
+        assert!(!sub.join("._IMG_0002.HEIC").exists());
+        assert!(!sub.join(".DS_Store").exists());
+        assert!(tmp.path().join("IMG_0001.JPG").exists());
+        assert!(sub.join("IMG_0002.HEIC").exists());
+        assert!(meta.join(crate::lock::UDID_FILE_NAME).exists());
+        assert!(meta.join(".metadata_never_index").exists());
+    }
 }
