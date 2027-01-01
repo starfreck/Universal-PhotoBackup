@@ -247,6 +247,12 @@ struct DeviceDetailView: View {
                                 Text("Originals are being transferred and hashed with BLAKE3.")
                             }
                         }
+                    } else if session.isDriveDisconnected {
+                        ContentUnavailableView(
+                            "External Drive Disconnected",
+                            systemImage: "externaldrive.badge.xmark",
+                            description: Text("Connect the drive containing \(cfg.backupDir), then click Scan.")
+                        )
                     } else if session.items.isEmpty {
                         ContentUnavailableView(
                             "Ready to Scan",
@@ -518,9 +524,11 @@ struct DeviceDetailView: View {
                         }
                     }
                 }
+                .disabled(session.isDriveDisconnected)
                 Button("Verify", systemImage: "checkmark.shield") {
                     session.verify(cfg: cfg)
                 }
+                .disabled(session.isDriveDisconnected)
                 Button("Scan", systemImage: "arrow.clockwise") {
                     session.scan(cfg: cfg)
                 }
@@ -566,7 +574,7 @@ struct DeviceDetailView: View {
                     }
                     .labelStyle(.titleAndIcon)
                     .buttonStyle(.borderedProminent)
-                    .disabled(session.device.connection == "offline")
+                    .disabled(session.device.connection == "offline" || session.isDriveDisconnected)
                 }
             }
         }

@@ -104,6 +104,7 @@ public sealed partial class MainWindow : Window
     private bool _isImporting;
     private bool _isCancelling;
     private bool _isPaused;
+    private bool _isDriveDisconnected;
     private double _completedBytes;
     private double _totalPendingBytes;
     private readonly Stopwatch _transferWatch = new();
@@ -292,10 +293,10 @@ public sealed partial class MainWindow : Window
             FilterBox.SelectedIndex = 0;
         }
 
-        ImportBtn.IsEnabled = hasFolder;
-        VerifyBtn.IsEnabled = hasFolder;
+        ImportBtn.IsEnabled = hasFolder && !_isDriveDisconnected;
+        VerifyBtn.IsEnabled = hasFolder && !_isDriveDisconnected;
         ScanBtn.IsEnabled = hasFolder;
-        BackupBtn.IsEnabled = hasFolder && !offline && !_isCancelling;
+        BackupBtn.IsEnabled = hasFolder && !offline && !_isCancelling && !_isDriveDisconnected;
         MoreBtn.IsEnabled = hasFolder;
         if (FreePhoneMenuItem is not null) FreePhoneMenuItem.IsEnabled = hasFolder && !offline;
         if (!hasFolder || offline)
@@ -381,6 +382,10 @@ public sealed partial class MainWindow : Window
                 OnScanClick(this, new RoutedEventArgs());
                 if (_autoBackup && !IsOffline()) OnBackupClick(this, new RoutedEventArgs());
             }
+        }
+        else if (_isDriveDisconnected && !string.IsNullOrEmpty(_backupDir) && Directory.Exists(_backupDir))
+        {
+            OnScanClick(this, new RoutedEventArgs());
         }
     }
 
@@ -472,6 +477,7 @@ public sealed partial class MainWindow : Window
     {
         if (type == "scan_complete")
         {
+            _isDriveDisconnected = false;
             _items.Clear();
             foreach (var it in root.GetProperty("items").EnumerateArray())
             {
@@ -772,6 +778,15 @@ public sealed partial class MainWindow : Window
             }
             RefreshViews();
         }
+        else if (type == "drive_disconnected")
+        {
+            SetRunning(false);
+            _aiIndexing = false;
+            _isDriveDisconnected = true;
+            var path = root.TryGetProperty("backup_dir", out var bd) ? (bd.GetString() ?? _backupDir ?? "") : (_backupDir ?? "");
+            StatusText.Text = $"External drive disconnected ({Path.GetFileName(path)})";
+            UpdateFolderGateUI();
+        }
         else if (type == "error")
         {
             _aiDownloading = false;
@@ -918,6 +933,12 @@ public sealed partial class MainWindow : Window
             EmptyIcon.Glyph = "\uE896";
             EmptyTitle.Text = "Backing Up Photos...";
             EmptyDesc.Text = "Originals are being transferred and hashed with BLAKE3.";
+        }
+        else if (_isDriveDisconnected)
+        {
+            EmptyIcon.Glyph = "\uEDA2";
+            EmptyTitle.Text = "External Drive Disconnected";
+            EmptyDesc.Text = $"Connect the external drive containing {_backupDir}, then click Scan.";
         }
         else if (_items.Count == 0)
         {
@@ -1393,6 +1414,7 @@ public sealed partial class MainWindow : Window
     private void OnScanClick(object sender, RoutedEventArgs e)
     {
         if (_activeUdid is null || _backupDir is null) return;
+        _isDriveDisconnected = false;
         EnsureWorkerStarted();
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
         _worker?.Send(new { type = "ai_status", udid = _activeUdid, backup_dir = _backupDir });

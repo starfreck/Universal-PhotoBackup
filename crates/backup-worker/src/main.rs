@@ -58,6 +58,17 @@ async fn stop_ai_task(
     }
 }
 
+fn check_drive_mounted(udid: &str, backup_dir: &std::path::Path) -> bool {
+    if backup_dir.exists() {
+        return true;
+    }
+    emit_event(&WorkerEvent::DriveDisconnected {
+        udid: udid.to_string(),
+        backup_dir: backup_dir.to_path_buf(),
+    });
+    false
+}
+
 async fn connect_live_source(udid: &str) -> Result<Arc<dyn MediaSource>, String> {
     if is_android_udid(udid) {
         let android = AndroidMediaSource::connect_by_udid(udid)
@@ -204,6 +215,9 @@ async fn main() {
                 }
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 let filter = MediaFilter {
                     include_videos,
                     include_aae,
@@ -299,6 +313,9 @@ async fn main() {
                 }
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 let source = match get_or_connect_source(&mut source_cache, &udid, mock_source_dir).await {
                     Ok(s) => s,
                     Err(message) => {
@@ -432,6 +449,9 @@ async fn main() {
                 }
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 match verify_backup_with_progress(
                     &udid,
                     &backup_dir,
@@ -500,6 +520,9 @@ async fn main() {
                 }
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 let source = match get_or_connect_source(&mut source_cache, &udid, mock_source_dir).await {
                     Ok(s) => s,
                     Err(message) => {
@@ -547,6 +570,9 @@ async fn main() {
                 }
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 let filter = MediaFilter {
                     include_videos,
                     include_aae,
@@ -590,6 +616,9 @@ async fn main() {
             } => {
                 if let Some(h) = active_thumb_task.take() {
                     h.abort();
+                }
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
                 }
                 let udid_clone = udid.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -664,6 +693,9 @@ async fn main() {
             }
             WorkerCommand::AiStartIndex { udid, backup_dir } => {
                 stop_ai_task(&mut active_ai_task).await;
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
                 if !is_ai_ready() {
                     emit_event(&WorkerEvent::Error {
                         udid,

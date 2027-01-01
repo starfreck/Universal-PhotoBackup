@@ -88,6 +88,7 @@ where
 
     let idx = BackupIndex::open(&meta_dir)?;
     let known = idx.load_known_map()?;
+    let existing_files = crate::sync::collect_existing_rel_paths(backup_dir);
     let mut ai_db = AiDatabase::open_for_backup(backup_dir)?;
     let already_done = ai_db.indexed_hashes(MODEL_ID)?;
 
@@ -107,9 +108,8 @@ where
         if already_done.contains(&info.blake3_hex) {
             continue;
         }
-        let local_path = backup_dir.join(&info.dest_name);
-        if local_path.exists() {
-            unique_work.push((info.blake3_hex, local_path));
+        if existing_files.contains(&info.dest_name.replace('\\', "/")) {
+            unique_work.push((info.blake3_hex, backup_dir.join(&info.dest_name)));
         }
     }
 
@@ -130,31 +130,51 @@ where
     let mut cancelled = false;
     let mut pending_batch: Vec<(String, Vec<f32>)> = Vec::with_capacity(8);
 
-    for (hash, local_path) in unique_work {
-        if *cancel.borrow() {
-            cancelled = true;
-            break;
-        }
-
-        let Some(img) = decode_local_image_for_ai(&local_path, &scratch_dir) else {
-            failed += 1;
-            continue;
-        };
-
-        match engine.embed_image(&img) {
-            Ok(vec) => {
-                pending_batch.push((hash, vec));
-                done_count += 1;
-                if pending_batch.len() >= 8 {
-                    ai_db.upsert_batch(MODEL_ID, &pending_batch)?;
-                    pending_batch.clear();
-                    on_progress(done_count, total_indexable);
+    // One sequential prefetch/decode thread overlaps external HDD reads with ONNX inference.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Option<image::DynamicImage>)>(4);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for (hash, local_path) in unique_work {
+                if *cancel.borrow() {
+                    break;
+                }
+                let decoded = decode_local_image_for_ai(&local_path, &scratch_dir);
+                if tx.send((hash, decoded)).is_err() {
+                    break;
                 }
             }
-            Err(_) => {
+        });
+
+        while let Ok((hash, decoded)) = rx.recv() {
+            if *cancel.borrow() {
+                cancelled = true;
+                break;
+            }
+            let Some(img) = decoded else {
                 failed += 1;
+                continue;
+            };
+            match engine.embed_image(&img) {
+                Ok(vec) => {
+                    pending_batch.push((hash, vec));
+                    done_count += 1;
+                    if pending_batch.len() >= 8 {
+                        if let Err(err) = ai_db.upsert_batch(MODEL_ID, &pending_batch) {
+                            eprintln!("AI batch commit error: {err}");
+                        }
+                        pending_batch.clear();
+                        on_progress(done_count, total_indexable);
+                    }
+                }
+                Err(_) => {
+                    failed += 1;
+                }
             }
         }
+    });
+
+    if *cancel.borrow() {
+        cancelled = true;
     }
 
     if !pending_batch.is_empty() {

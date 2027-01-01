@@ -51,6 +51,8 @@ impl BackupIndex {
         conn.execute_batch(
             "PRAGMA journal_mode=DELETE;
              PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-16384;
+             PRAGMA temp_store=MEMORY;
              PRAGMA busy_timeout=5000;",
         )?;
 

@@ -275,6 +275,7 @@ final class DeviceSession: ObservableObject {
     @Published var isImporting = false
     @Published var isCancelling = false
     @Published var isPaused = false
+    @Published var isDriveDisconnected = false
     @Published var statusLine = "Ready. Click Scan to load photos"
     @Published var activityDetail = ""
     @Published var progressValue: Double = 0
@@ -334,6 +335,7 @@ final class DeviceSession: ObservableObject {
 
     func scan(cfg: DeviceConfig) {
         lastConfig = cfg
+        isDriveDisconnected = false
         statusLine = "Scanning iPhone DCIM..."
         var cmd: [String: Any] = [
             "type": "scan",
@@ -664,6 +666,7 @@ final class DeviceSession: ObservableObject {
         guard let type = event["type"] as? String else { return }
         switch type {
         case "scan_complete":
+            self.isDriveDisconnected = false
             if let data = try? JSONSerialization.data(withJSONObject: event["items"] ?? []),
                var decoded = try? JSONDecoder().decode([MediaItemInfo].self, from: data) {
                 for i in decoded.indices where lastRunFailedPaths.contains(decoded[i].remotePath) && decoded[i].status == .pending {
@@ -847,6 +850,15 @@ final class DeviceSession: ObservableObject {
             let moved = event["moved_count"] as? Int ?? 0
             statusLine = "Migrated \(moved) files safely"
             if let cfg = lastConfig { scan(cfg: cfg) }
+        case "drive_disconnected":
+            isRunning = false
+            isVerifying = false
+            isImporting = false
+            isCancelling = false
+            aiIndexing = false
+            isDriveDisconnected = true
+            let path = event["backup_dir"] as? String ?? (lastConfig?.backupDir ?? "")
+            statusLine = "External drive disconnected (\(URL(fileURLWithPath: path).lastPathComponent))"
         case "ai_status":
             self.aiReady = event["ready"] as? Bool ?? false
             self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
@@ -1237,6 +1249,10 @@ final class AppStore: ObservableObject {
                             s.scan(cfg: cfg)
                             if dev.connection != "offline" && cfg.autoBackup { s.startBackup(cfg: cfg) }
                         }
+                    } else if existing.isDriveDisconnected,
+                              let cfg = configs[dev.udid],
+                              FileManager.default.fileExists(atPath: cfg.backupDir) {
+                        existing.scan(cfg: cfg)
                     }
                 } else {
                     let s = DeviceSession(device: dev, workerURL: workerURL)

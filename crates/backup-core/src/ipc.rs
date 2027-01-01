@@ -264,6 +264,10 @@ pub enum WorkerEvent {
         udid: String,
         moved_count: usize,
     },
+    DriveDisconnected {
+        udid: String,
+        backup_dir: PathBuf,
+    },
     AiStatus {
         udid: String,
         ready: bool,

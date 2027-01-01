@@ -327,7 +327,7 @@ where
             return Ok((existing_dest, blake3_hex, total_written, true));
         }
 
-        tmp_file.sync_all().await?;
+        tmp_file.flush().await?;
         let std_file = tmp_file.into_std().await;
         if mtime_secs > 0 {
             let captured = UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs as u64);
@@ -352,16 +352,16 @@ where
     result
 }
 
-/// Checks whether a remote file is already backed up and present on disk.
+/// Checks whether a remote file is already backed up and present in the pre-scanned directory set.
 fn is_already_backed_up(
     remote: &RemoteMediaFile,
     known: &HashMap<String, KnownFile>,
-    backup_dir: &Path,
+    existing_files: &HashSet<String>,
 ) -> Option<String> {
     let entry = known.get(&remote.remote_path)?;
     if entry.file_size == remote.size
         && entry.mtime_secs == remote.mtime_secs
-        && backup_dir.join(&entry.dest_name).exists()
+        && existing_files.contains(&entry.dest_name.replace('\\', "/"))
     {
         Some(entry.dest_name.clone())
     } else {
@@ -381,14 +381,20 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
     let known = index.load_known_map()?;
     let dir_cache = index.load_dir_cache()?;
 
-    let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
+    let bdir_clone = backup_dir.to_path_buf();
+    let existing_fut = tokio::task::spawn_blocking(move || collect_existing_rel_paths(&bdir_clone));
+    let (media_res, existing_res) =
+        tokio::join!(source.list_media_cached(filter, &known, &dir_cache), existing_fut);
+    let (remote_files, updated_dirs) = media_res?;
+    let existing_files = existing_res.unwrap_or_default();
+
     index.upsert_dir_cache(&updated_dirs)?;
     let mut on_device = HashSet::with_capacity(remote_files.len());
     let mut items: Vec<MediaItemInfo> = remote_files
         .into_iter()
         .map(|rf| {
             on_device.insert(rf.remote_path.clone());
-            let dest_name = is_already_backed_up(&rf, &known, backup_dir);
+            let dest_name = is_already_backed_up(&rf, &known, &existing_files);
             let status = if dest_name.is_some() {
                 FileStatus::BackedUp
             } else {
@@ -407,7 +413,9 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
 
     // Include archived items: present in backup folder + index.db, but removed from iPhone.
     for (remote_path, entry) in &known {
-        if !on_device.contains(remote_path) && backup_dir.join(&entry.dest_name).exists() {
+        if !on_device.contains(remote_path)
+            && existing_files.contains(&entry.dest_name.replace('\\', "/"))
+        {
             items.push(MediaItemInfo {
                 remote_path: remote_path.clone(),
                 file_name: entry.dest_name.clone(),
@@ -423,7 +431,7 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
 }
 
 /// Scans an already-locked backup folder offline (when no physical device is connected)
-/// using `.iphone-backup/index.db` and verifying which files exist on disk.
+/// using `.uphotobackup/index.db` and a single-pass directory walk.
 pub fn scan_offline_folder(
     udid: &str,
     backup_dir: &Path,
@@ -432,13 +440,14 @@ pub fn scan_offline_folder(
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
+    let existing_files = collect_existing_rel_paths(backup_dir);
     let mut items = Vec::with_capacity(known.len());
 
     for (remote_path, entry) in known {
         if !is_supported_media(&entry.dest_name, filter) {
             continue;
         }
-        if !backup_dir.join(&entry.dest_name).exists() {
+        if !existing_files.contains(&entry.dest_name.replace('\\', "/")) {
             continue;
         }
         let leaf = Path::new(&entry.dest_name)
@@ -533,7 +542,12 @@ where
     let known = index.load_known_map()?;
     let stats = index.load_summary_stats()?;
     let dir_cache = index.load_dir_cache()?;
-    let (remote_files, updated_dirs) = source.list_media_cached(filter, &known, &dir_cache).await?;
+    let bdir_clone = backup_dir.to_path_buf();
+    let existing_fut = tokio::task::spawn_blocking(move || collect_existing_rel_paths(&bdir_clone));
+    let (media_res, existing_res) =
+        tokio::join!(source.list_media_cached(filter, &known, &dir_cache), existing_fut);
+    let (remote_files, updated_dirs) = media_res?;
+    let existing_files = existing_res.unwrap_or_default();
     index.upsert_dir_cache(&updated_dirs)?;
 
     let free_space_bytes = available_disk_bytes(backup_dir);
@@ -542,7 +556,7 @@ where
     let mut backed_up_files = 0usize;
     let mut pending_bytes = 0u64;
     for rf in &remote_files {
-        let dest = is_already_backed_up(rf, &known, backup_dir);
+        let dest = is_already_backed_up(rf, &known, &existing_files);
         let included = only_remote_paths.is_none_or(|set| set.contains(&rf.remote_path));
         let status = if dest.is_some() {
             backed_up_files += 1;
@@ -606,7 +620,7 @@ where
         {
             continue;
         }
-        if is_already_backed_up(&rf, &known, backup_dir).is_some() {
+        if is_already_backed_up(&rf, &known, &existing_files).is_some() {
             skipped_count += 1;
             continue;
         }
@@ -948,18 +962,28 @@ fn collect_backup_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(PathBu
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         if entry.file_name().to_str().is_some_and(crate::lock::is_meta_dir_name) {
             continue;
         }
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
             collect_backup_files_recursive(base, &path, out);
-        } else if path.is_file()
+        } else if ft.is_file()
             && let Ok(rel) = path.strip_prefix(base)
         {
             out.push((path.clone(), rel.to_string_lossy().replace('\\', "/")));
         }
     }
+}
+
+/// Single-pass set of existing normalized relative paths in `backup_dir` (excludes metadata dirs).
+pub(crate) fn collect_existing_rel_paths(backup_dir: &Path) -> HashSet<String> {
+    let mut all_files = Vec::new();
+    collect_backup_files_recursive(backup_dir, backup_dir, &mut all_files);
+    all_files.into_iter().map(|(_, rel)| rel).collect()
 }
 
 /// Removes `.AAE` sidecar files in `backup_dir` (including subfolders) that no longer have a matching media file stem.

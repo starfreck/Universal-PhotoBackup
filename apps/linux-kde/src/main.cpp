@@ -38,6 +38,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool isCancelling READ isCancelling NOTIFY runningChanged)
     Q_PROPERTY(bool isPaused READ isPaused NOTIFY runningChanged)
     Q_PROPERTY(bool isOffline READ isOffline NOTIFY settingsChanged)
+    Q_PROPERTY(bool isDriveDisconnected READ isDriveDisconnected NOTIFY settingsChanged)
     Q_PROPERTY(bool isAndroid READ isAndroid NOTIFY settingsChanged)
     Q_PROPERTY(double progressValue READ progressValue NOTIFY progressChanged)
     Q_PROPERTY(QString filterMode READ filterMode WRITE setFilterMode NOTIFY filterChanged)
@@ -129,6 +130,7 @@ public:
     bool isImporting() const { return isImporting_; }
     bool isCancelling() const { return isCancelling_; }
     bool isPaused() const { return isPaused_; }
+    bool isDriveDisconnected() const { return isDriveDisconnected_; }
     bool isOffline() const {
         for (const auto& v : devices_) {
             const QVariantMap m = v.toMap();
@@ -307,6 +309,8 @@ public:
                 } else if (wasOffline && !isOffline()) {
                     scan();
                 }
+            } else if (isDriveDisconnected_ && !backupDir_.isEmpty() && QFileInfo::exists(backupDir_)) {
+                scan();
             }
         });
         QStringList args{"--list-devices"};
@@ -435,6 +439,8 @@ public:
 
     Q_INVOKABLE void scan() {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        isDriveDisconnected_ = false;
+        emit settingsChanged();
         send({{"type", "scan"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
         send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
     }
@@ -788,6 +794,8 @@ private:
     void handleEvent(const QJsonObject& ev) {
         const QString type = ev["type"].toString();
         if (type == "scan_complete") {
+            isDriveDisconnected_ = false;
+            emit settingsChanged();
             items_.clear();
             for (const auto& v : ev["items"].toArray()) {
                 QVariantMap m = v.toObject().toVariantMap();
@@ -1002,6 +1010,19 @@ private:
                 if (!rp.isEmpty()) aiSearchScores_[rp] = m["score"].toDouble(0.0);
             }
             rebuildFiltered();
+        } else if (type == "drive_disconnected") {
+            isRunning_ = false;
+            isVerifying_ = false;
+            isImporting_ = false;
+            isCancelling_ = false;
+            aiIndexing_ = false;
+            isDriveDisconnected_ = true;
+            const QString bpath = ev["backup_dir"].toString(backupDir_);
+            statusLine_ = QString("External drive disconnected (%1)").arg(QDir(bpath).dirName());
+            emit runningChanged();
+            emit aiChanged();
+            emit settingsChanged();
+            emit statusChanged();
         } else if (type == "error") {
             aiDownloading_ = false;
             aiIndexing_ = false;
@@ -1043,6 +1064,7 @@ private:
     bool isImporting_{false};
     bool isCancelling_{false};
     bool isPaused_{false};
+    bool isDriveDisconnected_{false};
     double progressValue_{0.0};
     double completedBytes_{0.0};
     double totalPendingBytes_{0.0};

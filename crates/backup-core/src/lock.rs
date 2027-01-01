@@ -54,6 +54,12 @@ pub fn ensure_folder_lock(backup_dir: &Path, udid: &str) -> Result<PathBuf, Back
         hide_on_windows(&meta_dir);
     }
 
+    // Prevent macOS Spotlight (mds) from thrashing SQLite DBs and tmp_* staging files on external drives.
+    let no_index = meta_dir.join(".metadata_never_index");
+    if !no_index.exists() {
+        let _ = fs::write(&no_index, b"");
+    }
+
     let udid_path = meta_dir.join(UDID_FILE_NAME);
     if udid_path.exists() {
         let found = fs::read_to_string(&udid_path)?.trim().to_string();
@@ -107,3 +113,16 @@ fn hide_on_windows(path: &Path) {
 
 #[cfg(not(windows))]
 fn hide_on_windows(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_lock_writes_udid_and_spotlight_sentinel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = ensure_folder_lock(tmp.path(), "UDID_EXT_1").unwrap();
+        assert!(meta.join(UDID_FILE_NAME).exists());
+        assert!(meta.join(".metadata_never_index").exists());
+    }
+}

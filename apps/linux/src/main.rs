@@ -137,6 +137,7 @@ struct DeviceSession {
     is_importing: bool,
     is_cancelling: bool,
     is_paused: bool,
+    is_drive_disconnected: bool,
     status_line: String,
     progress_fraction: f64,
     completed_bytes: u64,
@@ -243,6 +244,7 @@ impl DeviceSession {
             is_importing: false,
             is_cancelling: false,
             is_paused: false,
+            is_drive_disconnected: false,
             status_line: "Ready. Click Scan to load photos".into(),
             progress_fraction: 0.0,
             completed_bytes: 0,
@@ -265,6 +267,7 @@ impl DeviceSession {
     }
 
     fn scan(&mut self, cfg: &DeviceConfig) {
+        self.is_drive_disconnected = false;
         self.status_line = "Scanning iPhone DCIM...".into();
         let udid = self.device.udid.clone();
         let bdir = cfg.backup_dir.clone();
@@ -1055,16 +1058,16 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             if is_android && f_aae.is_active() {
                 f_all.set_active(true);
             }
-            import_btn.set_sensitive(has_folder);
-            verify_btn.set_sensitive(has_folder);
+            import_btn.set_sensitive(has_folder && !sess.is_drive_disconnected);
+            verify_btn.set_sensitive(has_folder && !sess.is_drive_disconnected);
             scan_btn.set_sensitive(has_folder);
-            free_phone_btn.set_sensitive(has_folder && !is_offline && !sess.is_running);
+            free_phone_btn.set_sensitive(has_folder && !is_offline && !sess.is_running && !sess.is_drive_disconnected);
             let failed_cnt = sess.items.iter().filter(|i| i.status == FileStatus::Failed).count();
-            retry_failed_btn.set_visible(has_folder && !is_offline && failed_cnt > 0 && !sess.is_running);
+            retry_failed_btn.set_visible(has_folder && !is_offline && !sess.is_drive_disconnected && failed_cnt > 0 && !sess.is_running);
             if failed_cnt > 0 {
                 retry_failed_btn.set_label(&format!("Retry Failed ({failed_cnt})"));
             }
-            backup_btn.set_sensitive(has_folder && !is_offline && !sess.is_cancelling);
+            backup_btn.set_sensitive(has_folder && !is_offline && !sess.is_cancelling && !sess.is_drive_disconnected);
 
             if !has_folder {
                 title_widget.set_title(&sess.device.name);
@@ -1833,6 +1836,14 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             let udids: Vec<String> = st.sessions.keys().cloned().collect();
             for udid in udids {
                 let cfg_opt = st.configs.get(&udid).cloned();
+                if let Some(cfg) = &cfg_opt
+                    && let Some(s) = st.sessions.get_mut(&udid)
+                    && s.is_drive_disconnected
+                    && cfg.backup_dir.exists()
+                {
+                    s.scan(cfg);
+                    changed = true;
+                }
                 let mut drained = Vec::new();
                 if let Some(sess) = st.sessions.get(&udid)
                     && let Some(w) = &sess.worker
@@ -1943,6 +1954,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             mut items,
                             ..
                         } => {
+                            sess.is_drive_disconnected = false;
                             for it in &mut items {
                                 if it.status == FileStatus::Pending
                                     && sess.last_run_failed_paths.contains(&it.remote_path)
@@ -2125,6 +2137,19 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             if let Some(cfg) = &cfg_opt {
                                 sess.scan(cfg);
                             }
+                        }
+                        WorkerEvent::DriveDisconnected { backup_dir, .. } => {
+                            sess.is_running = false;
+                            sess.is_verifying = false;
+                            sess.is_importing = false;
+                            sess.is_cancelling = false;
+                            sess.ai_indexing = false;
+                            sess.is_drive_disconnected = true;
+                            let name = backup_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("drive");
+                            sess.status_line = format!("External drive disconnected ({name})");
                         }
                         WorkerEvent::ImportComplete {
                             imported_count,

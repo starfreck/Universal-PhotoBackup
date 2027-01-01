@@ -77,32 +77,32 @@ Kirigami.ApplicationWindow {
     pageStack.initialPage: Kirigami.Page {
         title: bridge.activeDeviceName
         actions: [
-            Kirigami.Action { text: "Import Folder"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0; onTriggered: importDialog.open() },
-            Kirigami.Action { text: "Import .zip"; icon.name: "application-zip"; enabled: bridge.backupDir.length > 0; onTriggered: zipDialog.open() },
-            Kirigami.Action { text: "Verify"; icon.name: "security-high"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.verify() },
+            Kirigami.Action { text: "Import Folder"; icon.name: "folder-open"; enabled: bridge.backupDir.length > 0 && !bridge.isDriveDisconnected; onTriggered: importDialog.open() },
+            Kirigami.Action { text: "Import .zip"; icon.name: "application-zip"; enabled: bridge.backupDir.length > 0 && !bridge.isDriveDisconnected; onTriggered: zipDialog.open() },
+            Kirigami.Action { text: "Verify"; icon.name: "security-high"; enabled: bridge.backupDir.length > 0 && !bridge.isDriveDisconnected; onTriggered: bridge.verify() },
             Kirigami.Action { text: "Scan"; icon.name: "view-refresh"; enabled: bridge.backupDir.length > 0; onTriggered: bridge.scan() },
             Kirigami.Action {
                 text: "Retry Failed (" + bridge.failedCount + ")"
                 icon.name: "view-refresh"
-                visible: bridge.failedCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
+                visible: bridge.failedCount > 0 && !bridge.isRunning && !bridge.isOffline && !bridge.isDriveDisconnected && bridge.backupDir.length > 0
                 onTriggered: bridge.retryFailed()
             },
             Kirigami.Action {
                 text: "Free Phone Space"
                 icon.name: "edit-delete"
-                visible: bridge.backedUpCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
+                visible: bridge.backedUpCount > 0 && !bridge.isRunning && !bridge.isOffline && !bridge.isDriveDisconnected && bridge.backupDir.length > 0
                 onTriggered: freeSpaceDialog.open()
             },
             Kirigami.Action {
                 text: "Back Up Selected (" + root.selectedCount + ")"
                 icon.name: "emblem-ok"
-                visible: root.selectedCount > 0 && !bridge.isRunning && !bridge.isOffline && bridge.backupDir.length > 0
+                visible: root.selectedCount > 0 && !bridge.isRunning && !bridge.isOffline && !bridge.isDriveDisconnected && bridge.backupDir.length > 0
                 onTriggered: bridge.startBackupSelected(Object.keys(root.selectedPaths))
             },
             Kirigami.Action {
                 text: bridge.isCancelling ? "Pausing..." : (bridge.isRunning ? "Pause" : (bridge.isPaused ? "Resume" : "Start Backup"))
                 icon.name: bridge.isRunning ? "media-playback-pause" : "media-playback-start"
-                enabled: bridge.backupDir.length > 0 && !bridge.isOffline && !bridge.isCancelling
+                enabled: bridge.backupDir.length > 0 && !bridge.isOffline && !bridge.isCancelling && !bridge.isDriveDisconnected
                 onTriggered: bridge.isRunning ? bridge.cancel() : bridge.startBackup()
             },
             Kirigami.Action {
