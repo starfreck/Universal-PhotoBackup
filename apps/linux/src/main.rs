@@ -464,6 +464,7 @@ impl DeviceSession {
                 udid: self.device.udid.clone(),
                 backup_dir: cfg.backup_dir.clone(),
                 prune_orphan_aae: cfg.prune_orphan_aae,
+                sample_limit: None,
             });
         }
     }
@@ -3539,6 +3540,57 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 sess.scan(cfg);
                             }
                         }
+                        WorkerEvent::MirrorComplete {
+                            copied_count,
+                            skipped_count,
+                            failed_count,
+                            ..
+                        } => {
+                            sess.status_line = format!(
+                                "Mirror done: {copied_count} copied, {skipped_count} already present, {failed_count} failed"
+                            );
+                        }
+                        WorkerEvent::ExportComplete {
+                            exported_count,
+                            failed_count,
+                            ..
+                        } => {
+                            sess.status_line = format!(
+                                "Exported {exported_count} file(s){}",
+                                if failed_count > 0 { format!(" ({failed_count} failed)") } else { String::new() }
+                            );
+                        }
+                        WorkerEvent::AiSkippedList { items, .. } => {
+                            let body = if items.is_empty() {
+                                "No unreadable files recorded.".to_string()
+                            } else {
+                                items
+                                    .iter()
+                                    .map(|i| format!("{} ({})", i.rel_path, i.reason))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            };
+                            pending_import_alert = Some((format!("Unreadable Files ({})", items.len()), body));
+                        }
+                        WorkerEvent::AiDuplicatesList { groups, .. } => {
+                            let body = if groups.is_empty() {
+                                "No near-duplicates found (similarity >= 0.96 within 24h).".to_string()
+                            } else {
+                                groups
+                                    .iter()
+                                    .take(25)
+                                    .map(|g| {
+                                        g.items
+                                            .iter()
+                                            .map(|i| i.dest_name.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("  ≈  ")
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n")
+                            };
+                            pending_import_alert = Some((format!("Near-Duplicate Groups ({})", groups.len()), body));
+                        }
                         WorkerEvent::Error { message, .. } => {
                             let was_ai = sess.ai_indexing;
                             sess.ai_indexing = false;
@@ -4373,6 +4425,72 @@ fn open_settings_dialog(
         });
     }
 
+    let ai_tools_row = adw::ActionRow::builder()
+        .title("Library Tools")
+        .subtitle("Quick verify, unreadable files, and near-duplicate groups")
+        .build();
+    let quick_verify_btn = gtk4::Button::builder().label("Quick Verify (200)").valign(gtk4::Align::Center).build();
+    let unreadable_btn = gtk4::Button::builder().label("Unreadable Files").valign(gtk4::Align::Center).build();
+    let dups_btn = gtk4::Button::builder().label("Near-Duplicates").valign(gtk4::Align::Center).build();
+    ai_tools_row.add_suffix(&quick_verify_btn);
+    ai_tools_row.add_suffix(&unreadable_btn);
+    ai_tools_row.add_suffix(&dups_btn);
+    {
+        let st_q = Rc::clone(&state);
+        quick_verify_btn.connect_clicked(move |_| {
+            let mut st = st_q.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::VerifyBackup {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                    prune_orphan_aae: cfg.prune_orphan_aae,
+                    sample_limit: Some(200),
+                });
+            }
+        });
+    }
+    {
+        let st_u = Rc::clone(&state);
+        unreadable_btn.connect_clicked(move |_| {
+            let mut st = st_u.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::AiListSkipped {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                });
+            }
+        });
+    }
+    {
+        let st_d = Rc::clone(&state);
+        dups_btn.connect_clicked(move |_| {
+            let mut st = st_d.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::AiFindDuplicates {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                    min_similarity: Some(0.96),
+                    max_window_secs: Some(86_400),
+                });
+            }
+        });
+    }
+
     ai_group.add(&sw_ai);
     ai_group.add(&ai_pack_row);
     ai_group.add(&sw_ai_faces);
@@ -4380,6 +4498,7 @@ fn open_settings_dialog(
     ai_group.add(&ai_models_row);
     ai_group.add(&ai_dl_progress);
     ai_group.add(&ai_folder_row);
+    ai_group.add(&ai_tools_row);
     general_page.add(&ai_group);
 
     let dialog_alive = Rc::new(std::cell::Cell::new(true));

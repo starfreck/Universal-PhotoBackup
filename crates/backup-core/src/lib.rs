@@ -5,6 +5,7 @@ pub mod device;
 pub mod index;
 pub mod ipc;
 pub mod lock;
+pub mod power;
 pub mod sync;
 pub mod thumbnails;
 

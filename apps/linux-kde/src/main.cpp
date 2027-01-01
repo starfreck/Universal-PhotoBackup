@@ -1133,6 +1133,28 @@ public:
         }
     }
 
+    Q_INVOKABLE void quickVerify() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        send({{"type", "verify_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"prune_orphan_aae", pruneAae_}, {"sample_limit", 200}});
+    }
+    Q_INVOKABLE void mirrorTo(const QString& destDir) {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty() || destDir.isEmpty()) return;
+        send({{"type", "mirror_backup"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"dest_dir", destDir}});
+    }
+    Q_INVOKABLE void listSkippedFiles() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        send({{"type", "ai_list_skipped"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+    }
+    Q_INVOKABLE void findNearDuplicates() {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        send({{"type", "ai_find_duplicates"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"min_similarity", 0.96}, {"max_window_secs", 86400}});
+    }
+    Q_INVOKABLE void exportPathsTo(const QString& destDir, const QStringList& paths) {
+        if (activeUdid_.isEmpty() || backupDir_.isEmpty() || destDir.isEmpty() || paths.isEmpty()) return;
+        QJsonArray arr;
+        for (const auto& p : paths) arr.append(p);
+        send({{"type", "export_files"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"dest_dir", destDir}, {"remote_paths", arr}});
+    }
     Q_INVOKABLE void revealBackupDir() {
         if (!backupDir_.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(backupDir_));
     }
@@ -1659,6 +1681,32 @@ private:
             emit runningChanged();
             emit aiChanged();
             emit settingsChanged();
+            emit statusChanged();
+        } else if (type == "mirror_complete") {
+            statusLine_ = QString("Mirror done: %1 copied, %2 already present, %3 failed")
+                .arg(ev["copied_count"].toInt(0)).arg(ev["skipped_count"].toInt(0)).arg(ev["failed_count"].toInt(0));
+            emit statusChanged();
+        } else if (type == "export_complete") {
+            statusLine_ = QString("Exported %1 file(s)").arg(ev["exported_count"].toInt(0));
+            emit statusChanged();
+        } else if (type == "ai_skipped_list") {
+            QStringList lines;
+            for (const auto& v : ev["items"].toArray()) {
+                const QJsonObject o = v.toObject();
+                lines.append(QString("%1 (%2)").arg(o["rel_path"].toString(), o["reason"].toString()));
+            }
+            importAlertText_ = lines.isEmpty() ? QStringLiteral("No unreadable files recorded.") : lines.join("\n");
+            emit statusChanged();
+        } else if (type == "ai_duplicates_list") {
+            QStringList lines;
+            for (const auto& g : ev["groups"].toArray()) {
+                QStringList names;
+                for (const auto& it : g.toObject()["items"].toArray()) {
+                    names.append(it.toObject()["dest_name"].toString());
+                }
+                if (names.size() > 1) lines.append(names.join("  ≈  "));
+            }
+            importAlertText_ = lines.isEmpty() ? QStringLiteral("No near-duplicates found.") : lines.join("\n");
             emit statusChanged();
         } else if (type == "error") {
             const bool wasAiBusy = aiDownloading_ || aiIndexing_;

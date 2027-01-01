@@ -13,7 +13,7 @@ use crate::index::BackupIndex;
 use crate::lock::{INDEX_DB_NAME, META_DIR_NAME};
 
 pub const AI_DB_NAME: &str = "ai.db";
-pub const AI_SCHEMA_VERSION: u32 = 4;
+pub const AI_SCHEMA_VERSION: u32 = 5;
 const FACE_CLUSTER_COSINE_THRESHOLD: f32 = 0.42;
 
 /// One semantic search result matched against `.uphotobackup/index.db`.
@@ -130,6 +130,19 @@ impl AiDatabase {
                 "CREATE TABLE IF NOT EXISTS ai_meta (
                     key   TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );",
+            )?;
+        }
+        if version < 5 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ocr_scanned (
+                    blake3_hex TEXT PRIMARY KEY,
+                    char_count INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE VIRTUAL TABLE IF NOT EXISTS image_ocr_fts USING fts5(
+                    blake3_hex UNINDEXED,
+                    text
                 );",
             )?;
         }
@@ -277,6 +290,195 @@ impl AiDatabase {
             out.insert(row?);
         }
         Ok(out)
+    }
+
+    pub fn list_skipped(&self) -> Result<Vec<(String, String, String)>, BackupError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT blake3_hex, rel_path, reason FROM ai_skipped ORDER BY rel_path ASC")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn ocr_scanned_hashes(&self) -> Result<HashSet<String>, BackupError> {
+        let mut stmt = self.conn.prepare("SELECT blake3_hex FROM ocr_scanned")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_ocr_text(&mut self, blake3_hex: &str, text: Option<&str>) -> Result<(), BackupError> {
+        let now = unix_now();
+        let trimmed = text.map(str::trim).unwrap_or("");
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM image_ocr_fts WHERE blake3_hex = ?1", params![blake3_hex])?;
+        if !trimmed.is_empty() {
+            tx.execute(
+                "INSERT INTO image_ocr_fts (blake3_hex, text) VALUES (?1, ?2)",
+                params![blake3_hex, trimmed],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO ocr_scanned (blake3_hex, char_count, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(blake3_hex) DO UPDATE SET
+                char_count = excluded.char_count,
+                updated_at = excluded.updated_at",
+            params![blake3_hex, trimmed.len() as i64, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Searches indexed OCR text via SQLite FTS5, matching against `.uphotobackup/index.db`.
+    pub fn search_ocr_text(
+        &self,
+        backup_dir: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<AiSearchMatch>, BackupError> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|t| t.len() >= 2)
+            .collect();
+        if tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let fts_query = tokens
+            .iter()
+            .map(|t| format!("\"{t}\"*"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let by_hash = load_hash_to_files(backup_dir)?;
+        if by_hash.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = match self
+            .conn
+            .prepare("SELECT blake3_hex FROM image_ocr_fts WHERE image_ocr_fts MATCH ?1 LIMIT ?2")
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |r| r.get::<_, String>(0)) {
+            for row in rows.flatten() {
+                if !seen.insert(row.clone()) {
+                    continue;
+                }
+                if let Some(files) = by_hash.get(&row) {
+                    for (rp, dn) in files {
+                        out.push(AiSearchMatch {
+                            remote_path: rp.clone(),
+                            dest_name: dn.clone(),
+                            score: 1.0,
+                            timestamp_ms: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Finds visually near-duplicate / burst photo groups from existing embeddings within `max_window_secs`.
+    pub fn find_near_duplicates(
+        &self,
+        backup_dir: &Path,
+        model_id: &str,
+        min_similarity: f32,
+        max_window_secs: i64,
+    ) -> Result<Vec<crate::ipc::AiDuplicateGroupDto>, BackupError> {
+        let idx_path = backup_dir.join(META_DIR_NAME).join(INDEX_DB_NAME);
+        if !idx_path.exists() {
+            return Ok(Vec::new());
+        }
+        struct Entry {
+            remote_path: String,
+            dest_name: String,
+            file_size: u64,
+            mtime_secs: i64,
+            vec: Vec<f32>,
+        }
+        let mut entries: Vec<Entry> = {
+            let _guard = AttachedIndex::attach(&self.conn, &idx_path)?;
+            let mut stmt = self.conn.prepare(
+                "SELECT b.remote_path, b.dest_name, b.file_size, b.mtime_secs, e.dim, e.vector
+                 FROM image_embeddings e
+                 JOIN idx_db.backed_up_files b ON b.blake3_hex = e.blake3_hex
+                 WHERE e.model_id = ?1
+                 ORDER BY b.mtime_secs ASC",
+            )?;
+            let mut out = Vec::new();
+            let mut rows = stmt.query(params![model_id])?;
+            while let Some(row) = rows.next()? {
+                let dim: i64 = row.get(4)?;
+                let blob: Vec<u8> = row.get(5)?;
+                if dim <= 0 {
+                    continue;
+                }
+                let mut vec = Vec::new();
+                if le_bytes_into_f32(&blob, dim as usize, &mut vec) {
+                    out.push(Entry {
+                        remote_path: row.get(0)?,
+                        dest_name: row.get(1)?,
+                        file_size: row.get::<_, i64>(2)?.max(0) as u64,
+                        mtime_secs: row.get(3)?,
+                        vec,
+                    });
+                }
+            }
+            out
+        };
+        entries.sort_by_key(|e| e.mtime_secs);
+        let mut used = vec![false; entries.len()];
+        let mut groups = Vec::new();
+        for i in 0..entries.len() {
+            if used[i] {
+                continue;
+            }
+            let mut group = vec![crate::ipc::AiDuplicateItemDto {
+                remote_path: entries[i].remote_path.clone(),
+                dest_name: entries[i].dest_name.clone(),
+                file_size: entries[i].file_size,
+                mtime_secs: entries[i].mtime_secs,
+                similarity: 1.0,
+            }];
+            for j in (i + 1)..entries.len() {
+                if entries[j].mtime_secs.saturating_sub(entries[i].mtime_secs) > max_window_secs {
+                    break;
+                }
+                if used[j] || entries[j].vec.len() != entries[i].vec.len() {
+                    continue;
+                }
+                let sim = dot_product(&entries[i].vec, &entries[j].vec);
+                if sim >= min_similarity {
+                    used[j] = true;
+                    group.push(crate::ipc::AiDuplicateItemDto {
+                        remote_path: entries[j].remote_path.clone(),
+                        dest_name: entries[j].dest_name.clone(),
+                        file_size: entries[j].file_size,
+                        mtime_secs: entries[j].mtime_secs,
+                        similarity: sim,
+                    });
+                }
+            }
+            if group.len() > 1 {
+                used[i] = true;
+                group.sort_by(|a, b| b.file_size.cmp(&a.file_size));
+                groups.push(crate::ipc::AiDuplicateGroupDto { items: group });
+            }
+        }
+        Ok(groups)
     }
 
     pub fn record_skipped(&mut self, items: &[(String, String, String)]) -> Result<(), BackupError> {
@@ -1036,9 +1238,26 @@ mod tests {
         assert_eq!(crate::ai::folder_ai_counts(tmp.path()).unwrap().total_photos, 2);
         db.record_skipped(&[("hash_dog".into(), "IMG_0002.JPG".into(), "corrupt".into())]).unwrap();
         assert!(db.skipped_hashes().unwrap().contains("hash_dog"));
+        assert_eq!(db.list_skipped().unwrap().len(), 1);
         let counts = crate::ai::folder_ai_counts(tmp.path()).unwrap();
         assert_eq!(counts.total_photos, 1);
         assert_eq!(counts.total_videos, 1);
+
+        // OCR FTS5 indexing & exact text search.
+        db.upsert_ocr_text("hash_beach", Some("Electric Bill Invoice 2026 Total $142.50")).unwrap();
+        let ocr_hits = db.search_ocr_text(tmp.path(), "invoice 2026", 10).unwrap();
+        assert_eq!(ocr_hits.len(), 1);
+        assert_eq!(ocr_hits[0].remote_path, "/DCIM/100APPLE/IMG_0001.JPG");
+
+        // Near-duplicate grouping finds identical vectors inside same time window.
+        db.upsert_batch(
+            "dup-model",
+            &[("hash_beach".into(), v1.clone()), ("hash_dog".into(), v1.clone())],
+        )
+        .unwrap();
+        let dups = db.find_near_duplicates(tmp.path(), "dup-model", 0.96, 60).unwrap();
+        assert_eq!(dups.len(), 1);
+        assert_eq!(dups[0].items.len(), 2);
 
         drop(db);
         assert!(delete_ai_db(tmp.path()).unwrap());

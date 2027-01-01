@@ -4,6 +4,7 @@ pub mod clip;
 pub mod db;
 pub mod faces;
 pub mod models;
+pub mod ocr;
 pub mod video;
 
 use std::collections::HashSet;
@@ -20,6 +21,7 @@ pub use models::{
     is_face_ai_ready, is_pack_face_ready, is_pack_ready, migrate_legacy_light_assets,
     pack_disk_usage_bytes,
 };
+pub use ocr::extract_ocr_text;
 pub use video::extract_video_keyframes;
 
 use crate::BackupError;
@@ -44,6 +46,17 @@ pub fn is_indexable_video_ext(path_or_name: &str) -> bool {
         return false;
     };
     matches!(ext.to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v")
+}
+
+/// Fast heuristic for OS OCR: scans PNG screenshots and likely document/receipt images without slowing down all RAW/JPEG portraits.
+pub fn is_likely_text_image(path_or_name: &str) -> bool {
+    let lower = path_or_name.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.contains("screenshot")
+        || lower.contains("screen_shot")
+        || lower.contains("receipt")
+        || lower.contains("invoice")
+        || lower.contains("scan")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,6 +185,7 @@ where
     ai_db.set_active_pack_id(pack.id())?;
 
     let already_clip = ai_db.indexed_hashes(model_id)?;
+    let already_ocr = ai_db.ocr_scanned_hashes()?;
     let already_skipped = ai_db.skipped_hashes()?;
     let already_faces = if face_engine.is_some() {
         ai_db.scanned_face_hashes()?
@@ -190,6 +204,7 @@ where
         path: PathBuf,
         need_clip: bool,
         need_faces: bool,
+        need_ocr: bool,
     }
 
     let mut photo_jobs: Vec<PhotoJob> = Vec::new();
@@ -214,7 +229,9 @@ where
             total_photos += 1;
             let need_clip = !already_clip.contains(&info.blake3_hex);
             let need_faces = face_engine.is_some() && !already_faces.contains(&info.blake3_hex);
-            if need_clip || need_faces {
+            let need_ocr = !already_ocr.contains(&info.blake3_hex)
+                && is_likely_text_image(&info.dest_name);
+            if need_clip || need_faces || need_ocr {
                 if existing_files.contains(&rel_norm) {
                     photo_jobs.push(PhotoJob {
                         hash: info.blake3_hex,
@@ -222,6 +239,7 @@ where
                         path: backup_dir.join(&info.dest_name),
                         need_clip,
                         need_faces,
+                        need_ocr,
                     });
                 } else {
                     failed += 1;
@@ -318,6 +336,11 @@ where
                     && let Ok(detected) = fe.detect_and_embed(&img)
                 {
                     let _ = ai_db.record_faces_and_cluster(&job.hash, &detected);
+                }
+
+                if job.need_ocr {
+                    let text = extract_ocr_text(&job.path);
+                    let _ = ai_db.upsert_ocr_text(&job.hash, text.as_deref());
                 }
 
                 done_units += 1;

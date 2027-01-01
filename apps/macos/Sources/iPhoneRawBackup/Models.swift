@@ -120,6 +120,10 @@ struct MediaItemInfo: Codable, Identifiable, Hashable {
     let mtimeSecs: Int64
     var status: FileStatus
     var destName: String?
+    var isLivePhoto: Bool?
+    var liveVideoPath: String?
+    var isScreenshot: Bool?
+    var yearMonth: String?
 
     var id: String { remotePath }
     var isAae: Bool { fileName.lowercased().hasSuffix(".aae") }
@@ -131,7 +135,32 @@ struct MediaItemInfo: Codable, Identifiable, Hashable {
         case mtimeSecs = "mtime_secs"
         case status
         case destName = "dest_name"
+        case isLivePhoto = "is_live_photo"
+        case liveVideoPath = "live_video_path"
+        case isScreenshot = "is_screenshot"
+        case yearMonth = "year_month"
     }
+}
+
+struct AiSkippedItem: Identifiable, Hashable {
+    let blake3Hex: String
+    let relPath: String
+    let reason: String
+    var id: String { blake3Hex }
+}
+
+struct AiDuplicateItem: Identifiable, Hashable {
+    let remotePath: String
+    let destName: String
+    let fileSize: UInt64
+    let mtimeSecs: Int64
+    let similarity: Double
+    var id: String { remotePath }
+}
+
+struct AiDuplicateGroup: Identifiable, Hashable {
+    let id = UUID()
+    let items: [AiDuplicateItem]
 }
 
 struct DeviceConfig: Codable, Hashable {
@@ -441,6 +470,11 @@ final class DeviceSession: ObservableObject {
     @Published var aiIndexing: Bool = false
     @Published var aiUnindexedDismissed: Bool = false
     @Published var aiNoticeMessage: String?
+    @Published var aiSkippedItems: [AiSkippedItem] = []
+    @Published var showSkippedSheet: Bool = false
+    @Published var aiDuplicateGroups: [AiDuplicateGroup] = []
+    @Published var showDuplicatesSheet: Bool = false
+    @Published var lastSelectedAnchorId: String?
     @Published var aiSearchScores: [String: Double] = [:]
     @Published var aiSearchTimestamps: [String: UInt64] = [:]
     @Published var aiSearchQuery: String = ""
@@ -1010,7 +1044,7 @@ final class DeviceSession: ObservableObject {
         worker?.send(["type": "cancel"])
     }
 
-    func verify(cfg: DeviceConfig) {
+    func verify(cfg: DeviceConfig, sampleLimit: Int? = nil) {
         lastConfig = cfg
         isRunning = true
         isVerifying = true
@@ -1019,12 +1053,59 @@ final class DeviceSession: ObservableObject {
         isPaused = false
         progressValue = 0
         transferStartedAt = Date()
-        statusLine = "Verifying BLAKE3 hashes..."
-        worker?.send([
+        statusLine = sampleLimit.map { "Quick verifying newest \($0) files..." } ?? "Verifying BLAKE3 hashes..."
+        var cmd: [String: Any] = [
             "type": "verify_backup",
             "udid": device.udid,
             "backup_dir": cfg.backupDir,
             "prune_orphan_aae": cfg.pruneOrphanAae,
+        ]
+        if let sampleLimit { cmd["sample_limit"] = sampleLimit }
+        worker?.send(cmd)
+    }
+
+    func mirrorBackup(cfg: DeviceConfig, destDir: String) {
+        guard !cfg.backupDir.isEmpty, !destDir.isEmpty else { return }
+        statusLine = "Mirroring backup to second drive..."
+        worker?.send([
+            "type": "mirror_backup",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "dest_dir": destDir,
+        ])
+    }
+
+    func exportFiles(cfg: DeviceConfig, destDir: String, remotePaths: [String]) {
+        guard !cfg.backupDir.isEmpty, !destDir.isEmpty, !remotePaths.isEmpty else { return }
+        statusLine = "Exporting \(remotePaths.count) item(s)..."
+        worker?.send([
+            "type": "export_files",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "dest_dir": destDir,
+            "remote_paths": remotePaths,
+        ])
+    }
+
+    func loadSkippedFiles(cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        showSkippedSheet = true
+        worker?.send([
+            "type": "ai_list_skipped",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+        ])
+    }
+
+    func findNearDuplicates(cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        showDuplicatesSheet = true
+        worker?.send([
+            "type": "ai_find_duplicates",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "min_similarity": 0.96,
+            "max_window_secs": 86_400,
         ])
     }
 
@@ -1573,6 +1654,43 @@ final class DeviceSession: ObservableObject {
                     self.rebuildQuickPeople()
                 }
             }
+        case "ai_skipped_list":
+            if let arr = event["items"] as? [[String: Any]] {
+                self.aiSkippedItems = arr.compactMap { d in
+                    guard let h = d["blake3_hex"] as? String,
+                          let rp = d["rel_path"] as? String,
+                          let reason = d["reason"] as? String else { return nil }
+                    return AiSkippedItem(blake3Hex: h, relPath: rp, reason: reason)
+                }
+            } else {
+                self.aiSkippedItems = []
+            }
+        case "ai_duplicates_list":
+            if let groups = event["groups"] as? [[String: Any]] {
+                self.aiDuplicateGroups = groups.compactMap { g in
+                    guard let items = g["items"] as? [[String: Any]] else { return nil }
+                    let parsed = items.compactMap { d -> AiDuplicateItem? in
+                        guard let rp = d["remote_path"] as? String,
+                              let dn = d["dest_name"] as? String else { return nil }
+                        let sz = (d["file_size"] as? NSNumber)?.uint64Value ?? 0
+                        let mt = (d["mtime_secs"] as? NSNumber)?.int64Value ?? 0
+                        let sim = (d["similarity"] as? NSNumber)?.doubleValue ?? 0
+                        return AiDuplicateItem(remotePath: rp, destName: dn, fileSize: sz, mtimeSecs: mt, similarity: sim)
+                    }
+                    return parsed.count > 1 ? AiDuplicateGroup(items: parsed) : nil
+                }
+            } else {
+                self.aiDuplicateGroups = []
+            }
+        case "mirror_complete":
+            let copied = event["copied_count"] as? Int ?? 0
+            let skipped = event["skipped_count"] as? Int ?? 0
+            let failed = event["failed_count"] as? Int ?? 0
+            self.statusLine = "Mirror done: \(copied) copied, \(skipped) already present, \(failed) failed"
+        case "export_complete":
+            let exported = event["exported_count"] as? Int ?? 0
+            let failed = event["failed_count"] as? Int ?? 0
+            self.statusLine = "Exported \(exported) file(s)\(failed > 0 ? " (\(failed) failed)" : "")"
         case "error":
             let wasAiBusy = self.aiDownloading || self.aiIndexing
             self.aiDownloading = false

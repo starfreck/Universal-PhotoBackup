@@ -24,7 +24,11 @@
     "ai_person_photos",
     "ai_unassign_face",
     "ai_reassign_face",
-    "ai_generate_face_thumbs"
+    "ai_generate_face_thumbs",
+    "ai_list_skipped",
+    "ai_find_duplicates",
+    "mirror_backup",
+    "export_files"
   ],
   "settings": [
     { "key": "backup_dir", "type": "path", "default": "", "description": "Dedicated locked folder per device UDID" },

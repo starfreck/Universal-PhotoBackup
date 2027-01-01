@@ -407,6 +407,10 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
                 mtime_secs: rf.mtime_secs,
                 status,
                 dest_name,
+                is_live_photo: false,
+                live_video_path: None,
+                is_screenshot: false,
+                year_month: None,
             }
         })
         .collect();
@@ -423,10 +427,15 @@ pub async fn scan_device<S: MediaSource + ?Sized>(
                 mtime_secs: entry.mtime_secs,
                 status: FileStatus::Archived,
                 dest_name: Some(entry.dest_name.clone()),
+                is_live_photo: false,
+                live_video_path: None,
+                is_screenshot: false,
+                year_month: None,
             });
         }
     }
 
+    annotate_media_metadata(&mut items);
     Ok((meta_dir, items))
 }
 
@@ -462,11 +471,158 @@ pub fn scan_offline_folder(
             mtime_secs: entry.mtime_secs,
             status: FileStatus::Archived,
             dest_name: Some(entry.dest_name),
+            is_live_photo: false,
+            live_video_path: None,
+            is_screenshot: false,
+            year_month: None,
         });
     }
 
     items.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    annotate_media_metadata(&mut items);
     Ok((meta_dir, items))
+}
+
+/// Annotates Live Photo pairs (`IMG_1234.HEIC` + sibling `.MOV`), screenshot heuristic, and `YYYY-MM`.
+pub fn annotate_media_metadata(items: &mut [MediaItemInfo]) {
+    let mut mov_by_stem: HashMap<String, String> = HashMap::new();
+    for it in items.iter() {
+        let lower = it.file_name.to_ascii_lowercase();
+        if lower.ends_with(".mov") {
+            let key = live_pair_key(&it.remote_path);
+            mov_by_stem.entry(key).or_insert_with(|| it.remote_path.clone());
+        }
+    }
+    for it in items.iter_mut() {
+        let lower = it.file_name.to_ascii_lowercase();
+        it.is_screenshot = lower.ends_with(".png")
+            || lower.contains("screenshot")
+            || lower.contains("screen_shot");
+        if it.mtime_secs > 0 {
+            let (y, m, _) = civil_from_unix_secs(it.mtime_secs);
+            it.year_month = Some(format!("{y:04}-{m:02}"));
+        }
+        if lower.ends_with(".heic") || lower.ends_with(".heif") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            let key = live_pair_key(&it.remote_path);
+            if let Some(mov_rp) = mov_by_stem.get(&key) {
+                it.is_live_photo = true;
+                it.live_video_path = Some(mov_rp.clone());
+            }
+        }
+    }
+}
+
+fn live_pair_key(remote_path: &str) -> String {
+    let p = Path::new(remote_path);
+    let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("").to_ascii_lowercase();
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    format!("{parent}/{stem}")
+}
+
+/// Incrementally mirrors backed-up files from `source_dir` into a secondary `dest_dir` (3-2-1 backup).
+pub fn mirror_backup_folder(
+    udid: &str,
+    source_dir: &Path,
+    dest_dir: &Path,
+) -> Result<(usize, usize, usize), BackupError> {
+    let src_meta = ensure_folder_lock(source_dir, udid)?;
+    std::fs::create_dir_all(dest_dir)?;
+    let dst_meta = ensure_folder_lock(dest_dir, udid)?;
+    let src_idx = BackupIndex::open(&src_meta)?;
+    let mut dst_idx = BackupIndex::open(&dst_meta)?;
+    let src_known = src_idx.load_known_map()?;
+    let dst_known = dst_idx.load_known_map()?;
+    let dst_hashes: HashSet<String> = dst_known.values().map(|k| k.blake3_hex.clone()).collect();
+
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut new_entries = Vec::new();
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    for (rp, entry) in src_known {
+        if dst_hashes.contains(&entry.blake3_hex) {
+            skipped += 1;
+            continue;
+        }
+        let src_file = source_dir.join(&entry.dest_name);
+        if !src_file.exists() {
+            failed += 1;
+            continue;
+        }
+        let dst_file = dest_dir.join(&entry.dest_name);
+        if let Some(parent) = dst_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::copy(&src_file, &dst_file) {
+            Ok(_) => {
+                copied += 1;
+                new_entries.push(crate::index::BackedUpEntry {
+                    remote_path: rp,
+                    file_size: entry.file_size,
+                    mtime_secs: entry.mtime_secs,
+                    blake3_hex: entry.blake3_hex,
+                    dest_name: entry.dest_name,
+                    backed_up_at: now_secs,
+                });
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    if !new_entries.is_empty() {
+        dst_idx.insert_batch(&new_entries)?;
+    }
+    Ok((copied, skipped, failed))
+}
+
+/// Copies selected backed-up files into `dest_dir` with collision-safe filenames.
+pub fn export_backed_up_files(
+    udid: &str,
+    backup_dir: &Path,
+    dest_dir: &Path,
+    remote_paths: &[String],
+) -> Result<(usize, usize), BackupError> {
+    let meta_dir = ensure_folder_lock(backup_dir, udid)?;
+    let idx = BackupIndex::open(&meta_dir)?;
+    let known = idx.load_known_map()?;
+    std::fs::create_dir_all(dest_dir)?;
+    let mut exported = 0usize;
+    let mut failed = 0usize;
+    for rp in remote_paths {
+        let Some(entry) = known.get(rp) else {
+            failed += 1;
+            continue;
+        };
+        let src = backup_dir.join(&entry.dest_name);
+        if !src.exists() {
+            failed += 1;
+            continue;
+        }
+        let base_name = Path::new(&entry.dest_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("photo");
+        let mut target = dest_dir.join(base_name);
+        if target.exists() {
+            let stem = Path::new(base_name).file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+            let ext = Path::new(base_name).extension().and_then(|e| e.to_str()).unwrap_or("");
+            let short = &entry.blake3_hex[..entry.blake3_hex.len().min(8)];
+            target = if ext.is_empty() {
+                dest_dir.join(format!("{stem}_{short}"))
+            } else {
+                dest_dir.join(format!("{stem}_{short}.{ext}"))
+            };
+        }
+        if std::fs::copy(&src, &target).is_ok() {
+            exported += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    Ok((exported, failed))
 }
 
 /// Runs an incremental flat backup of all pending files from `source` to `backup_dir`.
@@ -575,6 +731,10 @@ where
             mtime_secs: rf.mtime_secs,
             status,
             dest_name: dest,
+            is_live_photo: false,
+            live_video_path: None,
+            is_screenshot: false,
+            year_month: None,
         });
     }
     emit(WorkerEvent::ScanComplete {
@@ -807,6 +967,21 @@ pub async fn verify_backup_with_progress<E>(
     backup_dir: &Path,
     prune_orphan_aae_files: bool,
     cancel: Arc<AtomicBool>,
+    emit: E,
+) -> Result<(usize, usize, usize, usize), BackupError>
+where
+    E: FnMut(WorkerEvent),
+{
+    verify_backup_sampled_with_progress(udid, backup_dir, prune_orphan_aae_files, None, cancel, emit).await
+}
+
+/// Fast/full BLAKE3 verifier. When `sample_limit` is `Some(n)`, checks the `n` newest files.
+pub async fn verify_backup_sampled_with_progress<E>(
+    udid: &str,
+    backup_dir: &Path,
+    prune_orphan_aae_files: bool,
+    sample_limit: Option<usize>,
+    cancel: Arc<AtomicBool>,
     mut emit: E,
 ) -> Result<(usize, usize, usize, usize), BackupError>
 where
@@ -816,7 +991,13 @@ where
 
     let meta_dir = ensure_folder_lock(backup_dir, udid)?;
     let mut index = BackupIndex::open(&meta_dir)?;
-    let entries: Vec<(String, crate::index::KnownFile)> = index.load_known_map()?.into_iter().collect();
+    let mut entries: Vec<(String, crate::index::KnownFile)> = index.load_known_map()?.into_iter().collect();
+    if let Some(n) = sample_limit
+        && entries.len() > n
+    {
+        entries.sort_by(|a, b| b.1.mtime_secs.cmp(&a.1.mtime_secs));
+        entries.truncate(n);
+    }
     let total_files = entries.len() as u64;
 
     let backup_owned = backup_dir.to_path_buf();

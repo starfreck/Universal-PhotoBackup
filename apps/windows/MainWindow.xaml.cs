@@ -996,6 +996,68 @@ public sealed partial class MainWindow : Window
             StatusText.Text = $"External drive disconnected ({Path.GetFileName(path)})";
             UpdateFolderGateUI();
         }
+        else if (type == "mirror_complete")
+        {
+            var cp = root.TryGetProperty("copied_count", out var c) ? c.GetInt32() : 0;
+            var sk = root.TryGetProperty("skipped_count", out var s) ? s.GetInt32() : 0;
+            var fl = root.TryGetProperty("failed_count", out var f) ? f.GetInt32() : 0;
+            StatusText.Text = $"Mirror done: {cp} copied, {sk} already present, {fl} failed";
+        }
+        else if (type == "export_complete")
+        {
+            var ex = root.TryGetProperty("exported_count", out var e) ? e.GetInt32() : 0;
+            var fl = root.TryGetProperty("failed_count", out var f) ? f.GetInt32() : 0;
+            StatusText.Text = $"Exported {ex} file(s)" + (fl > 0 ? $" ({fl} failed)" : "");
+        }
+        else if (type == "ai_skipped_list")
+        {
+            var lines = new List<string>();
+            if (root.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var it in arr.EnumerateArray())
+                {
+                    var rp = it.TryGetProperty("rel_path", out var p) ? p.GetString() : "";
+                    var rs = it.TryGetProperty("reason", out var r) ? r.GetString() : "";
+                    lines.Add($"{rp} ({rs})");
+                }
+            }
+            var dlg = new ContentDialog
+            {
+                Title = $"Unreadable Files ({lines.Count})",
+                Content = new TextBlock { Text = lines.Count == 0 ? "No unreadable files recorded." : string.Join("\n", lines), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+                CloseButtonText = "Done",
+                XamlRoot = Content.XamlRoot
+            };
+            _ = dlg.ShowAsync();
+        }
+        else if (type == "ai_duplicates_list")
+        {
+            var lines = new List<string>();
+            if (root.TryGetProperty("groups", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var g in arr.EnumerateArray())
+                {
+                    if (g.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
+                    {
+                        var names = new List<string>();
+                        foreach (var it in items.EnumerateArray())
+                        {
+                            var dn = it.TryGetProperty("dest_name", out var d) ? d.GetString() : "";
+                            names.Add(dn ?? "");
+                        }
+                        if (names.Count > 1) lines.Add(string.Join("  ≈  ", names));
+                    }
+                }
+            }
+            var dlg = new ContentDialog
+            {
+                Title = $"Near-Duplicate Groups ({lines.Count})",
+                Content = new TextBlock { Text = lines.Count == 0 ? "No near-duplicates found (similarity >= 0.96 within 24h)." : string.Join("\n\n", lines.Take(25)), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true },
+                CloseButtonText = "Done",
+                XamlRoot = Content.XamlRoot
+            };
+            _ = dlg.ShowAsync();
+        }
         else if (type == "error")
         {
             var wasAiBusy = _aiDownloading || _aiIndexing;
@@ -1639,6 +1701,46 @@ public sealed partial class MainWindow : Window
                 Content = "Reorganize Existing Files to Match Layout",
                 IsEnabled = !string.IsNullOrEmpty(_backupDir)
             };
+            var toolsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var quickVerifyBtn = new Button { Content = "Quick Verify (200)", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
+            var mirrorBtn = new Button { Content = "Mirror Drive...", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
+            var unreadableBtn = new Button { Content = "Unreadable Files", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
+            var dupsBtn = new Button { Content = "Near-Duplicates", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
+            quickVerifyBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae, sample_limit = 200 });
+            };
+            mirrorBtn.Click += async (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                var picker = new FolderPicker();
+                picker.FileTypeFilter.Add("*");
+                InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+                var folder = await picker.PickSingleFolderAsync();
+                if (folder is not null)
+                {
+                    EnsureWorkerStarted();
+                    _worker?.Send(new { type = "mirror_backup", udid = _activeUdid, backup_dir = _backupDir, dest_dir = folder.Path });
+                }
+            };
+            unreadableBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "ai_list_skipped", udid = _activeUdid, backup_dir = _backupDir });
+            };
+            dupsBtn.Click += (_, _) =>
+            {
+                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+                EnsureWorkerStarted();
+                _worker?.Send(new { type = "ai_find_duplicates", udid = _activeUdid, backup_dir = _backupDir, min_similarity = 0.96, max_window_secs = 86400 });
+            };
+            toolsRow.Children.Add(quickVerifyBtn);
+            toolsRow.Children.Add(mirrorBtn);
+            toolsRow.Children.Add(unreadableBtn);
+            toolsRow.Children.Add(dupsBtn);
             migrateBtn.Click += (_, _) =>
             {
                 if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
@@ -1747,6 +1849,7 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(aiStatusText);
             panel.Children.Add(aiFolderText);
             panel.Children.Add(aiBtnRow);
+            panel.Children.Add(toolsRow);
             panel.Children.Add(summaryText);
             panel.Children.Add(tipBanner);
             panel.Children.Add(androidTipBanner);

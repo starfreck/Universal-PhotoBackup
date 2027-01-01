@@ -41,11 +41,26 @@ pub enum WorkerCommand {
         items: Vec<(String, u64, i64, Option<String>)>,
         mock_source_dir: Option<PathBuf>,
     },
-    /// Re-hash all indexed files on disk with BLAKE3 and unmark missing/corrupted ones.
+    /// Re-hash indexed files on disk with BLAKE3 (optionally only the newest `sample_limit` files).
     VerifyBackup {
         udid: String,
         backup_dir: PathBuf,
         prune_orphan_aae: bool,
+        #[serde(default)]
+        sample_limit: Option<usize>,
+    },
+    /// Incrementally mirror backed-up files from `backup_dir` to a secondary `dest_dir` (3-2-1 backup).
+    MirrorBackup {
+        udid: String,
+        backup_dir: PathBuf,
+        dest_dir: PathBuf,
+    },
+    /// Copy selected backed-up files into a user-chosen export folder.
+    ExportFiles {
+        udid: String,
+        backup_dir: PathBuf,
+        dest_dir: PathBuf,
+        remote_paths: Vec<String>,
     },
     /// Delete a backed-up file from disk (and optionally its matching .AAE sidecar).
     DeleteFromDisk {
@@ -196,6 +211,20 @@ pub enum WorkerCommand {
         /// `(cluster_id, dest_name, cover_x, cover_y, cover_w, cover_h)`
         items: Vec<(i64, String, f32, f32, f32, f32)>,
     },
+    /// List unreadable/corrupt files recorded in `ai_skipped`.
+    AiListSkipped {
+        udid: String,
+        backup_dir: PathBuf,
+    },
+    /// Find near-duplicate or burst photo groups using existing CLIP embeddings.
+    AiFindDuplicates {
+        udid: String,
+        backup_dir: PathBuf,
+        #[serde(default)]
+        min_similarity: Option<f32>,
+        #[serde(default)]
+        max_window_secs: Option<i64>,
+    },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
     /// Terminate the worker process.
@@ -221,6 +250,38 @@ pub struct MediaItemInfo {
     pub mtime_secs: i64,
     pub status: FileStatus,
     pub dest_name: Option<String>,
+    #[serde(default)]
+    pub is_live_photo: bool,
+    #[serde(default)]
+    pub live_video_path: Option<String>,
+    #[serde(default)]
+    pub is_screenshot: bool,
+    #[serde(default)]
+    pub year_month: Option<String>,
+}
+
+/// Unreadable/corrupt item skipped during AI indexing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiSkippedDto {
+    pub blake3_hex: String,
+    pub rel_path: String,
+    pub reason: String,
+}
+
+/// One item inside a near-duplicate / burst group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiDuplicateItemDto {
+    pub remote_path: String,
+    pub dest_name: String,
+    pub file_size: u64,
+    pub mtime_secs: i64,
+    pub similarity: f32,
+}
+
+/// Group of visually near-identical photos detected from CLIP embeddings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiDuplicateGroupDto {
+    pub items: Vec<AiDuplicateItemDto>,
 }
 
 /// Semantic match from local MobileCLIP2 search.
@@ -440,6 +501,27 @@ pub enum WorkerEvent {
         udid: String,
         cluster_id: i64,
         avatar_path: PathBuf,
+    },
+    AiSkippedList {
+        udid: String,
+        items: Vec<AiSkippedDto>,
+    },
+    AiDuplicatesList {
+        udid: String,
+        groups: Vec<AiDuplicateGroupDto>,
+    },
+    MirrorComplete {
+        udid: String,
+        copied_count: usize,
+        skipped_count: usize,
+        failed_count: usize,
+        dest_dir: PathBuf,
+    },
+    ExportComplete {
+        udid: String,
+        exported_count: usize,
+        failed_count: usize,
+        dest_dir: PathBuf,
     },
     Error {
         udid: String,

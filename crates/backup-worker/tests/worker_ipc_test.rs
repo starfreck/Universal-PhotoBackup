@@ -50,6 +50,7 @@ fn worker_process_handles_scan_backup_verify_over_stdio_ipc() {
             udid: udid.into(),
             backup_dir: dst_dir.path().to_path_buf(),
             prune_orphan_aae: true,
+            sample_limit: None,
         },
         WorkerCommand::Shutdown,
     ];

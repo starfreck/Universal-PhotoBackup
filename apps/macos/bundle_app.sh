@@ -22,6 +22,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$MACOS_DIR/.build/$BUILD_PROFILE/iPhoneRawBackup" "$APP_DIR/Contents/MacOS/iPhoneRawBackup"
 cp "$ROOT_DIR/target/$BUILD_PROFILE/backup-worker" "$APP_DIR/Contents/MacOS/backup-worker"
+swiftc -O "$MACOS_DIR/Sources/ocr-helper/main.swift" -o "$APP_DIR/Contents/MacOS/ocr-helper"
 cp "$ROOT_DIR/assets/icon.svg" "$APP_DIR/Contents/Resources/icon.svg"
 
 # Generate AppIcon.icns from assets/icon.svg using macOS built-in qlmanage + sips + iconutil

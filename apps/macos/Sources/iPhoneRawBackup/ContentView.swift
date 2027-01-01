@@ -365,21 +365,32 @@ struct DeviceDetailView: View {
                                 previewItem(item)
                             }
                             .onTapGesture {
-                                if NSEvent.modifierFlags.contains(.command) {
+                                if NSEvent.modifierFlags.contains(.shift),
+                                   let anchor = session.lastSelectedAnchorId,
+                                   let aIdx = filteredItems.firstIndex(where: { $0.id == anchor }),
+                                   let bIdx = filteredItems.firstIndex(where: { $0.id == item.id }) {
+                                    let lo = min(aIdx, bIdx)
+                                    let hi = max(aIdx, bIdx)
+                                    session.selectedIds = Set(filteredItems[lo...hi].map(\.id))
+                                    session.selectedItem = item
+                                } else if NSEvent.modifierFlags.contains(.command) {
                                     if session.selectedIds.contains(item.id) {
                                         session.selectedIds.remove(item.id)
                                     } else {
                                         session.selectedIds.insert(item.id)
                                     }
+                                    session.lastSelectedAnchorId = item.id
                                     session.selectedItem = session.selectedIds.first.flatMap { id in
                                         filteredItems.first { $0.id == id }
                                     }
                                 } else if session.selectedIds == [item.id] {
                                     session.selectedIds.removeAll()
                                     session.selectedItem = nil
+                                    session.lastSelectedAnchorId = nil
                                 } else {
                                     session.selectedIds = [item.id]
                                     session.selectedItem = item
+                                    session.lastSelectedAnchorId = item.id
                                 }
                             }
                         }
@@ -477,6 +488,17 @@ struct DeviceDetailView: View {
 
                         if !session.selectedIds.isEmpty {
                             let picked = Array(session.selectedIds)
+                            Button("Export (\(picked.count))...") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = false
+                                panel.canChooseDirectories = true
+                                panel.canCreateDirectories = true
+                                panel.prompt = "Export Here"
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    session.exportFiles(cfg: cfg, destDir: url.path, remotePaths: picked)
+                                }
+                            }
+                            .controlSize(.small)
                             if session.aiPeople.count > 1 {
                                 Button("Move Selected (\(picked.count))...") {
                                     session.reassignRequest = ReassignPersonRequest(sourceClusterId: selId, remotePaths: picked)
@@ -491,6 +513,49 @@ struct DeviceDetailView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
+                }
+
+                if store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0 && session.activeSection == .photos {
+                    Divider()
+                    HStack(spacing: 6) {
+                        Text("Collections:")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        ForEach([
+                            ("Screenshots", "screenshot phone screen app interface text"),
+                            ("Documents", "document receipt invoice paper text page"),
+                            ("Selfies", "selfie close up face portrait smiling"),
+                            ("Night", "night dark evening city lights sky"),
+                        ], id: \.0) { label, query in
+                            Button(label) {
+                                session.searchText = (session.searchText == query) ? "" : query
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                        }
+                        if !session.searchText.isEmpty {
+                            Button("Clear") {
+                                session.searchText = ""
+                            }
+                            .controlSize(.mini)
+                        }
+                        Spacer()
+                        if !session.selectedIds.isEmpty {
+                            Button("Export (\(session.selectedIds.count))...") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = false
+                                panel.canChooseDirectories = true
+                                panel.canCreateDirectories = true
+                                panel.prompt = "Export Here"
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    session.exportFiles(cfg: cfg, destDir: url.path, remotePaths: Array(session.selectedIds))
+                                }
+                            }
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
                 }
 
                 if store.aiDownloading || session.aiDownloading {
@@ -708,6 +773,110 @@ struct DeviceDetailView: View {
                 return .handled
             }
             return .ignored
+        }
+        .onKeyPress(.leftArrow) {
+            if let curr = session.selectedItem,
+               let idx = filteredItems.firstIndex(where: { $0.id == curr.id }),
+               idx > 0 {
+                let next = filteredItems[idx - 1]
+                session.selectedItem = next
+                session.selectedIds = [next.id]
+                session.lastSelectedAnchorId = next.id
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.rightArrow) {
+            if let curr = session.selectedItem,
+               let idx = filteredItems.firstIndex(where: { $0.id == curr.id }),
+               idx + 1 < filteredItems.count {
+                let next = filteredItems[idx + 1]
+                session.selectedItem = next
+                session.selectedIds = [next.id]
+                session.lastSelectedAnchorId = next.id
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "a")) { press in
+            if press.modifiers.contains(.command) && !filteredItems.isEmpty {
+                session.selectedIds = Set(filteredItems.map(\.id))
+                session.selectedItem = filteredItems.first
+                return .handled
+            }
+            return .ignored
+        }
+        .sheet(isPresented: $session.showSkippedSheet) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Unreadable Files (\(session.aiSkippedItems.count))")
+                        .font(.headline)
+                    Spacer()
+                    Button("Done") { session.showSkippedSheet = false }
+                }
+                if session.aiSkippedItems.isEmpty {
+                    Text("No unreadable files recorded.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(session.aiSkippedItems) { sk in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sk.relPath).font(.callout.monospaced())
+                                Text(sk.reason).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Reveal") {
+                                let url = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(sk.relPath)
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .frame(width: 560, height: 380)
+        }
+        .sheet(isPresented: $session.showDuplicatesSheet) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Near-Duplicate & Burst Groups (\(session.aiDuplicateGroups.count))")
+                        .font(.headline)
+                    Spacer()
+                    Button("Done") { session.showDuplicatesSheet = false }
+                }
+                if session.aiDuplicateGroups.isEmpty {
+                    Text("No near-duplicates found (similarity ≥ 0.96 within 24h).")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(session.aiDuplicateGroups) { grp in
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(grp.items.enumerated()), id: \.element.id) { idx, dup in
+                                HStack {
+                                    Text(idx == 0 ? "KEEP" : String(format: "%.0f%%", dup.similarity * 100))
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(idx == 0 ? .green : .orange)
+                                        .frame(width: 44, alignment: .leading)
+                                    Text(dup.destName).font(.caption.monospaced()).lineLimit(1)
+                                    Spacer()
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(dup.fileSize), countStyle: .file))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    Button("Reveal") {
+                                        let url = URL(fileURLWithPath: cfg.backupDir).appendingPathComponent(dup.destName)
+                                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .padding(16)
+            .frame(width: 620, height: 420)
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -1295,6 +1464,17 @@ struct PhotoTileView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(alignment: .topLeading) {
+                if item.isLivePhoto == true {
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.62), in: Capsule())
+                        .foregroundStyle(.white)
+                        .padding(6)
+                }
+            }
             .overlay(alignment: .bottom) {
                 HStack(spacing: 4) {
                     if isVideo {

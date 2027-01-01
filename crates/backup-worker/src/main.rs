@@ -16,12 +16,16 @@ use backup_core::device::{
     AfcMediaSource, LocalMockSource, MediaSource, list_connected_devices_with_options,
 };
 use backup_core::index::BackupIndex;
-use backup_core::ipc::{AiPersonDto, AiSearchMatchDto, FileStatus, WorkerCommand, WorkerEvent};
+use backup_core::ipc::{
+    AiPersonDto, AiSearchMatchDto, AiSkippedDto, FileStatus, WorkerCommand, WorkerEvent,
+};
 use backup_core::lock::ensure_folder_lock;
+use backup_core::power::SleepGuard;
 use backup_core::sync::{
     MediaFilter, available_disk_bytes, delete_from_device_verified, delete_photo_from_disk,
-    import_existing_backup_with_report, migrate_backup_layout, run_backup_with_layout,
-    scan_device, scan_offline_folder, verify_backup_with_progress,
+    export_backed_up_files, import_existing_backup_with_report, migrate_backup_layout,
+    mirror_backup_folder, run_backup_with_layout, scan_device, scan_offline_folder,
+    verify_backup_sampled_with_progress,
 };
 use backup_core::thumbnails::{
     DEFAULT_THUMB_CACHE_MAX_BYTES, device_thumb_cache_dir, generate_face_avatars_streaming,
@@ -451,6 +455,7 @@ async fn main() {
                 date_prefix,
                 organize_by_month,
             } => {
+                let _sleep_guard = SleepGuard::acquire("backup");
                 thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
@@ -566,17 +571,20 @@ async fn main() {
                 udid,
                 backup_dir,
                 prune_orphan_aae,
+                sample_limit,
             } => {
+                let _sleep_guard = SleepGuard::acquire("verify_backup");
                 thumb_queue.clear();
                 stop_ai_task(&mut active_ai_task).await;
                 cancel.store(false, Ordering::Relaxed);
                 if !check_drive_mounted(&udid, &backup_dir) {
                     continue;
                 }
-                match verify_backup_with_progress(
+                match verify_backup_sampled_with_progress(
                     &udid,
                     &backup_dir,
                     prune_orphan_aae,
+                    sample_limit,
                     Arc::clone(&cancel),
                     |ev| emit_event(&ev),
                 )
@@ -600,6 +608,75 @@ async fn main() {
                     Err(err) => emit_event(&WorkerEvent::Error {
                         udid,
                         message: err.to_string(),
+                    }),
+                }
+            }
+            WorkerCommand::MirrorBackup {
+                udid,
+                backup_dir,
+                dest_dir,
+            } => {
+                let _sleep_guard = SleepGuard::acquire("mirror_backup");
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
+                let udid_ev = udid.clone();
+                let dst_ev = dest_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    mirror_backup_folder(&udid, &backup_dir, &dest_dir)
+                })
+                .await
+                {
+                    Ok(Ok((copied_count, skipped_count, failed_count))) => {
+                        emit_event(&WorkerEvent::MirrorComplete {
+                            udid: udid_ev,
+                            copied_count,
+                            skipped_count,
+                            failed_count,
+                            dest_dir: dst_ev,
+                        });
+                    }
+                    Ok(Err(err)) => emit_event(&WorkerEvent::Error {
+                        udid: udid_ev,
+                        message: err.to_string(),
+                    }),
+                    Err(err) => emit_event(&WorkerEvent::Error {
+                        udid: udid_ev,
+                        message: format!("Mirror task panicked: {err}"),
+                    }),
+                }
+            }
+            WorkerCommand::ExportFiles {
+                udid,
+                backup_dir,
+                dest_dir,
+                remote_paths,
+            } => {
+                if !check_drive_mounted(&udid, &backup_dir) {
+                    continue;
+                }
+                let udid_ev = udid.clone();
+                let dst_ev = dest_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    export_backed_up_files(&udid, &backup_dir, &dest_dir, &remote_paths)
+                })
+                .await
+                {
+                    Ok(Ok((exported_count, failed_count))) => {
+                        emit_event(&WorkerEvent::ExportComplete {
+                            udid: udid_ev,
+                            exported_count,
+                            failed_count,
+                            dest_dir: dst_ev,
+                        });
+                    }
+                    Ok(Err(err)) => emit_event(&WorkerEvent::Error {
+                        udid: udid_ev,
+                        message: err.to_string(),
+                    }),
+                    Err(err) => emit_event(&WorkerEvent::Error {
+                        udid: udid_ev,
+                        message: format!("Export task panicked: {err}"),
                     }),
                 }
             }
@@ -946,9 +1023,11 @@ async fn main() {
                 } else {
                     None
                 };
+                let _sleep_guard = SleepGuard::acquire("ai_index");
                 let udid_ev = udid.clone();
                 let bdir = backup_dir.clone();
                 let handle = tokio::spawn(async move {
+                    let _task_sleep_guard = _sleep_guard;
                     let udid_prog = udid_ev.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         index_backup_folder(
@@ -1072,7 +1151,7 @@ async fn main() {
                 let res = tokio::task::spawn_blocking(move || {
                     let db_path = bdir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
                     if !db_path.exists() {
-                        return Ok(Vec::new());
+                        return Ok::<_, backup_core::BackupError>(Vec::new());
                     }
                     let q_vec = engine.embed_text(&q_clone)?;
                     let db = AiDatabase::open_path(&db_path)?;
@@ -1082,7 +1161,17 @@ async fn main() {
                         .map(ModelPack::from_id)
                         .unwrap_or(pack)
                         .model_id();
-                    db.search_similar(&bdir, &q_vec, search_model, max_hits, DEFAULT_SEARCH_MIN_SCORE)
+                    let mut combined = db.search_ocr_text(&bdir, &q_clone, max_hits).unwrap_or_default();
+                    let mut seen: HashSet<String> =
+                        combined.iter().map(|m| m.remote_path.clone()).collect();
+                    let clip_hits = db.search_similar(&bdir, &q_vec, search_model, max_hits, DEFAULT_SEARCH_MIN_SCORE)?;
+                    for h in clip_hits {
+                        if seen.insert(h.remote_path.clone()) {
+                            combined.push(h);
+                        }
+                    }
+                    combined.truncate(max_hits);
+                    Ok(combined)
                 })
                 .await;
                 match res {
@@ -1271,6 +1360,58 @@ async fn main() {
                             avatar_path,
                         });
                     });
+                });
+            }
+            WorkerCommand::AiListSkipped { udid, backup_dir } => {
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    let items = if db_path.exists() {
+                        AiDatabase::open_path(&db_path)
+                            .and_then(|db| db.list_skipped())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(blake3_hex, rel_path, reason)| AiSkippedDto {
+                                blake3_hex,
+                                rel_path,
+                                reason,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    emit_event(&WorkerEvent::AiSkippedList { udid, items });
+                });
+            }
+            WorkerCommand::AiFindDuplicates {
+                udid,
+                backup_dir,
+                min_similarity,
+                max_window_secs,
+            } => {
+                let pack = ai_engine.as_ref().map(|e| e.pack()).unwrap_or(ModelPack::Light);
+                tokio::task::spawn_blocking(move || {
+                    let db_path = backup_dir.join(backup_core::lock::META_DIR_NAME).join(AI_DB_NAME);
+                    let groups = if db_path.exists() {
+                        AiDatabase::open_path(&db_path)
+                            .and_then(|db| {
+                                let mid = db
+                                    .active_pack_id()?
+                                    .as_deref()
+                                    .map(ModelPack::from_id)
+                                    .unwrap_or(pack)
+                                    .model_id();
+                                db.find_near_duplicates(
+                                    &backup_dir,
+                                    mid,
+                                    min_similarity.unwrap_or(0.96),
+                                    max_window_secs.unwrap_or(86_400),
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    emit_event(&WorkerEvent::AiDuplicatesList { udid, groups });
                 });
             }
         }

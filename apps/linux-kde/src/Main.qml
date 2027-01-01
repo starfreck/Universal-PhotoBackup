@@ -737,6 +737,25 @@ Kirigami.ApplicationWindow {
                     onClicked: bridge.deleteAiModels()
                 }
             }
+            RowLayout {
+                Kirigami.FormData.label: "Library Tools:"
+                spacing: Kirigami.Units.smallSpacing
+                Controls.Button {
+                    text: "Quick Verify (200)"
+                    enabled: bridge.backupDir.length > 0
+                    onClicked: bridge.quickVerify()
+                }
+                Controls.Button {
+                    text: "Unreadable Files"
+                    enabled: bridge.backupDir.length > 0
+                    onClicked: bridge.listSkippedFiles()
+                }
+                Controls.Button {
+                    text: "Near-Duplicates"
+                    enabled: bridge.backupDir.length > 0
+                    onClicked: bridge.findNearDuplicates()
+                }
+            }
             Controls.Label {
                 Kirigami.FormData.label: "Summary:"
                 text: bridge.summaryLine.length ? bridge.summaryLine : "No duplicate savings recorded yet"
