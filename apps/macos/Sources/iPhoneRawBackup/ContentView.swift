@@ -88,30 +88,33 @@ struct ContentView: View {
                 }
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 252, max: 320)
-            .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 6) {
-                    Button {
-                        store.addExistingBackupFolder()
-                    } label: {
-                        Label("Add Backup Folder...", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderless)
-                    .glassEffect(.regular.interactive(), in: .capsule)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    VStack(spacing: 4) {
+                        Button {
+                            store.addExistingBackupFolder()
+                        } label: {
+                            Label("Add Backup Folder...", systemImage: "folder.badge.plus")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
 
-                    SettingsLink {
-                        Label("Settings", systemImage: "gearshape")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                        SettingsLink {
+                            Label("Settings...", systemImage: "gearshape")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.borderless)
-                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .padding(6)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .background(.bar)
             }
         } detail: {
             if let udid = store.selectedDeviceId,
@@ -385,103 +388,51 @@ struct DeviceDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 6) {
-                GlassEffectContainer(spacing: 10) {
-                    HStack(spacing: 10) {
-                        if store.aiEnabled && store.aiFacesEnabled && !session.aiPeople.isEmpty {
-                            HStack(spacing: 2) {
-                                ForEach(LibrarySection.allCases) { sec in
-                                    let isActive = session.activeSection == sec
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            session.activeSection = sec
-                                        }
-                                    } label: {
-                                        Text(sec == .people ? "People (\(session.aiPeople.count))" : sec.rawValue)
-                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
-                                            .foregroundStyle(isActive ? Color.white : Color.primary)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 5)
-                                            .background {
-                                                if isActive {
-                                                    Capsule().fill(Color.accentColor)
-                                                }
-                                            }
-                                            .contentShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(3)
-                            .glassEffect(.regular, in: .capsule)
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    if store.aiEnabled && store.aiFacesEnabled && !session.aiPeople.isEmpty {
+                        Picker("", selection: $session.activeSection) {
+                            Text("Photos").tag(LibrarySection.photos)
+                            Text("People (\(session.aiPeople.count))").tag(LibrarySection.people)
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                    }
 
-                        if session.activeSection == .photos {
-                            HStack(spacing: 2) {
-                                ForEach(FilterMode.allCases.filter { !session.device.isAndroid || $0 != .aae }) { mode in
-                                    let isActive = session.filter == mode
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            session.filter = mode
-                                        }
-                                    } label: {
-                                        Text(mode.rawValue)
-                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
-                                            .foregroundStyle(isActive ? Color.white : Color.primary)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 5)
-                                            .background {
-                                                if isActive {
-                                                    Capsule().fill(Color.accentColor)
-                                                }
-                                            }
-                                            .contentShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                    if session.activeSection == .photos {
+                        Picker("", selection: $session.filter) {
+                            ForEach(FilterMode.allCases.filter { !session.device.isAndroid || $0 != .aae }) { mode in
+                                Text(mode.rawValue).tag(mode)
                             }
-                            .padding(3)
-                            .glassEffect(.regular, in: .capsule)
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
 
-                        Spacer()
+                    Spacer(minLength: 8)
 
-                        if session.activeSection == .photos || session.selectedPersonClusterId != nil {
-                            HStack(spacing: 2) {
-                                ForEach([
-                                    (ViewMode.grid, "square.grid.2x2", "Grid View"),
-                                    (ViewMode.table, "list.bullet", "Table View")
-                                ], id: \.0) { mode, icon, helpText in
-                                    let isActive = session.viewMode == mode
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.16)) {
-                                            session.viewMode = mode
-                                        }
-                                    } label: {
-                                        Image(systemName: icon)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(isActive ? Color.white : Color.primary)
-                                            .frame(width: 32, height: 26)
-                                            .background {
-                                                if isActive {
-                                                    Capsule().fill(Color.accentColor)
-                                                }
-                                            }
-                                            .contentShape(Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(helpText)
-                                }
-                            }
-                            .padding(3)
-                            .glassEffect(.regular, in: .capsule)
+                    if session.activeSection == .photos || session.selectedPersonClusterId != nil {
+                        Picker("", selection: $session.viewMode) {
+                            Image(systemName: "square.grid.2x2")
+                                .help("Grid View")
+                                .tag(ViewMode.grid)
+                            Image(systemName: "list.bullet")
+                                .help("Table View")
+                                .tag(ViewMode.table)
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
 
                 if session.activeSection == .people,
                    let selId = session.selectedPersonClusterId,
                    let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
+                    Divider()
                     HStack(spacing: 10) {
                         Button {
                             session.selectPerson(nil, cfg: cfg)
@@ -490,7 +441,7 @@ struct DeviceDetailView: View {
                         }
                         .controlSize(.small)
 
-                        PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: selId, size: 34)
+                        PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: selId, size: 30)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(selPerson.displayName)
                                 .font(.subheadline.weight(.semibold))
@@ -535,16 +486,14 @@ struct DeviceDetailView: View {
                             .controlSize(.small)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
                 }
 
                 if store.aiDownloading || session.aiDownloading {
                     let frac = store.aiDownloading ? store.aiDownloadProgress : session.aiDownloadProgress
                     let msg = !store.aiDownloadDetail.isEmpty ? store.aiDownloadDetail : session.aiDownloadDetail
+                    Divider()
                     HStack(spacing: 10) {
                         ProgressView(value: frac)
                             .tint(.accentColor)
@@ -554,13 +503,11 @@ struct DeviceDetailView: View {
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .padding(.vertical, 7)
                 } else if session.aiIndexing {
                     let done = session.aiIndexProgressDone
                     let tot = max(1, session.aiIndexProgressTotal)
+                    Divider()
                     HStack(spacing: 10) {
                         ProgressView(value: Double(done), total: Double(tot))
                             .tint(.accentColor)
@@ -573,11 +520,9 @@ struct DeviceDetailView: View {
                         .controlSize(.small)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .padding(.vertical, 7)
                 } else if store.aiEnabled && (store.aiReady || session.aiReady) && !session.isDriveDisconnected && !session.aiUnindexedDismissed && unindexedAiCount > 0 {
+                    Divider()
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles")
                             .foregroundStyle(Color.accentColor)
@@ -597,18 +542,16 @@ struct DeviceDetailView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
                 }
 
                 if !store.aiEnabled && !store.aiPromptDismissed && !store.aiDownloading && (session.aiIndexedCount > 0 || session.aiDbBytes > 0) {
+                    Divider()
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles")
                             .foregroundStyle(Color.accentColor)
                         Text(store.aiReady
                             ? "This folder has an AI search index (\(session.aiIndexedCount) photos). Enable AI Search here?"
-                            : "This folder has an AI search index (\(session.aiIndexedCount) photos). Download ~150 MB models to enable AI Search?"
+                            : "This folder has an AI search index (\(session.aiIndexedCount) photos). Download ~165 MB models to enable AI Search?"
                         )
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.primary)
@@ -624,64 +567,53 @@ struct DeviceDetailView: View {
                         .controlSize(.small)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                    .padding(.vertical, 7)
                 }
 
                 if session.isRunning {
+                    Divider()
                     HStack(spacing: 10) {
                         ProgressView()
                             .controlSize(.small)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(session.activityDetail.isEmpty ? session.statusLine : session.activityDetail)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            ProgressView(value: session.progressValue)
-                                .tint(.accentColor)
-                        }
+                        Text(session.activityDetail.isEmpty ? session.statusLine : session.activityDetail)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        ProgressView(value: session.progressValue)
+                            .tint(.accentColor)
+                            .frame(maxWidth: 260)
                         Text("\(Int((session.progressValue * 100).rounded()))%")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.primary)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
-                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
-                    .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+                    .padding(.vertical, 7)
                 }
+                Divider()
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
+            .background(.bar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: 10) {
-                Text(session.statusLine)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer()
-                if session.dedupSavedBytes > 0 {
-                    Text("Saved \(ByteCountFormatter.string(fromByteCount: Int64(session.dedupSavedBytes), countStyle: .file)) via BLAKE3")
-                        .font(.caption2)
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 10) {
+                    Text(session.statusLine)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    if session.dedupSavedBytes > 0 {
+                        Text("Saved \(ByteCountFormatter.string(fromByteCount: Int64(session.dedupSavedBytes), countStyle: .file)) via BLAKE3")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.90), in: .capsule)
-            .background(.thickMaterial, in: .capsule)
-            .overlay(Capsule().stroke(.primary.opacity(0.15), lineWidth: 1))
-            .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 10)
+            .background(.bar)
         }
         .navigationTitle(session.device.name)
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
@@ -980,7 +912,8 @@ struct PersonAvatarThumbView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.24))
+        .clipShape(Circle())
+        .overlay(Circle().stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
     }
 }
 
@@ -989,11 +922,11 @@ struct PeopleGridView: View {
     let people: [AiPersonInfo]
     let cfg: DeviceConfig
 
-    private let columns = [GridItem(.adaptive(minimum: 136, maximum: 176), spacing: 12)]
+    private let columns = [GridItem(.adaptive(minimum: 132, maximum: 168), spacing: 14)]
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     TextField("Search people by name or #...", text: $session.peopleSearchText)
                         .textFieldStyle(.roundedBorder)
@@ -1015,10 +948,10 @@ struct PeopleGridView: View {
                     )
                     .padding(.top, 40)
                 } else {
-                    LazyVGrid(columns: columns, spacing: 12) {
+                    LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(people) { person in
                             VStack(spacing: 6) {
-                                PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: person.clusterId, size: 124)
+                                PersonAvatarThumbView(thumbStore: session.thumbStore, clusterId: person.clusterId, size: 112)
                                     .overlay(alignment: .topTrailing) {
                                         Menu {
                                             Button("Rename...") {
@@ -1041,19 +974,20 @@ struct PeopleGridView: View {
                                         }
                                         .menuStyle(.borderlessButton)
                                         .fixedSize()
-                                        .padding(6)
+                                        .padding(4)
                                     }
                                 Text(person.displayName)
-                                    .font(.caption.weight(person.name.isEmpty ? .regular : .semibold))
+                                    .font(.callout.weight(person.name.isEmpty ? .regular : .semibold))
+                                    .multilineTextAlignment(.center)
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Text("\(person.photoCount) photos")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            .padding(8)
-                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                            .contentShape(RoundedRectangle(cornerRadius: 12))
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 4)
+                            .contentShape(Rectangle())
                             .onAppear {
                                 session.requestFaceAvatars(for: [person], cfg: cfg)
                             }

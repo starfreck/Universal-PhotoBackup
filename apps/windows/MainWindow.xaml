@@ -276,20 +276,14 @@
                                                 <MenuFlyoutItem Text="Hide Person" Tag="{x:Bind ClusterId}" Click="OnPersonFlyoutHideClick" />
                                             </MenuFlyout>
                                         </Border.ContextFlyout>
-                                        <Grid>
-                                            <Grid.RowDefinitions>
-                                                <RowDefinition Height="*" />
-                                                <RowDefinition Height="Auto" />
-                                            </Grid.RowDefinitions>
-                                            <Grid CornerRadius="9,9,0,0" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
-                                                <FontIcon Glyph="&#xE77B;" FontSize="32" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        <StackPanel Spacing="6" Padding="10,12,10,8" HorizontalAlignment="Center">
+                                            <Grid Width="112" Height="112" CornerRadius="56" Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                                <FontIcon Glyph="&#xE77B;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                                 <Image Source="{x:Bind AvatarImage, Mode=OneWay}" Stretch="UniformToFill" />
                                             </Grid>
-                                            <StackPanel Grid.Row="1" Padding="8,6" Spacing="1">
-                                                <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
-                                                <TextBlock Text="{x:Bind CountLabel, Mode=OneWay}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                            </StackPanel>
-                                        </Grid>
+                                            <TextBlock Text="{x:Bind DisplayName, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
+                                            <TextBlock Text="{x:Bind CountLabel, Mode=OneWay}" HorizontalAlignment="Center" TextAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </StackPanel>
                                     </Border>
                                 </DataTemplate>
                             </GridView.ItemTemplate>
@@ -302,6 +296,12 @@
                                 <Border Width="156" Height="168" CornerRadius="8"
                                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                    <Border.ContextFlyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem x:Name="CtxMovePerson" Text="Move to Another Person..." Tag="{x:Bind RemotePath}" Click="OnTileMovePersonClick" />
+                                            <MenuFlyoutItem x:Name="CtxNotPerson" Text="Not This Person" Tag="{x:Bind RemotePath}" Click="OnTileNotPersonClick" />
+                                        </MenuFlyout>
+                                    </Border.ContextFlyout>
                                     <Grid>
                                         <Grid.RowDefinitions>
                                             <RowDefinition Height="*" />

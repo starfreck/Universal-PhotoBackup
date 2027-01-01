@@ -471,6 +471,15 @@ Kirigami.ApplicationWindow {
                         bridge.selectItem(index)
                         inspectorSheet.open()
                     }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: {
+                            if (bridge.activeSection === "people" && bridge.selectedPersonClusterId >= 0) {
+                                tileContextMenu.targetPath = modelData.remote_path
+                                tileContextMenu.popup()
+                            }
+                        }
+                    }
                     contentItem: ColumnLayout {
                         spacing: 4
                         Item {
@@ -834,5 +843,24 @@ Kirigami.ApplicationWindow {
             }
         }
         onAccepted: bridge.mergeSelectedPersonAt(mergePersonCombo.currentIndex)
+    }
+
+    Controls.Menu {
+        id: tileContextMenu
+        property string targetPath: ""
+        Controls.MenuItem {
+            text: "Move to Another Person..."
+            enabled: bridge.aiPeople.length > 1
+            onTriggered: {
+                reassignPhotoCombo.model = bridge.mergeTargetLabels()
+                reassignPhotoCombo.currentIndex = 0
+                reassignPhotoDialog.pendingPaths = [tileContextMenu.targetPath]
+                reassignPhotoDialog.open()
+            }
+        }
+        Controls.MenuItem {
+            text: "Not This Person"
+            onTriggered: bridge.unassignPhotosFromPerson([tileContextMenu.targetPath])
+        }
     }
 }

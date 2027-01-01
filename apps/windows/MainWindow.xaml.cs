@@ -1940,6 +1940,28 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnTileMovePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeSection != "people" || _selectedPersonClusterId is null) return;
+        if (sender is MenuFlyoutItem { Tag: string rp })
+        {
+            var picked = ActivePersonSelectedPaths();
+            if (!picked.Contains(rp)) picked = new List<string> { rp };
+            await ReassignPathsAsync(picked);
+        }
+    }
+
+    private void OnTileNotPersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeSection != "people" || _selectedPersonClusterId is null) return;
+        if (sender is MenuFlyoutItem { Tag: string rp })
+        {
+            var picked = ActivePersonSelectedPaths();
+            if (!picked.Contains(rp)) picked = new List<string> { rp };
+            UnassignPaths(picked);
+        }
+    }
+
     private async void OnMoveSelectedPersonClick(object sender, RoutedEventArgs e) => await ReassignPathsAsync(ActivePersonSelectedPaths());
     private void OnUnassignSelectedPersonClick(object sender, RoutedEventArgs e) => UnassignPaths(ActivePersonSelectedPaths());
     private async void OnInspMovePersonClick(object sender, RoutedEventArgs e)

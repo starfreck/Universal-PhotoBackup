@@ -893,6 +893,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     sec_people.set_group(Some(&sec_photos));
     section_box.append(&sec_photos);
     section_box.append(&sec_people);
+    header.pack_start(&section_box);
 
     let search_entry = gtk4::SearchEntry::builder()
         .placeholder_text("Search photos...")
@@ -906,7 +907,6 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .margin_top(8)
         .margin_bottom(8)
         .build();
-    subbar.append(&section_box);
     subbar.append(&status_label);
     subbar.append(&search_entry);
     subbar.append(&filter_box);
