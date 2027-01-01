@@ -428,6 +428,7 @@ struct AppState {
     allow_wifi: bool,
     demo_mode: bool,
     ai_enabled: bool,
+    ai_prompt_dismissed: bool,
     ai_ready: bool,
     ai_models_bytes: u64,
     ai_downloading: bool,
@@ -473,6 +474,27 @@ fn load_ai_enabled() -> bool {
 
 fn save_ai_enabled(val: bool) {
     let p = ai_pref_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(p, if val { "1" } else { "0" });
+}
+
+fn ai_dismissed_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("iphone-backup")
+        .join("ai_prompt_dismissed")
+}
+
+fn load_ai_dismissed() -> bool {
+    fs::read_to_string(ai_dismissed_path())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn save_ai_dismissed(val: bool) {
+    let p = ai_dismissed_path();
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -626,6 +648,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         allow_wifi: false,
         demo_mode,
         ai_enabled: load_ai_enabled(),
+        ai_prompt_dismissed: load_ai_dismissed(),
         ai_ready: false,
         ai_models_bytes: 0,
         ai_downloading: false,
@@ -909,9 +932,35 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     main_split.append(&stack);
     main_split.append(&inspector_box);
 
+    let ai_prompt_bar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(8)
+        .visible(false)
+        .build();
+    let ai_prompt_label = gtk4::Label::builder()
+        .label("This folder has an AI search index. Download ~150 MB models to enable AI Search?")
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .wrap(true)
+        .css_classes(["caption"])
+        .build();
+    let ai_prompt_dismiss_btn = gtk4::Button::with_label("No Thanks");
+    let ai_prompt_accept_btn = gtk4::Button::builder()
+        .label("Enable & Download")
+        .css_classes(["suggested-action"])
+        .build();
+    ai_prompt_bar.append(&gtk4::Image::from_icon_name("system-search-symbolic"));
+    ai_prompt_bar.append(&ai_prompt_label);
+    ai_prompt_bar.append(&ai_prompt_dismiss_btn);
+    ai_prompt_bar.append(&ai_prompt_accept_btn);
+
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     body.append(&subbar);
     body.append(&progress_bar);
+    body.append(&ai_prompt_bar);
     body.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     body.append(&main_split);
 
@@ -994,6 +1043,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let insp_image = insp_image.clone();
         let insp_name = insp_name.clone();
         let insp_meta = insp_meta.clone();
+        let ai_prompt_bar = ai_prompt_bar.clone();
+        let ai_prompt_label = ai_prompt_label.clone();
+        let ai_prompt_accept_btn = ai_prompt_accept_btn.clone();
 
         Rc::new(move || {
             let st = state.borrow();
@@ -1070,11 +1122,33 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             backup_btn.set_sensitive(has_folder && !is_offline && !sess.is_cancelling && !sess.is_drive_disconnected);
 
             if !has_folder {
+                ai_prompt_bar.set_visible(false);
                 title_widget.set_title(&sess.device.name);
                 title_widget.set_subtitle("No folder locked");
                 no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
                 stack.set_visible_child_name("no_folder");
                 return;
+            }
+
+            let show_ai_prompt = !st.ai_enabled
+                && !st.ai_prompt_dismissed
+                && !st.ai_downloading
+                && (sess.ai_indexed_count > 0 || sess.ai_db_bytes > 0);
+            ai_prompt_bar.set_visible(show_ai_prompt);
+            if show_ai_prompt {
+                if st.ai_ready {
+                    ai_prompt_label.set_text(&format!(
+                        "This folder has an AI search index ({} photos). Enable AI Search here?",
+                        sess.ai_indexed_count
+                    ));
+                    ai_prompt_accept_btn.set_label("Enable AI Search");
+                } else {
+                    ai_prompt_label.set_text(&format!(
+                        "This folder has an AI search index ({} photos). Download ~150 MB models to enable AI Search?",
+                        sess.ai_indexed_count
+                    ));
+                    ai_prompt_accept_btn.set_label("Enable & Download");
+                }
             }
 
             let folder_name = st
@@ -1516,6 +1590,38 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 }
                 ref_ui();
             }
+        });
+    }
+
+    {
+        let st_ap = Rc::clone(&state);
+        let ref_ap = Rc::clone(&refresh_ui);
+        ai_prompt_accept_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_ap.borrow_mut();
+                st.ai_enabled = true;
+                st.ai_prompt_dismissed = false;
+                save_ai_enabled(true);
+                save_ai_dismissed(false);
+                if !st.ai_ready {
+                    st.ai_downloading = true;
+                    st.ai_download_detail = "Starting download...".into();
+                    st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDownloadModels { udid, backup_dir });
+                }
+            }
+            ref_ap();
+        });
+    }
+    {
+        let st_dp = Rc::clone(&state);
+        let ref_dp = Rc::clone(&refresh_ui);
+        ai_prompt_dismiss_btn.connect_clicked(move |_| {
+            {
+                let mut st = st_dp.borrow_mut();
+                st.ai_prompt_dismissed = true;
+                save_ai_dismissed(true);
+            }
+            ref_dp();
         });
     }
 
@@ -2712,6 +2818,8 @@ fn open_settings_dialog(
                 st.ai_enabled = val;
                 save_ai_enabled(val);
                 if val {
+                    st.ai_prompt_dismissed = false;
+                    save_ai_dismissed(false);
                     if !st.ai_ready {
                         st.ai_downloading = true;
                         st.ai_download_detail = "Starting download...".into();
@@ -2739,7 +2847,9 @@ fn open_settings_dialog(
             {
                 let mut st = st_del.borrow_mut();
                 st.ai_enabled = false;
+                st.ai_prompt_dismissed = true;
                 save_ai_enabled(false);
+                save_ai_dismissed(true);
                 st.ai_ready = false;
                 st.ai_models_bytes = 0;
                 st.ai_downloading = false;

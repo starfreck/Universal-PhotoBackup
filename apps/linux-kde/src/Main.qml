@@ -181,6 +181,25 @@ Kirigami.ApplicationWindow {
 
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
+                visible: bridge.showAiPrompt
+                type: Kirigami.MessageType.Information
+                text: bridge.aiReady
+                    ? "This folder has an AI search index (" + bridge.aiIndexedCount + " photos). Enable AI Search here?"
+                    : "This folder has an AI search index (" + bridge.aiIndexedCount + " photos). Download ~150 MB models to enable AI Search?"
+                actions: [
+                    Kirigami.Action {
+                        text: bridge.aiReady ? "Enable AI Search" : "Enable & Download"
+                        onTriggered: bridge.acceptAiPrompt()
+                    },
+                    Kirigami.Action {
+                        text: "No Thanks"
+                        onTriggered: bridge.dismissAiPrompt()
+                    }
+                ]
+            }
+
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
                 visible: bridge.importAlertText.length > 0
                 type: Kirigami.MessageType.Warning
                 text: bridge.importAlertText

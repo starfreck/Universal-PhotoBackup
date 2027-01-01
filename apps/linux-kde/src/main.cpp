@@ -53,6 +53,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool allowWifi READ allowWifi WRITE setAllowWifi NOTIFY settingsChanged)
     Q_PROPERTY(bool aiEnabled READ aiEnabled WRITE setAiEnabled NOTIFY aiChanged)
     Q_PROPERTY(bool aiReady READ aiReady NOTIFY aiChanged)
+    Q_PROPERTY(bool showAiPrompt READ showAiPrompt NOTIFY aiChanged)
     Q_PROPERTY(bool aiDownloading READ aiDownloading NOTIFY aiChanged)
     Q_PROPERTY(bool aiIndexing READ aiIndexing NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasIndex READ aiHasIndex NOTIFY aiChanged)
@@ -164,6 +165,10 @@ public:
     bool allowWifi() const { return allowWifi_; }
     bool aiEnabled() const { return aiEnabled_; }
     bool aiReady() const { return aiReady_; }
+    bool showAiPrompt() const {
+        return !aiEnabled_ && !aiPromptDismissed_ && !aiDownloading_
+            && (aiIndexedCount_ > 0 || aiDbBytes_ > 0);
+    }
     bool aiDownloading() const { return aiDownloading_; }
     bool aiIndexing() const { return aiIndexing_; }
     bool aiHasIndex() const { return aiDbBytes_ > 0 || aiIndexedCount_ > 0; }
@@ -201,6 +206,8 @@ public:
         aiEnabled_ = v;
         saveAiPref(v);
         if (v) {
+            aiPromptDismissed_ = false;
+            saveAiDismissed(false);
             if (!aiReady_) {
                 aiDownloading_ = true;
                 aiDownloadDetail_ = QStringLiteral("Starting download...");
@@ -474,8 +481,19 @@ public:
         emit aiChanged();
     }
 
+    Q_INVOKABLE void acceptAiPrompt() {
+        setAiEnabled(true);
+    }
+
+    Q_INVOKABLE void dismissAiPrompt() {
+        aiPromptDismissed_ = true;
+        saveAiDismissed(true);
+        emit aiChanged();
+    }
+
     Q_INVOKABLE void deleteAiModels() {
         aiEnabled_ = false;
+        aiPromptDismissed_ = true;
         aiReady_ = false;
         aiModelsBytes_ = 0;
         aiDownloading_ = false;
@@ -484,6 +502,7 @@ public:
         aiSearchQuery_.clear();
         aiSearchScores_.clear();
         saveAiPref(false);
+        saveAiDismissed(true);
         QJsonObject cmd{{"type", "ai_delete_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}};
         if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
         send(cmd);
@@ -647,6 +666,19 @@ private:
         }
     }
 
+    static QString aiDismissedPath() {
+        QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDir().mkpath(dir);
+        return dir + "/ai_prompt_dismissed";
+    }
+
+    static void saveAiDismissed(bool dismissed) {
+        QFile f(aiDismissedPath());
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(dismissed ? "1" : "0");
+        }
+    }
+
     static QString workerBinary() {
         QString beside = QCoreApplication::applicationDirPath() + "/backup-worker";
         return QFile::exists(beside) ? beside : QStringLiteral("backup-worker");
@@ -666,6 +698,10 @@ private:
         QFile af(aiPrefPath());
         if (af.open(QIODevice::ReadOnly)) {
             aiEnabled_ = (QString::fromUtf8(af.readAll()).trimmed() == "1");
+        }
+        QFile df(aiDismissedPath());
+        if (df.open(QIODevice::ReadOnly)) {
+            aiPromptDismissed_ = (QString::fromUtf8(df.readAll()).trimmed() == "1");
         }
     }
 
@@ -1078,6 +1114,7 @@ private:
     bool allowWifi_{false};
     QTimer aiSearchTimer_;
     bool aiEnabled_{false};
+    bool aiPromptDismissed_{false};
     bool aiReady_{false};
     double aiModelsBytes_{0.0};
     bool aiDownloading_{false};

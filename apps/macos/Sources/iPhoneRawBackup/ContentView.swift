@@ -417,6 +417,35 @@ struct DeviceDetailView: View {
                     }
                 }
 
+                if !store.aiEnabled && !store.aiPromptDismissed && !store.aiDownloading && (session.aiIndexedCount > 0 || session.aiDbBytes > 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(Color.accentColor)
+                        Text(store.aiReady
+                            ? "This folder has an AI search index (\(session.aiIndexedCount) photos). Enable AI Search here?"
+                            : "This folder has an AI search index (\(session.aiIndexedCount) photos). Download ~150 MB models to enable AI Search?"
+                        )
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        Spacer()
+                        Button("No Thanks") {
+                            store.aiPromptDismissed = true
+                        }
+                        .controlSize(.small)
+                        Button(store.aiReady ? "Enable AI Search" : "Enable & Download") {
+                            store.setAiEnabled(true, activeUdid: session.device.udid)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                }
+
                 if session.isRunning {
                     HStack(spacing: 10) {
                         ProgressView()

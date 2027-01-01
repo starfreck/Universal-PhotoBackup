@@ -944,6 +944,11 @@ final class AppStore: ObservableObject {
             UserDefaults.standard.set(aiEnabled, forKey: "ai_search_enabled")
         }
     }
+    @Published var aiPromptDismissed: Bool = UserDefaults.standard.bool(forKey: "ai_prompt_dismissed") {
+        didSet {
+            UserDefaults.standard.set(aiPromptDismissed, forKey: "ai_prompt_dismissed")
+        }
+    }
     @Published var aiReady: Bool = false
     @Published var aiModelsBytes: UInt64 = 0
     @Published var aiDownloading: Bool = false
@@ -1013,6 +1018,7 @@ final class AppStore: ObservableObject {
     func setAiEnabled(_ enabled: Bool, activeUdid: String?) {
         aiEnabled = enabled
         if enabled {
+            aiPromptDismissed = false
             if let udid = activeUdid, let sess = sessions[udid] {
                 if !aiReady && !sess.aiReady {
                     sess.downloadAiModels(cfg: configs[udid])
@@ -1035,6 +1041,7 @@ final class AppStore: ObservableObject {
 
     func deleteAiModels(activeUdid: String?) {
         aiEnabled = false
+        aiPromptDismissed = true
         for sess in sessions.values {
             sess.pauseAiIndex()
             sess.clearAiSearch()

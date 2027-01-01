@@ -182,7 +182,17 @@
                         </ToggleButton>
                     </Grid>
 
-                    <InfoBar x:Name="StatusBanner" Grid.Row="2" IsOpen="False" IsClosable="True" />
+                    <StackPanel Grid.Row="2" Spacing="4">
+                        <InfoBar x:Name="AiPromptBanner" IsOpen="False" IsClosable="False" Severity="Informational" Title="AI Search Index Found">
+                            <InfoBar.ActionButton>
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Button x:Name="AiPromptAcceptBtn" Content="Enable &amp; Download" Style="{StaticResource AccentButtonStyle}" Click="OnAiPromptAcceptClick" />
+                                    <Button x:Name="AiPromptDismissBtn" Content="No Thanks" Click="OnAiPromptDismissClick" />
+                                </StackPanel>
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+                        <InfoBar x:Name="StatusBanner" IsOpen="False" IsClosable="True" />
+                    </StackPanel>
 
                     <Border x:Name="EmptyState" Grid.Row="3" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" Visibility="Collapsed">
                         <StackPanel Spacing="10" HorizontalAlignment="Center" MaxWidth="420">
