@@ -59,4 +59,4 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cargo build --release -p backup-worker
-          dotnet build apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64
+          dotnet build apps/windows/UniversalPhotoBackup.csproj -c Release -p:Platform=x64

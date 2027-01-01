@@ -1,8 +1,8 @@
 <Window
-    x:Class="iPhoneRawBackup.MainWindow"
+    x:Class="UniversalPhotoBackup.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:iPhoneRawBackup">
+    xmlns:local="using:UniversalPhotoBackup">
 
     <Grid>
         <Grid.RowDefinitions>

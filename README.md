@@ -17,7 +17,7 @@ macOS has Image Capture, but Windows and Linux lack a fast, reliable equivalent 
 ## Key Features
 
 - **Pure Raw Files, Flat Folder:** Exports photos and videos directly into your chosen folder: zero Apple Photo Libraries, zero `100APPLE` subfolders.
-- **1-iPhone = 1-Folder Lock:** Locks each backup folder to a single iPhone hardware UDID via a hidden `.iphone-backup/` metadata directory (`udid` + portable `index.db`), safe for external SSDs across macOS, Windows, and Linux.
+- **1-Device = 1-Folder Lock:** Locks each backup folder to a single device hardware UDID via a hidden `.uphotobackup/` metadata directory (`udid` + portable `index.db`), safe for external SSDs across macOS, Windows, and Linux.
 - **BLAKE3 Deduplication & Integrity Verification:** Content-addressed BLAKE3 hashing prevents duplicate files across DCIM re-indexing or imported manual backups, and **Verify** detects silent disk corruption or missing files.
 - **Multi-iPhone, Multi-Process:** Each connected iPhone runs in its own isolated `backup-worker` process with persistent `usbmuxd`/AFC connection pooling, pipelined 4 MiB USB-to-SSD streaming, and folder-level scan caching.
 - **Grid & Table Views + Inspector:** Apple Photos-style 1:1 grid and native table view with `All`, `Pending`, `Backed Up`, and `On Disk Only` filters, plus `Reveal in Finder/Files` and safe deletion.
@@ -96,5 +96,5 @@ cmake --build apps/linux-kde/build
 ### Windows (WinUI 3)
 ```powershell
 cargo build --release -p backup-worker
-dotnet build apps/windows/iPhoneRawBackup.csproj -c Release -p:Platform=x64
+dotnet build apps/windows/UniversalPhotoBackup.csproj -c Release -p:Platform=x64
 ```

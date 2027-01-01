@@ -16,7 +16,7 @@ using System.Threading.Tasks;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
 
-namespace iPhoneRawBackup;
+namespace UniversalPhotoBackup;
 
 public sealed class MediaItemView : INotifyPropertyChanged
 {
@@ -214,7 +214,7 @@ public sealed partial class MainWindow : Window
     private static string CurrentAppVersion()
     {
         var v = typeof(MainWindow).Assembly.GetName().Version;
-        return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.4.0";
+        return v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.5.0";
     }
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;

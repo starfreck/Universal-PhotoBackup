@@ -14,7 +14,7 @@ mkdir -p "$DIST_DIR"
 
 if [[ "$FLAVOR" == "gnome" ]]; then
   cargo build --manifest-path "$ROOT_DIR/apps/linux/Cargo.toml" --release
-  APP_BIN="$ROOT_DIR/apps/linux/target/release/iphone-raw-backup-linux"
+  APP_BIN="$ROOT_DIR/apps/linux/target/release/universal-photobackup-gnome"
   EXEC_NAME="universal-photobackup-gnome"
   DISPLAY_NAME="Universal PhotoBackup (GNOME)"
 elif [[ "$FLAVOR" == "kde" ]]; then

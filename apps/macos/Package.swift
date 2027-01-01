@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "iPhoneRawBackup",
+    name: "UniversalPhotoBackup",
     platforms: [
         .macOS(.v26)
     ],
     targets: [
         .executableTarget(
-            name: "iPhoneRawBackup",
-            path: "Sources/iPhoneRawBackup"
+            name: "UniversalPhotoBackup",
+            path: "Sources/UniversalPhotoBackup"
         )
     ]
 )

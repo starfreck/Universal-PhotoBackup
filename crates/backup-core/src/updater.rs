@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+#[cfg(feature = "ai")]
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/starfreck/Universal-PhotoBackup/releases/latest";
 
@@ -21,6 +22,7 @@ pub struct UpdateCheckResult {
     pub html_url: String,
 }
 
+#[cfg(feature = "ai")]
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
@@ -137,6 +139,7 @@ pub fn select_matching_asset<'a>(assets: &'a [GhAsset], package_type: &str) -> O
     })
 }
 
+#[cfg(feature = "ai")]
 fn updates_dir() -> PathBuf {
     let base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     let dir = base.join("uphotobackup").join("updates");
@@ -285,6 +288,7 @@ where
     Err("Update installation requires default network features".to_string())
 }
 
+#[cfg(feature = "ai")]
 #[allow(unused_variables)]
 fn install_downloaded_package(
     pkg_path: &Path,
@@ -374,7 +378,7 @@ fn install_downloaded_package(
             let target_dir = current_exe_hint
                 .and_then(|e| Path::new(e).parent().map(Path::to_path_buf))
                 .ok_or_else(|| "Cannot locate application directory".to_string())?;
-            let exe_path = current_exe_hint.unwrap_or("iPhoneRawBackup.exe");
+            let exe_path = current_exe_hint.unwrap_or("UniversalPhotoBackup.exe");
             let script_path = updates_dir().join("apply_update.cmd");
             let script = format!(
                 "@echo off\r\ntimeout /t 2 /nobreak >nul\r\nxcopy /E /Y /I \"{}\\*\" \"{}\" >nul\r\nstart \"\" \"{}\"\r\n",

@@ -261,6 +261,26 @@ impl BackupIndex {
         Ok(())
     }
 
+    pub fn update_dest_names_and_mtimes(
+        &mut self,
+        updates: &[(String, String, i64)],
+    ) -> Result<(), BackupError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE backed_up_files SET dest_name = ?1, mtime_secs = ?2 WHERE remote_path = ?3",
+            )?;
+            for (remote_path, dest_name, mtime_secs) in updates {
+                stmt.execute(params![dest_name, mtime_secs, remote_path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Accumulates deduplicated file count and bytes saved.
     pub fn record_dedup_savings(&mut self, count: u64, bytes: u64) -> Result<(), BackupError> {
         if count == 0 && bytes == 0 {

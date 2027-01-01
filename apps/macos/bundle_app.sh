@@ -20,7 +20,7 @@ swift build --package-path "$MACOS_DIR" ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"}
 rm -rf "$APP_DIR" "$MACOS_DIR/build/iPhoneRawBackup.app"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$MACOS_DIR/.build/$BUILD_PROFILE/iPhoneRawBackup" "$APP_DIR/Contents/MacOS/iPhoneRawBackup"
+cp "$MACOS_DIR/.build/$BUILD_PROFILE/UniversalPhotoBackup" "$APP_DIR/Contents/MacOS/UniversalPhotoBackup"
 cp "$ROOT_DIR/target/$BUILD_PROFILE/backup-worker" "$APP_DIR/Contents/MacOS/backup-worker"
 swiftc -O "$MACOS_DIR/Sources/ocr-helper/main.swift" -o "$APP_DIR/Contents/MacOS/ocr-helper"
 cp "$ROOT_DIR/assets/icon.svg" "$APP_DIR/Contents/Resources/icon.svg"
@@ -45,7 +45,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>iPhoneRawBackup</string>
+    <string>UniversalPhotoBackup</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
@@ -57,7 +57,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${APP_VERSION:-0.4.0}</string>
+    <string>${APP_VERSION:-0.5.0}</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>

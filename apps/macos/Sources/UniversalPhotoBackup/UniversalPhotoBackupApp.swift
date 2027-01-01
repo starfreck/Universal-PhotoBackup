@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct iPhoneRawBackupApp: App {
+struct UniversalPhotoBackupApp: App {
     @StateObject private var store = AppStore(
         demoMode: CommandLine.arguments.contains("--demo")
     )

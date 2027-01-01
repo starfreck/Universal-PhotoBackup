@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 
 [Setup]
@@ -14,7 +14,7 @@ DisableProgramGroupPage=yes
 OutputDir=..\..\dist\installer
 OutputBaseFilename=UniversalPhotoBackup-Setup-x64
 SetupIconFile=Assets\app.ico
-UninstallDisplayIcon={app}\iPhoneRawBackup.exe
+UninstallDisplayIcon={app}\UniversalPhotoBackup.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -30,8 +30,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\dist\windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Universal PhotoBackup"; Filename: "{app}\iPhoneRawBackup.exe"; IconFilename: "{app}\Assets\app.ico"
-Name: "{autodesktop}\Universal PhotoBackup"; Filename: "{app}\iPhoneRawBackup.exe"; IconFilename: "{app}\Assets\app.ico"; Tasks: desktopicon
+Name: "{group}\Universal PhotoBackup"; Filename: "{app}\UniversalPhotoBackup.exe"; IconFilename: "{app}\Assets\app.ico"
+Name: "{autodesktop}\Universal PhotoBackup"; Filename: "{app}\UniversalPhotoBackup.exe"; IconFilename: "{app}\Assets\app.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\iPhoneRawBackup.exe"; Description: "{cm:LaunchProgram,Universal PhotoBackup}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\UniversalPhotoBackup.exe"; Description: "{cm:LaunchProgram,Universal PhotoBackup}"; Flags: nowait postinstall skipifsilent

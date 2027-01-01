@@ -1,6 +1,6 @@
 [package]
-name = "iphone-raw-backup-linux"
-version = "0.4.0"
+name = "universal-photobackup-gnome"
+version = "0.5.0"
 edition = "2024"
 
 [workspace]

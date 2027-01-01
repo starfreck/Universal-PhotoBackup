@@ -93,7 +93,7 @@ pub async fn list_connected_devices_with_options(
             tag: 0,
             udid: dev.udid.clone(),
             device_id: dev.device_id,
-            label: "iphone-backup".into(),
+            label: "universal-photobackup".into(),
         };
         let (name_opt, class_opt) = read_device_info(&provider).await;
         let name = name_opt.unwrap_or_else(|| dev.udid.clone());
@@ -240,7 +240,7 @@ impl AfcMediaSource {
             tag: 0,
             udid: dev.udid,
             device_id: dev.device_id,
-            label: "iphone-backup".into(),
+            label: "universal-photobackup".into(),
         };
         let meta_client = AfcClient::connect(&provider)
             .await

@@ -3,7 +3,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 
-namespace iPhoneRawBackup;
+namespace UniversalPhotoBackup;
 
 public partial class App : Application
 {

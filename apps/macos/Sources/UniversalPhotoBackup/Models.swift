@@ -1960,7 +1960,7 @@ final class AppStore: ObservableObject {
     }
 
     func checkForUpdates() {
-        let cur = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        let cur = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
         updateChecking = true
         updateStatusText = "Checking GitHub Releases..."
         var cmd: [String: Any] = [

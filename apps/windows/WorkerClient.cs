@@ -6,7 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
-namespace iPhoneRawBackup;
+namespace UniversalPhotoBackup;
 
 public sealed class ConnectedDevice
 {

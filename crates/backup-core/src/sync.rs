@@ -108,17 +108,63 @@ fn civil_from_unix_secs(mtime_secs: i64) -> (i64, u8, u8) {
     (y, m as u8, d as u8)
 }
 
-/// Formats `original` with an opt-in `YYYY-MM-DD_` capture date prefix in flat storage.
-pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
-    if original.len() >= 11
-        && original.as_bytes()[4] == b'-'
-        && original.as_bytes()[7] == b'-'
-        && original.as_bytes()[10] == b'_'
+fn current_utc_year() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    civil_from_unix_secs(secs).0
+}
+
+fn is_plausible_capture_year(year: i64) -> bool {
+    let max_year = current_utc_year().max(2026) + 1;
+    year >= 2000 && year <= max_year
+}
+
+/// Uses metadata capture date when plausible (`2000..=current+1`); otherwise falls back
+/// to `fallback_ts` if plausible, or current import time.
+pub fn resolve_effective_mtime(meta_ts: Option<i64>, fallback_ts: i64) -> i64 {
+    if let Some(ts) = meta_ts
+        && ts > 0
+        && is_plausible_capture_year(civil_from_unix_secs(ts).0)
     {
-        return original.to_string();
+        return ts;
     }
+    if fallback_ts > 0 && is_plausible_capture_year(civil_from_unix_secs(fallback_ts).0) {
+        return fallback_ts;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(fallback_ts)
+}
+
+/// Strips one or more leading `YYYY-MM-DD_` date prefixes from a filename.
+pub fn strip_date_prefixes(original: &str) -> &str {
+    let mut s = original;
+    loop {
+        let b = s.as_bytes();
+        if b.len() >= 11
+            && b[0..4].iter().all(|c| c.is_ascii_digit())
+            && b[4] == b'-'
+            && b[5..7].iter().all(|c| c.is_ascii_digit())
+            && b[7] == b'-'
+            && b[8..10].iter().all(|c| c.is_ascii_digit())
+            && b[10] == b'_'
+        {
+            s = &s[11..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Formats `original` with a `YYYY-MM-DD_` capture date prefix (stripping any stale prefix first).
+pub fn format_date_prefix(mtime_secs: i64, original: &str) -> String {
+    let clean = strip_date_prefixes(original);
     let (y, m, d) = civil_from_unix_secs(mtime_secs);
-    format!("{y:04}-{m:02}-{d:02}_{original}")
+    format!("{y:04}-{m:02}-{d:02}_{clean}")
 }
 
 /// Formats desired relative destination path (`file` or `YYYY/MM/file`, plus optional date prefix).
@@ -1443,42 +1489,64 @@ pub fn migrate_backup_layout(
     let mut index = BackupIndex::open(&meta_dir)?;
     let known = index.load_known_map()?;
     let mut updates = Vec::new();
-    let mut moved_by_dest: HashMap<String, String> = HashMap::new();
+    let mut moved_by_dest: HashMap<String, (String, i64)> = HashMap::new();
 
     for (rp, entry) in known {
         let src = backup_dir.join(&entry.dest_name);
         if !src.exists() {
-            updates.push((rp, entry.dest_name));
+            updates.push((rp, entry.dest_name, entry.mtime_secs));
             continue;
         }
-        if let Some(new_dest) = moved_by_dest.get(&entry.dest_name) {
-            updates.push((rp, new_dest.clone()));
+        if let Some((new_dest, new_mtime)) = moved_by_dest.get(&entry.dest_name) {
+            updates.push((rp, new_dest.clone(), *new_mtime));
             continue;
         }
+        let meta_ts = read_media_capture_unix_secs_from_path(&src);
+        let effective_mtime = resolve_effective_mtime(meta_ts, entry.mtime_secs);
         let leaf = Path::new(&entry.dest_name)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&entry.dest_name);
-        let desired = format_dest_rel_path(entry.mtime_secs, leaf, date_prefix, organize_by_month);
-        if desired == entry.dest_name {
+        let clean_leaf = strip_date_prefixes(leaf);
+        let desired =
+            format_dest_rel_path(effective_mtime, clean_leaf, date_prefix, organize_by_month);
+        let mtime_changed = effective_mtime != entry.mtime_secs;
+        let path_changed = desired != entry.dest_name;
+        if !path_changed && !mtime_changed {
             continue;
         }
-        let target_rel =
-            resolve_dest_filename(backup_dir, &desired, &entry.blake3_hex, entry.mtime_secs);
-        let target_abs = backup_dir.join(&target_rel);
-        if let Some(parent) = target_abs.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&src, &target_abs)?;
-        moved_by_dest.insert(entry.dest_name, target_rel.clone());
-        updates.push((rp, target_rel));
+        let target_rel = if path_changed {
+            let rel = resolve_dest_filename(backup_dir, &desired, &entry.blake3_hex, effective_mtime);
+            let target_abs = backup_dir.join(&rel);
+            if let Some(parent) = target_abs.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&src, &target_abs)?;
+            if mtime_changed && effective_mtime > 0 {
+                if let Ok(f) = std::fs::File::options().write(true).open(&target_abs) {
+                    let captured = UNIX_EPOCH + std::time::Duration::from_secs(effective_mtime as u64);
+                    let _ = f.set_modified(captured);
+                }
+            }
+            rel
+        } else {
+            if mtime_changed && effective_mtime > 0 {
+                if let Ok(f) = std::fs::File::options().write(true).open(&src) {
+                    let captured = UNIX_EPOCH + std::time::Duration::from_secs(effective_mtime as u64);
+                    let _ = f.set_modified(captured);
+                }
+            }
+            entry.dest_name.clone()
+        };
+        moved_by_dest.insert(entry.dest_name, (target_rel.clone(), effective_mtime));
+        updates.push((rp, target_rel, effective_mtime));
     }
 
     let count = moved_by_dest.len();
-    index.update_dest_names(&updates)?;
+    index.update_dest_names_and_mtimes(&updates)?;
     append_backup_log(
         &meta_dir,
-        &format!("layout_migration: organize_by_month={organize_by_month} moved={count}"),
+        &format!("layout_migration: organize_by_month={organize_by_month} date_prefix={date_prefix} updated={count}"),
     );
     Ok(count)
 }
@@ -1774,7 +1842,8 @@ where
                     let hash_res = std::fs::File::open(&full).and_then(|mut f| {
                         let mut prefix = [0u8; 64 * 1024];
                         let n = std::io::Read::read(&mut f, &mut prefix)?;
-                        let exif_ts = read_exif_capture_unix_secs(&prefix[..n]);
+                        let exif_ts = read_exif_capture_unix_secs(&prefix[..n])
+                            .or_else(|| read_media_capture_unix_secs_from_path(&full));
                         let mut hasher = blake3::Hasher::new();
                         hasher.update(&prefix[..n]);
                         hasher.update_reader(&mut f)?;
@@ -1806,7 +1875,7 @@ where
             }
         };
         let src_full = source_dir.join(rf.remote_path.trim_start_matches('/'));
-        let effective_mtime = exif_ts.unwrap_or(rf.mtime_secs);
+        let effective_mtime = resolve_effective_mtime(exif_ts, rf.mtime_secs);
         let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
         let remote_key = format!(
             "imported://{short_hash}/{}",
@@ -2078,7 +2147,8 @@ fn read_exif_capture_unix_secs(prefix: &[u8]) -> Option<i64> {
         .ok()?;
     let field = exif
         .get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
-        .or_else(|| exif.get_field(exif::Tag::DateTimeDigitized, exif::In::PRIMARY))?;
+        .or_else(|| exif.get_field(exif::Tag::DateTimeDigitized, exif::In::PRIMARY))
+        .or_else(|| exif.get_field(exif::Tag::DateTime, exif::In::PRIMARY))?;
     let exif::Value::Ascii(ref vals) = field.value else {
         return None;
     };
@@ -2093,10 +2163,73 @@ fn read_exif_capture_unix_secs(prefix: &[u8]) -> Option<i64> {
     let hh: u8 = s[11..13].parse().ok()?;
     let mm: u8 = s[14..16].parse().ok()?;
     let ss: u8 = s[17..19].parse().ok()?;
-    if y < 1990 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !is_plausible_capture_year(y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
     Some(civil_to_unix_secs(y, m, d, hh, mm, ss))
+}
+
+/// Parses QuickTime/MP4 `mvhd` atom creation time (1904-01-01 epoch -> Unix epoch).
+pub fn read_quicktime_creation_unix_secs(bytes: &[u8]) -> Option<i64> {
+    const QT_EPOCH_OFFSET: i64 = 2_082_844_800;
+    let mut i = 0;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"mvhd" {
+            let version = bytes[i + 4];
+            let created_qt = if version == 0 && i + 12 <= bytes.len() {
+                u32::from_be_bytes([bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11]]) as i64
+            } else if version == 1 && i + 16 <= bytes.len() {
+                u64::from_be_bytes([
+                    bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11],
+                    bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15],
+                ]) as i64
+            } else {
+                0
+            };
+            if created_qt > QT_EPOCH_OFFSET {
+                let unix = created_qt - QT_EPOCH_OFFSET;
+                let (y, _, _) = civil_from_unix_secs(unix);
+                if is_plausible_capture_year(y) {
+                    return Some(unix);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts a plausible capture timestamp (`year 2000..=current+1`) from an image or video file.
+pub fn read_media_capture_unix_secs_from_path(path: &Path) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "mov" | "mp4" | "m4v" | "3gp") {
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        let window = 2 * 1024 * 1024;
+        let head_len = len.min(window);
+        let mut buf = vec![0u8; head_len];
+        f.read_exact(&mut buf).ok()?;
+        if let Some(ts) = read_quicktime_creation_unix_secs(&buf) {
+            return Some(ts);
+        }
+        if len > window {
+            let tail_start = len.saturating_sub(window);
+            f.seek(SeekFrom::Start(tail_start as u64)).ok()?;
+            let mut tail = vec![0u8; len - tail_start];
+            f.read_exact(&mut tail).ok()?;
+            return read_quicktime_creation_unix_secs(&tail);
+        }
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 128 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    read_exif_capture_unix_secs(&buf[..n])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2260,8 +2393,9 @@ where
                 return Ok((String::new(), written, None, true));
             }
             tmp_file.sync_all()?;
-            let exif_ts = read_exif_capture_unix_secs(&header_buf);
-            let effective_ts = exif_ts.unwrap_or(zip_mtime);
+            let exif_ts = read_exif_capture_unix_secs(&header_buf)
+                .or_else(|| read_media_capture_unix_secs_from_path(&tmp_path));
+            let effective_ts = resolve_effective_mtime(exif_ts, zip_mtime);
             if effective_ts > 0 {
                 let captured = UNIX_EPOCH + std::time::Duration::from_secs(effective_ts as u64);
                 let _ = tmp_file.set_modified(captured);
@@ -2291,7 +2425,7 @@ where
         }
 
         *processed_import_bytes += actual_size;
-        let effective_mtime = exif_ts.unwrap_or(zip_mtime);
+        let effective_mtime = resolve_effective_mtime(exif_ts, zip_mtime);
         let short_hash = &blake3_hex[..blake3_hex.len().min(8)];
         let remote_key = format!("imported-zip://{short_hash}/{zip_label}!/{entry_name}");
 
@@ -2464,5 +2598,38 @@ mod tests {
         assert!(sub.join("IMG_0002.HEIC").exists());
         assert!(meta.join(crate::lock::UDID_FILE_NAME).exists());
         assert!(meta.join(".metadata_never_index").exists());
+    }
+
+    #[test]
+    fn date_prefix_strips_stale_and_rejects_pre_2000() {
+        assert_eq!(strip_date_prefixes("2026-12-31_2019-07-04_IMG_1234.JPG"), "IMG_1234.JPG");
+        let ts_2021 = civil_to_unix_secs(2021, 5, 10, 12, 0, 0);
+        assert_eq!(format_date_prefix(ts_2021, "2026-12-31_IMG_1234.JPG"), "2021-05-10_IMG_1234.JPG");
+
+        let ts_1970 = civil_to_unix_secs(1970, 1, 2, 0, 0, 0);
+        let ts_1980 = civil_to_unix_secs(1980, 3, 4, 0, 0, 0);
+        let ts_2025 = civil_to_unix_secs(2025, 6, 15, 8, 30, 0);
+        assert_eq!(resolve_effective_mtime(Some(ts_1970), ts_2025), ts_2025);
+        assert_eq!(resolve_effective_mtime(Some(ts_1980), ts_2025), ts_2025);
+        assert_eq!(resolve_effective_mtime(Some(ts_2021), ts_2025), ts_2021);
+    }
+
+    #[test]
+    fn quicktime_mvhd_parses_valid_and_rejects_epoch_reset() {
+        let ts_2023 = civil_to_unix_secs(2023, 8, 19, 14, 22, 0);
+        let qt_2023 = (ts_2023 + 2_082_844_800) as u32;
+        let mut atom = Vec::new();
+        atom.extend_from_slice(b"mvhd");
+        atom.extend_from_slice(&[0u8, 0, 0, 0]);
+        atom.extend_from_slice(&qt_2023.to_be_bytes());
+        atom.extend_from_slice(&[0u8; 8]);
+        assert_eq!(read_quicktime_creation_unix_secs(&atom), Some(ts_2023));
+
+        let mut bad_atom = Vec::new();
+        bad_atom.extend_from_slice(b"mvhd");
+        bad_atom.extend_from_slice(&[0u8, 0, 0, 0]);
+        bad_atom.extend_from_slice(&2_082_844_800u32.to_be_bytes()); // 1970-01-01
+        bad_atom.extend_from_slice(&[0u8; 8]);
+        assert_eq!(read_quicktime_creation_unix_secs(&bad_atom), None);
     }
 }
