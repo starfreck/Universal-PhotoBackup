@@ -3476,6 +3476,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         }
                         _ => {}
                     }
+                    let cfg_for_places = st.configs.get(&udid).cloned();
                     let Some(sess) = st.sessions.get_mut(&udid) else {
                         continue;
                     };
@@ -3803,7 +3804,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 && !sess.items.is_empty()
                                 && !sess.items.iter().any(|i| i.location.is_some())
                                 && !sess.did_rescan_for_places
-                                && let Some(cfg) = st.configs.get(&udid).cloned()
+                                && let Some(cfg) = cfg_for_places
                             {
                                 sess.did_rescan_for_places = true;
                                 sess.scan(&cfg);

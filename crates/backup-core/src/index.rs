@@ -6,7 +6,7 @@ use rusqlite::{Connection, params};
 use crate::BackupError;
 use crate::lock::INDEX_DB_NAME;
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Summary metrics persisted in `.iphone-backup/index.db`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +113,11 @@ impl BackupIndex {
                      country    TEXT NOT NULL
                  );",
             )?;
+        }
+
+        if current_ver == 3 {
+            // Re-index cached locations once using the 34k-city GeoNames gazetteer + video GPS.
+            conn.execute_batch("DELETE FROM media_locations;")?;
         }
 
         if current_ver != CURRENT_SCHEMA_VERSION {

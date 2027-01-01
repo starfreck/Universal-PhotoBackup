@@ -509,13 +509,18 @@ pub fn index_backup_places(udid: &str, backup_dir: &Path) -> Result<Vec<(String,
             continue;
         }
         let lower = entry.dest_name.to_ascii_lowercase();
-        let is_img = lower.ends_with(".jpg")
+        let is_media = lower.ends_with(".jpg")
             || lower.ends_with(".jpeg")
             || lower.ends_with(".heic")
             || lower.ends_with(".heif")
             || lower.ends_with(".tiff")
-            || lower.ends_with(".tif");
-        if !is_img {
+            || lower.ends_with(".tif")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".mov")
+            || lower.ends_with(".mp4")
+            || lower.ends_with(".m4v")
+            || lower.ends_with(".3gp");
+        if !is_media {
             continue;
         }
         let full = backup_dir.join(&entry.dest_name);
