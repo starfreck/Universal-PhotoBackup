@@ -1402,6 +1402,41 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnQuickVerifyClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        EnsureWorkerStarted();
+        _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae, sample_limit = 200 });
+    }
+
+    private async void OnMirrorDriveClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+        var folder = await picker.PickSingleFolderAsync();
+        if (folder is not null)
+        {
+            EnsureWorkerStarted();
+            _worker?.Send(new { type = "mirror_backup", udid = _activeUdid, backup_dir = _backupDir, dest_dir = folder.Path });
+        }
+    }
+
+    private void OnFindDuplicatesClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        EnsureWorkerStarted();
+        _worker?.Send(new { type = "ai_find_duplicates", udid = _activeUdid, backup_dir = _backupDir, min_similarity = 0.96, max_window_secs = 86400 });
+    }
+
+    private void OnUnreadableFilesClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        EnsureWorkerStarted();
+        _worker?.Send(new { type = "ai_list_skipped", udid = _activeUdid, backup_dir = _backupDir });
+    }
+
     private void OnRevealClick(object sender, RoutedEventArgs e)
     {
         if (_backupDir is not null && _selectedItem?.DestName is { Length: > 0 } dest)
@@ -1706,46 +1741,6 @@ public sealed partial class MainWindow : Window
                 Content = "Reorganize Existing Files to Match Layout",
                 IsEnabled = !string.IsNullOrEmpty(_backupDir)
             };
-            var toolsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var quickVerifyBtn = new Button { Content = "Quick Verify (200)", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
-            var mirrorBtn = new Button { Content = "Mirror Drive...", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
-            var unreadableBtn = new Button { Content = "Unreadable Files", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
-            var dupsBtn = new Button { Content = "Near-Duplicates", IsEnabled = !string.IsNullOrEmpty(_backupDir) };
-            quickVerifyBtn.Click += (_, _) =>
-            {
-                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-                EnsureWorkerStarted();
-                _worker?.Send(new { type = "verify_backup", udid = _activeUdid, backup_dir = _backupDir, prune_orphan_aae = _pruneOrphanAae, sample_limit = 200 });
-            };
-            mirrorBtn.Click += async (_, _) =>
-            {
-                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-                var picker = new FolderPicker();
-                picker.FileTypeFilter.Add("*");
-                InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-                var folder = await picker.PickSingleFolderAsync();
-                if (folder is not null)
-                {
-                    EnsureWorkerStarted();
-                    _worker?.Send(new { type = "mirror_backup", udid = _activeUdid, backup_dir = _backupDir, dest_dir = folder.Path });
-                }
-            };
-            unreadableBtn.Click += (_, _) =>
-            {
-                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-                EnsureWorkerStarted();
-                _worker?.Send(new { type = "ai_list_skipped", udid = _activeUdid, backup_dir = _backupDir });
-            };
-            dupsBtn.Click += (_, _) =>
-            {
-                if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
-                EnsureWorkerStarted();
-                _worker?.Send(new { type = "ai_find_duplicates", udid = _activeUdid, backup_dir = _backupDir, min_similarity = 0.96, max_window_secs = 86400 });
-            };
-            toolsRow.Children.Add(quickVerifyBtn);
-            toolsRow.Children.Add(mirrorBtn);
-            toolsRow.Children.Add(unreadableBtn);
-            toolsRow.Children.Add(dupsBtn);
             migrateBtn.Click += (_, _) =>
             {
                 if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
@@ -1854,7 +1849,6 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(aiStatusText);
             panel.Children.Add(aiFolderText);
             panel.Children.Add(aiBtnRow);
-            panel.Children.Add(toolsRow);
             panel.Children.Add(summaryText);
             panel.Children.Add(tipBanner);
             panel.Children.Add(androidTipBanner);

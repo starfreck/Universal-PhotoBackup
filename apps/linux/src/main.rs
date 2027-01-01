@@ -870,10 +870,32 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .css_classes(["suggested-action"])
         .build();
 
+    let tools_pop_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let quick_verify_item = gtk4::Button::builder().label("Quick Verify (Newest 200)").css_classes(["flat"]).build();
+    let dups_item = gtk4::Button::builder().label("Find Near-Duplicates...").css_classes(["flat"]).build();
+    let unreadable_item = gtk4::Button::builder().label("Unreadable Files...").css_classes(["flat"]).build();
+    tools_pop_box.append(&quick_verify_item);
+    tools_pop_box.append(&dups_item);
+    tools_pop_box.append(&unreadable_item);
+    let tools_popover = gtk4::Popover::builder().child(&tools_pop_box).build();
+    let tools_btn = gtk4::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Library Tools")
+        .popover(&tools_popover)
+        .build();
+
     let title_widget = adw::WindowTitle::new("Universal PhotoBackup", "");
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title_widget));
     header.pack_end(&backup_btn);
+    header.pack_end(&tools_btn);
     header.pack_end(&backup_sel_btn);
     header.pack_end(&retry_failed_btn);
     header.pack_end(&scan_btn);
@@ -2031,6 +2053,68 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             }
         });
         alert.present(Some(win));
+    }
+
+    {
+        let st_q = Rc::clone(&state);
+        let pop_q = tools_popover.clone();
+        quick_verify_item.connect_clicked(move |_| {
+            pop_q.popdown();
+            let mut st = st_q.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::VerifyBackup {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                    prune_orphan_aae: cfg.prune_orphan_aae,
+                    sample_limit: Some(200),
+                });
+            }
+        });
+    }
+    {
+        let st_d = Rc::clone(&state);
+        let pop_d = tools_popover.clone();
+        dups_item.connect_clicked(move |_| {
+            pop_d.popdown();
+            let mut st = st_d.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::AiFindDuplicates {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                    min_similarity: Some(0.96),
+                    max_window_secs: Some(86_400),
+                });
+            }
+        });
+    }
+    {
+        let st_u = Rc::clone(&state);
+        let pop_u = tools_popover.clone();
+        unreadable_item.connect_clicked(move |_| {
+            pop_u.popdown();
+            let mut st = st_u.borrow_mut();
+            if let Some(u) = st.selected_udid.clone()
+                && let Some(cfg) = st.configs.get(&u).cloned()
+                && !cfg.backup_dir.as_os_str().is_empty()
+                && let Some(s) = st.sessions.get_mut(&u)
+                && let Some(w) = &mut s.worker
+            {
+                w.send(&WorkerCommand::AiListSkipped {
+                    udid: u,
+                    backup_dir: cfg.backup_dir,
+                });
+            }
+        });
     }
 
     {
@@ -4431,72 +4515,6 @@ fn open_settings_dialog(
         });
     }
 
-    let ai_tools_row = adw::ActionRow::builder()
-        .title("Library Tools")
-        .subtitle("Quick verify, unreadable files, and near-duplicate groups")
-        .build();
-    let quick_verify_btn = gtk4::Button::builder().label("Quick Verify (200)").valign(gtk4::Align::Center).build();
-    let unreadable_btn = gtk4::Button::builder().label("Unreadable Files").valign(gtk4::Align::Center).build();
-    let dups_btn = gtk4::Button::builder().label("Near-Duplicates").valign(gtk4::Align::Center).build();
-    ai_tools_row.add_suffix(&quick_verify_btn);
-    ai_tools_row.add_suffix(&unreadable_btn);
-    ai_tools_row.add_suffix(&dups_btn);
-    {
-        let st_q = Rc::clone(&state);
-        quick_verify_btn.connect_clicked(move |_| {
-            let mut st = st_q.borrow_mut();
-            if let Some(u) = st.selected_udid.clone()
-                && let Some(cfg) = st.configs.get(&u).cloned()
-                && !cfg.backup_dir.as_os_str().is_empty()
-                && let Some(s) = st.sessions.get_mut(&u)
-                && let Some(w) = &mut s.worker
-            {
-                w.send(&WorkerCommand::VerifyBackup {
-                    udid: u,
-                    backup_dir: cfg.backup_dir,
-                    prune_orphan_aae: cfg.prune_orphan_aae,
-                    sample_limit: Some(200),
-                });
-            }
-        });
-    }
-    {
-        let st_u = Rc::clone(&state);
-        unreadable_btn.connect_clicked(move |_| {
-            let mut st = st_u.borrow_mut();
-            if let Some(u) = st.selected_udid.clone()
-                && let Some(cfg) = st.configs.get(&u).cloned()
-                && !cfg.backup_dir.as_os_str().is_empty()
-                && let Some(s) = st.sessions.get_mut(&u)
-                && let Some(w) = &mut s.worker
-            {
-                w.send(&WorkerCommand::AiListSkipped {
-                    udid: u,
-                    backup_dir: cfg.backup_dir,
-                });
-            }
-        });
-    }
-    {
-        let st_d = Rc::clone(&state);
-        dups_btn.connect_clicked(move |_| {
-            let mut st = st_d.borrow_mut();
-            if let Some(u) = st.selected_udid.clone()
-                && let Some(cfg) = st.configs.get(&u).cloned()
-                && !cfg.backup_dir.as_os_str().is_empty()
-                && let Some(s) = st.sessions.get_mut(&u)
-                && let Some(w) = &mut s.worker
-            {
-                w.send(&WorkerCommand::AiFindDuplicates {
-                    udid: u,
-                    backup_dir: cfg.backup_dir,
-                    min_similarity: Some(0.96),
-                    max_window_secs: Some(86_400),
-                });
-            }
-        });
-    }
-
     ai_group.add(&sw_ai);
     ai_group.add(&ai_pack_row);
     ai_group.add(&sw_ai_faces);
@@ -4504,7 +4522,6 @@ fn open_settings_dialog(
     ai_group.add(&ai_models_row);
     ai_group.add(&ai_dl_progress);
     ai_group.add(&ai_folder_row);
-    ai_group.add(&ai_tools_row);
     general_page.add(&ai_group);
 
     let dialog_alive = Rc::new(std::cell::Cell::new(true));

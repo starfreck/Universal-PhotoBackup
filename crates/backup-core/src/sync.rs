@@ -39,7 +39,8 @@ pub fn is_supported_media(file_name: &str, filter: MediaFilter) -> bool {
         return false;
     };
     match ext.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" | "heic" | "heif" | "png" | "dng" | "raw" | "gif" | "tiff" | "tif" => true,
+        "jpg" | "jpeg" | "heic" | "heif" | "png" | "webp" | "dng" | "raw" | "gif" | "tiff"
+        | "tif" => true,
         "mov" | "mp4" => filter.include_videos,
         "aae" => filter.include_aae,
         _ => false,

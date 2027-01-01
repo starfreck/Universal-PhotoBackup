@@ -256,34 +256,6 @@ struct SettingsView: View {
                         store.deleteAiModels(activeUdid: activeSettingsUdid)
                     }
                 }
-                if let udid = activeSettingsUdid,
-                   let sess = store.sessions[udid],
-                   let cfg = store.configs[udid],
-                   !cfg.backupDir.isEmpty {
-                    HStack(spacing: 8) {
-                        Button("View Unreadable Files") {
-                            sess.loadSkippedFiles(cfg: cfg)
-                        }
-                        Button("Find Near-Duplicates") {
-                            sess.findNearDuplicates(cfg: cfg)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Button("Quick Verify (Newest 200)") {
-                            sess.verify(cfg: cfg, sampleLimit: 200)
-                        }
-                        Button("Mirror to Second Drive...") {
-                            let panel = NSOpenPanel()
-                            panel.canChooseFiles = false
-                            panel.canChooseDirectories = true
-                            panel.canCreateDirectories = true
-                            panel.prompt = "Mirror Here"
-                            if panel.runModal() == .OK, let url = panel.url {
-                                sess.mirrorBackup(cfg: cfg, destDir: url.path)
-                            }
-                        }
-                    }
-                }
             }
             .onAppear {
                 store.refreshAiStatus(udid: activeSettingsUdid)

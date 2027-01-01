@@ -517,29 +517,42 @@ struct DeviceDetailView: View {
 
                 if store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0 && session.activeSection == .photos {
                     Divider()
-                    HStack(spacing: 6) {
-                        Text("Collections:")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        ForEach([
-                            ("Screenshots", "screenshot phone screen app interface text"),
-                            ("Documents", "document receipt invoice paper text page"),
-                            ("Selfies", "selfie close up face portrait smiling"),
-                            ("Night", "night dark evening city lights sky"),
-                        ], id: \.0) { label, query in
-                            Button(label) {
-                                session.searchText = (session.searchText == query) ? "" : query
+                    HStack(spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach([
+                                    ("Screenshots", "iphone", "screenshot phone screen app interface text"),
+                                    ("Documents", "doc.text", "document receipt invoice paper text page"),
+                                    ("Selfies", "person.crop.square", "selfie close up face portrait smiling"),
+                                    ("Night", "moon.stars", "night dark evening city lights sky"),
+                                ], id: \.0) { label, icon, query in
+                                    let isActive = session.searchText == query
+                                    if isActive {
+                                        Button {
+                                            session.searchText = ""
+                                        } label: {
+                                            Label(label, systemImage: icon)
+                                        }
+                                        .controlSize(.small)
+                                        .buttonStyle(.borderedProminent)
+                                    } else {
+                                        Button {
+                                            session.searchText = query
+                                        } label: {
+                                            Label(label, systemImage: icon)
+                                        }
+                                        .controlSize(.small)
+                                        .buttonStyle(.bordered)
+                                    }
+                                }
+                                if !session.searchText.isEmpty {
+                                    Button("Clear") {
+                                        session.searchText = ""
+                                    }
+                                    .controlSize(.small)
+                                }
                             }
-                            .controlSize(.mini)
-                            .buttonStyle(.bordered)
                         }
-                        if !session.searchText.isEmpty {
-                            Button("Clear") {
-                                session.searchText = ""
-                            }
-                            .controlSize(.mini)
-                        }
-                        Spacer()
                         if !session.selectedIds.isEmpty {
                             Button("Export (\(session.selectedIds.count))...") {
                                 let panel = NSOpenPanel()
@@ -551,11 +564,11 @@ struct DeviceDetailView: View {
                                     session.exportFiles(cfg: cfg, destDir: url.path, remotePaths: Array(session.selectedIds))
                                 }
                             }
-                            .controlSize(.mini)
+                            .controlSize(.small)
                         }
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 7)
                 }
 
                 if store.aiDownloading || session.aiDownloading {
@@ -909,6 +922,33 @@ struct DeviceDetailView: View {
                     session.scan(cfg: cfg)
                 }
                 .keyboardShortcut("r", modifiers: .command)
+                Menu {
+                    Button("Quick Verify (Newest 200)", systemImage: "bolt.shield") {
+                        session.verify(cfg: cfg, sampleLimit: 200)
+                    }
+                    .disabled(session.isDriveDisconnected)
+                    Button("Mirror to Second Drive...", systemImage: "externaldrive.badge.plus") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = true
+                        panel.prompt = "Mirror Here"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            session.mirrorBackup(cfg: cfg, destDir: url.path)
+                        }
+                    }
+                    .disabled(session.isDriveDisconnected)
+                    Divider()
+                    Button("Find Near-Duplicates...", systemImage: "square.on.square") {
+                        session.findNearDuplicates(cfg: cfg)
+                    }
+                    Button("Unreadable Files...", systemImage: "exclamationmark.triangle") {
+                        session.loadSkippedFiles(cfg: cfg)
+                    }
+                } label: {
+                    Label("Tools", systemImage: "ellipsis.circle")
+                }
+                .help("Library Tools")
                 if session.isRunning {
                     Button(session.isCancelling ? "Pausing..." : "Pause", systemImage: "pause.fill") {
                         session.cancel()

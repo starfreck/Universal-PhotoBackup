@@ -109,6 +109,27 @@ Kirigami.ApplicationWindow {
                 text: root.tableMode ? "Grid" : "Table"
                 icon.name: root.tableMode ? "view-grid" : "view-list-details"
                 onTriggered: root.tableMode = !root.tableMode
+            },
+            Kirigami.Action {
+                text: "Quick Verify (Newest 200)"
+                icon.name: "security-high"
+                displayHint: Kirigami.DisplayHint.AlwaysHide
+                enabled: bridge.backupDir.length > 0 && !bridge.isDriveDisconnected
+                onTriggered: bridge.quickVerify()
+            },
+            Kirigami.Action {
+                text: "Find Near-Duplicates..."
+                icon.name: "edit-copy"
+                displayHint: Kirigami.DisplayHint.AlwaysHide
+                enabled: bridge.backupDir.length > 0
+                onTriggered: bridge.findNearDuplicates()
+            },
+            Kirigami.Action {
+                text: "Unreadable Files..."
+                icon.name: "dialog-warning"
+                displayHint: Kirigami.DisplayHint.AlwaysHide
+                enabled: bridge.backupDir.length > 0
+                onTriggered: bridge.listSkippedFiles()
             }
         ]
 
@@ -735,25 +756,6 @@ Kirigami.ApplicationWindow {
                     text: "Delete Models"
                     enabled: bridge.aiHasModels
                     onClicked: bridge.deleteAiModels()
-                }
-            }
-            RowLayout {
-                Kirigami.FormData.label: "Library Tools:"
-                spacing: Kirigami.Units.smallSpacing
-                Controls.Button {
-                    text: "Quick Verify (200)"
-                    enabled: bridge.backupDir.length > 0
-                    onClicked: bridge.quickVerify()
-                }
-                Controls.Button {
-                    text: "Unreadable Files"
-                    enabled: bridge.backupDir.length > 0
-                    onClicked: bridge.listSkippedFiles()
-                }
-                Controls.Button {
-                    text: "Near-Duplicates"
-                    enabled: bridge.backupDir.length > 0
-                    onClicked: bridge.findNearDuplicates()
                 }
             }
             Controls.Label {
