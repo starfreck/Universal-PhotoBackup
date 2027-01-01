@@ -185,7 +185,7 @@ Kirigami.ApplicationWindow {
                 type: Kirigami.MessageType.Information
                 text: bridge.aiReady
                     ? "This folder has an AI search index (" + bridge.aiIndexedCount + " photos). Enable AI Search here?"
-                    : "This folder has an AI search index (" + bridge.aiIndexedCount + " photos). Download ~150 MB models to enable AI Search?"
+                    : "This folder has an AI search index (" + bridge.aiIndexedCount + " photos). Download ~165 MB models to enable AI Search?"
                 actions: [
                     Kirigami.Action {
                         text: bridge.aiReady ? "Enable AI Search" : "Enable & Download"
@@ -196,6 +196,81 @@ Kirigami.ApplicationWindow {
                         onTriggered: bridge.dismissAiPrompt()
                     }
                 ]
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 4
+                visible: bridge.aiDownloading || bridge.aiIndexing || bridge.showAiUnindexedBar
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Kirigami.Icon { source: "system-search"; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
+                    Controls.Label {
+                        Layout.fillWidth: true
+                        text: bridge.aiDownloading ? bridge.aiDownloadDetail
+                            : (bridge.aiIndexing ? bridge.aiIndexProgressText
+                            : (bridge.aiUnindexedCount + " backed-up item(s) ready for AI indexing"))
+                        elide: Text.ElideMiddle
+                    }
+                    Controls.Button {
+                        visible: bridge.aiIndexing
+                        text: "Pause"
+                        onClicked: bridge.toggleAiIndex()
+                    }
+                    Controls.Button {
+                        visible: bridge.showAiUnindexedBar
+                        highlighted: true
+                        text: "Index Now"
+                        onClicked: bridge.startAiIndexNow()
+                    }
+                    Controls.Button {
+                        visible: bridge.showAiUnindexedBar
+                        text: "Dismiss"
+                        onClicked: bridge.dismissAiUnindexedBar()
+                    }
+                }
+                Controls.ProgressBar {
+                    Layout.fillWidth: true
+                    visible: bridge.aiDownloading || bridge.aiIndexing
+                    from: 0
+                    to: 1
+                    value: bridge.aiDownloading ? bridge.aiDownloadFraction : bridge.aiIndexFraction
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                visible: bridge.aiEnabled && bridge.aiFacesEnabled && bridge.aiPeople.length > 0
+                Controls.Label { text: "People:"; opacity: 0.75 }
+                Controls.ComboBox {
+                    model: bridge.aiPeopleOptions
+                    currentIndex: bridge.selectedPersonIndex
+                    onActivated: bridge.selectPersonAtIndex(currentIndex)
+                }
+                Controls.Button {
+                    visible: bridge.selectedPersonClusterId >= 0
+                    text: "Rename"
+                    onClicked: {
+                        renamePersonField.text = bridge.selectedPersonName()
+                        renamePersonDialog.open()
+                    }
+                }
+                Controls.Button {
+                    visible: bridge.selectedPersonClusterId >= 0 && bridge.aiPeople.length > 1
+                    text: "Merge Into..."
+                    onClicked: {
+                        mergePersonCombo.model = bridge.mergeTargetLabels()
+                        mergePersonCombo.currentIndex = 0
+                        mergePersonDialog.open()
+                    }
+                }
+                Controls.Button {
+                    visible: bridge.selectedPersonClusterId >= 0
+                    text: "Hide"
+                    onClicked: bridge.hideSelectedPerson()
+                }
             }
 
             Kirigami.InlineMessage {
@@ -223,21 +298,30 @@ Kirigami.ApplicationWindow {
             Kirigami.PlaceholderMessage {
                 Layout.fillWidth: true
                 visible: bridge.items.length === 0 && (bridge.backupDir.length > 0 || bridge.devices.length === 0)
-                icon.name: bridge.isImporting ? "folder-open" : (bridge.isVerifying ? "security-high" : (bridge.isRunning ? "view-refresh" : "smartphone"))
+                icon.name: bridge.isImporting ? "folder-open"
+                    : (bridge.isVerifying ? "security-high"
+                    : (bridge.isRunning ? "view-refresh"
+                    : (bridge.devices.length === 0 ? "smartphone"
+                    : (bridge.hasSearchOrPerson ? "system-search" : "smartphone"))))
                 text: bridge.isImporting ? "Importing Folders & .zip Archives..."
                     : (bridge.isVerifying ? "Verifying BLAKE3 Hashes..."
                     : (bridge.isRunning ? "Backing Up Photos..."
-                    : (bridge.devices.length === 0 ? "No Device or Backup Selected" : "Ready to Scan")))
+                    : (bridge.devices.length === 0 ? "No Device or Backup Selected"
+                    : (bridge.hasSearchOrPerson ? bridge.emptySearchTitle : "Ready to Scan"))))
                 explanation: bridge.isImporting
                     ? "Scanning local files, recovering EXIF dates, checking BLAKE3 hashes for duplicates, and copying into your backup folder."
                     : (bridge.isVerifying ? "Checking local backup files against index.db."
                     : (bridge.isRunning ? "Originals are being transferred and hashed with BLAKE3."
-                    : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB and click Scan."))
+                    : (bridge.hasSearchOrPerson ? bridge.emptySearchSubtitle
+                    : "Select a saved backup folder to browse or import folders/.zip files offline, or plug in an iPhone, iPad, or Android phone via USB and click Scan.")))
                 helpfulAction: Kirigami.Action {
-                    visible: bridge.devices.length === 0
-                    text: "Add Backup Folder..."
-                    icon.name: "folder-add"
-                    onTriggered: addExistingFolderDialog.open()
+                    visible: bridge.devices.length === 0 || (bridge.hasSearchOrPerson && bridge.emptySearchCanIndex)
+                    text: bridge.devices.length === 0 ? "Add Backup Folder..." : "Index Photos Now"
+                    icon.name: bridge.devices.length === 0 ? "folder-add" : "system-search"
+                    onTriggered: {
+                        if (bridge.devices.length === 0) addExistingFolderDialog.open()
+                        else bridge.startAiIndexNow()
+                    }
                 }
             }
 
@@ -325,7 +409,17 @@ Kirigami.ApplicationWindow {
                 asynchronous: true
             }
             Controls.Label {
-                text: (bridge.selectedItem.size || 0) + " bytes  •  " + (bridge.selectedItem.status || "")
+                text: {
+                    var base = (bridge.selectedItem.size || 0) + " bytes  •  " + (bridge.selectedItem.status || "")
+                    var ts = bridge.selectedItem.match_timestamp_ms
+                    if (ts !== undefined && ts >= 0) {
+                        var secs = Math.floor(ts / 1000)
+                        var mm = Math.floor(secs / 60)
+                        var ss = secs % 60
+                        base += "  •  match @ " + (mm < 10 ? "0" : "") + mm + ":" + (ss < 10 ? "0" : "") + ss
+                    }
+                    return base
+                }
                 opacity: 0.75
             }
             RowLayout {
@@ -375,10 +469,20 @@ Kirigami.ApplicationWindow {
             }
             Controls.Switch { Kirigami.FormData.label: "Allow Wi-Fi Sync (Experimental):"; checked: bridge.allowWifi; onToggled: bridge.allowWifi = checked }
             Controls.Switch { Kirigami.FormData.label: "Enable On-Device AI Search:"; checked: bridge.aiEnabled; onToggled: bridge.aiEnabled = checked }
+            Controls.Switch { Kirigami.FormData.label: "Detect Faces & People:"; checked: bridge.aiFacesEnabled; onToggled: bridge.aiFacesEnabled = checked }
+            Controls.Switch { Kirigami.FormData.label: "Index Video Keyframes:"; checked: bridge.aiVideosEnabled; onToggled: bridge.aiVideosEnabled = checked }
             Controls.Label {
                 Kirigami.FormData.label: "AI Models:"
                 text: bridge.aiModelsText
                 opacity: 0.75
+            }
+            Controls.ProgressBar {
+                Kirigami.FormData.label: "Download:"
+                visible: bridge.aiDownloading
+                from: 0
+                to: 1
+                value: bridge.aiDownloadFraction
+                Layout.fillWidth: true
             }
             Controls.Label {
                 Kirigami.FormData.label: "Folder AI Index:"
@@ -527,5 +631,37 @@ Kirigami.ApplicationWindow {
             wrapMode: Text.WordWrap
         }
         onAccepted: bridge.freePhoneSpace()
+    }
+
+    Controls.Dialog {
+        id: renamePersonDialog
+        title: "Rename Person"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        modal: true
+        anchors.centerIn: parent
+        ColumnLayout {
+            Controls.TextField {
+                id: renamePersonField
+                Layout.minimumWidth: 260
+                placeholderText: "Person name"
+            }
+        }
+        onAccepted: bridge.renameSelectedPerson(renamePersonField.text)
+    }
+
+    Controls.Dialog {
+        id: mergePersonDialog
+        title: "Merge Person Into"
+        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        modal: true
+        anchors.centerIn: parent
+        ColumnLayout {
+            Controls.Label { text: "Combine all face detections into:" }
+            Controls.ComboBox {
+                id: mergePersonCombo
+                Layout.minimumWidth: 260
+            }
+        }
+        onAccepted: bridge.mergeSelectedPersonAt(mergePersonCombo.currentIndex)
     }
 }

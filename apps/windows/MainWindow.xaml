@@ -199,6 +199,30 @@
                                 <Button x:Name="AiPromptAcceptBtn" Grid.Column="3" Content="Enable &amp; Download" Style="{StaticResource AccentButtonStyle}" Click="OnAiPromptAcceptClick" />
                             </Grid>
                         </Border>
+                        <Border x:Name="AiWorkBar" Visibility="Collapsed" CornerRadius="8" Padding="12,8"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4" VerticalAlignment="Center">
+                                    <TextBlock x:Name="AiWorkLabel" Style="{StaticResource CaptionTextBlockStyle}" FontWeight="SemiBold" />
+                                    <ProgressBar x:Name="AiWorkProgress" Maximum="1.0" Value="0" />
+                                </StackPanel>
+                                <Button x:Name="AiWorkDismissBtn" Grid.Column="1" Content="Dismiss" Visibility="Collapsed" Click="OnAiWorkDismissClick" />
+                                <Button x:Name="AiWorkActionBtn" Grid.Column="2" Content="Pause" Click="OnAiWorkActionClick" />
+                            </Grid>
+                        </Border>
+                        <StackPanel x:Name="PeopleBar" Orientation="Horizontal" Spacing="6" Visibility="Collapsed">
+                            <FontIcon Glyph="&#xE716;" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox x:Name="PeopleFilterCombo" MinWidth="180" SelectionChanged="OnPersonSelectionChanged" />
+                            <Button x:Name="PersonRenameBtn" Content="Rename" Visibility="Collapsed" Click="OnRenamePersonClick" />
+                            <Button x:Name="PersonMergeBtn" Content="Merge Into..." Visibility="Collapsed" Click="OnMergePersonClick" />
+                            <Button x:Name="PersonHideBtn" Content="Hide" Visibility="Collapsed" Click="OnHidePersonClick" />
+                        </StackPanel>
                         <InfoBar x:Name="StatusBanner" IsOpen="False" IsClosable="True" />
                     </StackPanel>
 

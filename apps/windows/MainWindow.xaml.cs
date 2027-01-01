@@ -117,16 +117,29 @@ public sealed partial class MainWindow : Window
     private bool _allowWifi;
     private bool _aiEnabled;
     private bool _aiPromptDismissed;
+    private bool _aiFacesEnabled = true;
+    private bool _aiVideosEnabled = true;
     private bool _aiReady;
     private ulong _aiModelsBytes;
     private bool _aiDownloading;
+    private double _aiDownloadProgress;
     private string _aiDownloadDetail = "";
     private int _aiIndexedCount;
     private int _aiTotalCount;
+    private int _aiVideoIndexedCount;
+    private int _aiVideoTotalCount;
+    private int _aiPeopleCount;
+    private int _aiIndexDone;
+    private int _aiIndexTotal;
     private ulong _aiDbBytes;
     private bool _aiIndexing;
+    private bool _aiUnindexedDismissed;
     private string _aiSearchQuery = "";
     private readonly Dictionary<string, double> _aiSearchScores = new();
+    private readonly List<(long ClusterId, string Name, int PhotoCount)> _aiPeople = new();
+    private long? _selectedPersonClusterId;
+    private readonly HashSet<string> _personFilterPaths = new();
+    private bool _suppressPersonEvent;
     private DispatcherQueueTimer? _aiSearchTimer;
     private Action? _aiSettingsRefreshUi;
     private ulong _dedupSavedBytes;
@@ -198,6 +211,8 @@ public sealed partial class MainWindow : Window
                 if (doc.RootElement.TryGetProperty("allow_wifi", out var w)) _allowWifi = w.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_enabled", out var ai)) _aiEnabled = ai.GetBoolean();
                 if (doc.RootElement.TryGetProperty("ai_prompt_dismissed", out var pd)) _aiPromptDismissed = pd.GetBoolean();
+                if (doc.RootElement.TryGetProperty("ai_faces_enabled", out var af)) _aiFacesEnabled = af.GetBoolean();
+                if (doc.RootElement.TryGetProperty("ai_videos_enabled", out var av)) _aiVideosEnabled = av.GetBoolean();
             }
         }
         catch { }
@@ -235,7 +250,7 @@ public sealed partial class MainWindow : Window
             };
         }
         try { File.WriteAllText(_configPath, JsonSerializer.Serialize(_configs)); } catch { }
-        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi, ai_enabled = _aiEnabled, ai_prompt_dismissed = _aiPromptDismissed })); } catch { }
+        try { File.WriteAllText(_prefsPath, JsonSerializer.Serialize(new { allow_wifi = _allowWifi, ai_enabled = _aiEnabled, ai_prompt_dismissed = _aiPromptDismissed, ai_faces_enabled = _aiFacesEnabled, ai_videos_enabled = _aiVideosEnabled })); } catch { }
     }
 
     private void ApplyConfig(string udid)
@@ -720,13 +735,16 @@ public sealed partial class MainWindow : Window
             _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
             _aiIndexedCount = root.TryGetProperty("indexed_count", out var ic) ? ic.GetInt32() : 0;
             _aiTotalCount = root.TryGetProperty("total_count", out var tc) ? tc.GetInt32() : 0;
+            _aiVideoIndexedCount = root.TryGetProperty("video_indexed_count", out var vic) ? vic.GetInt32() : 0;
+            _aiVideoTotalCount = root.TryGetProperty("video_total_count", out var vtc) ? vtc.GetInt32() : 0;
+            _aiPeopleCount = root.TryGetProperty("people_count", out var pc) ? pc.GetInt32() : 0;
             _aiDbBytes = root.TryGetProperty("ai_db_bytes", out var db) ? db.GetUInt64() : 0;
             _aiIndexing = root.TryGetProperty("indexing", out var ix) && ix.GetBoolean();
             _aiDownloading = false;
             if (SearchBox is not null)
             {
-                SearchBox.PlaceholderText = (_aiEnabled && _aiIndexedCount > 0)
-                    ? "Search photos or describe scene... (Ctrl+F)"
+                SearchBox.PlaceholderText = (_aiEnabled && (_aiIndexedCount + _aiVideoIndexedCount) > 0)
+                    ? "Search photos, videos, or describe scene... (Ctrl+F)"
                     : "Search photos (Ctrl+F)";
             }
             _aiSettingsRefreshUi?.Invoke();
@@ -738,6 +756,7 @@ public sealed partial class MainWindow : Window
             var tot = root.TryGetProperty("total_bytes", out var t) ? t.GetDouble() : 0;
             var file = root.TryGetProperty("file", out var f) ? (f.GetString() ?? "") : "";
             _aiDownloading = true;
+            _aiDownloadProgress = tot > 0 ? Math.Min(1.0, dl / tot) : 0;
             _aiDownloadDetail = $"Downloading {file}: {dl / (1024 * 1024):F1} / {tot / (1024 * 1024):F1} MB";
             _aiSettingsRefreshUi?.Invoke();
             UpdateAiPromptBanner();
@@ -745,6 +764,7 @@ public sealed partial class MainWindow : Window
         else if (type == "ai_download_complete")
         {
             _aiDownloading = false;
+            _aiDownloadProgress = 1.0;
             _aiDownloadDetail = "";
             _aiReady = root.TryGetProperty("ready", out var r) && r.GetBoolean();
             _aiModelsBytes = root.TryGetProperty("models_bytes", out var mb) ? mb.GetUInt64() : 0;
@@ -754,17 +774,52 @@ public sealed partial class MainWindow : Window
         else if (type == "ai_index_progress")
         {
             _aiIndexing = true;
-            _aiIndexedCount = root.TryGetProperty("indexed", out var ic) ? ic.GetInt32() : 0;
-            _aiTotalCount = root.TryGetProperty("total", out var tc) ? tc.GetInt32() : 0;
+            _aiIndexDone = root.TryGetProperty("indexed", out var ic) ? ic.GetInt32() : 0;
+            _aiIndexTotal = root.TryGetProperty("total", out var tc) ? tc.GetInt32() : 0;
             _aiSettingsRefreshUi?.Invoke();
+            UpdateAiPromptBanner();
         }
         else if (type == "ai_index_complete")
         {
             _aiIndexing = false;
             _aiIndexedCount = root.TryGetProperty("indexed", out var ic) ? ic.GetInt32() : 0;
             _aiTotalCount = root.TryGetProperty("total", out var tc) ? tc.GetInt32() : 0;
+            _aiVideoIndexedCount = root.TryGetProperty("video_indexed", out var vic) ? vic.GetInt32() : 0;
+            _aiVideoTotalCount = root.TryGetProperty("video_total", out var vtc) ? vtc.GetInt32() : 0;
+            _aiPeopleCount = root.TryGetProperty("people_count", out var pc) ? pc.GetInt32() : 0;
             _aiDbBytes = root.TryGetProperty("ai_db_bytes", out var db) ? db.GetUInt64() : 0;
             _aiSettingsRefreshUi?.Invoke();
+            UpdateAiPromptBanner();
+        }
+        else if (type == "ai_people_list")
+        {
+            _aiPeople.Clear();
+            if (root.TryGetProperty("people", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var p in arr.EnumerateArray())
+                {
+                    var cid = p.GetProperty("cluster_id").GetInt64();
+                    var name = p.TryGetProperty("name", out var n) ? (n.GetString() ?? "") : "";
+                    var cnt = p.TryGetProperty("photo_count", out var c) ? c.GetInt32() : 0;
+                    _aiPeople.Add((cid, name, cnt));
+                }
+            }
+            _aiPeopleCount = _aiPeople.Count;
+            RefreshPeopleBar();
+        }
+        else if (type == "ai_person_photos")
+        {
+            if (root.TryGetProperty("cluster_id", out var c) && c.GetInt64() == _selectedPersonClusterId
+                && root.TryGetProperty("remote_paths", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                _personFilterPaths.Clear();
+                foreach (var rp in arr.EnumerateArray())
+                {
+                    var s = rp.GetString();
+                    if (!string.IsNullOrEmpty(s)) _personFilterPaths.Add(s);
+                }
+                RefreshViews();
+            }
         }
         else if (type == "ai_search_results")
         {
@@ -860,7 +915,7 @@ public sealed partial class MainWindow : Window
         if (FilterBox is null || PhotoGrid is null || PhotoTable is null) return;
         var filterIdx = FilterBox.SelectedIndex;
         var query = (SearchBox?.Text ?? "").Trim();
-        var useAi = _aiEnabled && _aiReady && _aiIndexedCount > 0 && query.Length >= 2
+        var useAi = _aiEnabled && _aiReady && (_aiIndexedCount + _aiVideoIndexedCount) > 0 && query.Length >= 2
             && _aiSearchQuery == query && _aiSearchScores.Count > 0;
         var matches = _items.Where(i =>
         {
@@ -875,6 +930,7 @@ public sealed partial class MainWindow : Window
                 _ => !isAae
             };
             if (!statusOk) return false;
+            if (_selectedPersonClusterId is not null && !_personFilterPaths.Contains(i.RemotePath)) return false;
             if (string.IsNullOrEmpty(query)) return true;
             if (i.Name.Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
             return useAi && _aiSearchScores.ContainsKey(i.RemotePath);
@@ -953,6 +1009,25 @@ public sealed partial class MainWindow : Window
                 ? $"Click Scan to load backed-up photos in {ActiveDeviceName()}, or use Import to add folders/.zip files."
                 : $"Click Scan to load photos from {ActiveDeviceName()}.";
         }
+        else if (!string.IsNullOrWhiteSpace(SearchBox?.Text))
+        {
+            var qTrim = SearchBox.Text.Trim();
+            EmptyIcon.Glyph = "\uE721";
+            if (_aiEnabled && (_aiIndexedCount + _aiVideoIndexedCount) == 0 && !_aiIndexing)
+            {
+                EmptyTitle.Text = "No AI Index Yet";
+                EmptyDesc.Text = _aiReady
+                    ? "Index your backed-up photos to search by scene, people, or objects."
+                    : "Download AI models in Settings to enable semantic search.";
+            }
+            else
+            {
+                EmptyTitle.Text = "No Matches";
+                EmptyDesc.Text = (FilterBox.SelectedIndex == 1 && _aiEnabled)
+                    ? $"No items match \"{qTrim}\". AI search applies to backed-up or on-disk files only."
+                    : $"No photos or videos match \"{qTrim}\".";
+            }
+        }
         else
         {
             EmptyIcon.Glyph = "\uE73E";
@@ -969,7 +1044,7 @@ public sealed partial class MainWindow : Window
     private void OnSearchChanged(object sender, TextChangedEventArgs e)
     {
         var query = (SearchBox?.Text ?? "").Trim();
-        if (!_aiEnabled || !_aiReady || _aiIndexedCount == 0 || query.Length < 2)
+        if (!_aiEnabled || !_aiReady || (_aiIndexedCount + _aiVideoIndexedCount) == 0 || query.Length < 2)
         {
             _aiSearchQuery = "";
             _aiSearchScores.Clear();
@@ -985,7 +1060,7 @@ public sealed partial class MainWindow : Window
                 _aiSearchTimer.Tick += (_, _) =>
                 {
                     var qNow = (SearchBox?.Text ?? "").Trim();
-                    if (_aiEnabled && _aiReady && _aiIndexedCount > 0 && qNow.Length >= 2
+                    if (_aiEnabled && _aiReady && (_aiIndexedCount + _aiVideoIndexedCount) > 0 && qNow.Length >= 2
                         && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
                     {
                         EnsureWorkerStarted();
@@ -1160,10 +1235,13 @@ public sealed partial class MainWindow : Window
             var wifiSw = new ToggleSwitch { Header = "Allow Wi-Fi Sync (Experimental)", IsOn = _allowWifi };
             EnsureWorkerStarted();
             _worker?.Send(new { type = "ai_status", udid = _activeUdid ?? "global", backup_dir = _backupDir });
-            var aiSw = new ToggleSwitch { Header = "Enable On-Device AI Search (Opt-In)", IsOn = _aiEnabled };
+            var aiSw = new ToggleSwitch { Header = "Enable On-Device AI Search & People (Opt-In)", IsOn = _aiEnabled };
+            var aiFacesSw = new ToggleSwitch { Header = "Detect Faces & People", IsOn = _aiFacesEnabled };
+            var aiVideosSw = new ToggleSwitch { Header = "Index Video Keyframes", IsOn = _aiVideosEnabled };
+            var aiDownloadBar = new ProgressBar { Maximum = 1.0, Value = _aiDownloadProgress, Visibility = _aiDownloading ? Visibility.Visible : Visibility.Collapsed };
             var aiStatusText = new TextBlock
             {
-                Text = "100% offline semantic search (MobileCLIP2-S0, ~150 MB download). Turn off or delete models anytime.",
+                Text = "100% offline semantic search, face clustering, and video keyframes (~165 MB download). Turn off or delete models anytime.",
                 TextWrapping = TextWrapping.Wrap,
                 Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style
             };
@@ -1172,7 +1250,7 @@ public sealed partial class MainWindow : Window
                 Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style
             };
             var aiBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var aiIndexBtn = new Button { Content = "Index Photos Now" };
+            var aiIndexBtn = new Button { Content = "Index Photos & Videos Now" };
             var aiClearIdxBtn = new Button { Content = "Remove Folder AI Index" };
             var aiDeleteModelsBtn = new Button { Content = "Delete AI Models & Runtime" };
             aiBtnRow.Children.Add(aiIndexBtn);
@@ -1182,6 +1260,10 @@ public sealed partial class MainWindow : Window
             void RefreshAiUi()
             {
                 aiSw.IsOn = _aiEnabled;
+                aiFacesSw.Visibility = _aiEnabled ? Visibility.Visible : Visibility.Collapsed;
+                aiVideosSw.Visibility = _aiEnabled ? Visibility.Visible : Visibility.Collapsed;
+                aiDownloadBar.Visibility = _aiDownloading ? Visibility.Visible : Visibility.Collapsed;
+                aiDownloadBar.Value = _aiDownloadProgress;
                 if (_aiDownloading)
                 {
                     aiStatusText.Text = _aiDownloadDetail;
@@ -1192,20 +1274,24 @@ public sealed partial class MainWindow : Window
                 }
                 else
                 {
-                    aiStatusText.Text = "Models not downloaded yet (~150 MB download when enabled).";
+                    aiStatusText.Text = "Models not downloaded yet (~165 MB download when enabled).";
                 }
                 var hasFolder = !string.IsNullOrEmpty(_backupDir) && _activeUdid is not null;
+                var vidInfo = _aiVideoTotalCount > 0 ? $" • {_aiVideoIndexedCount}/{_aiVideoTotalCount} videos" : "";
+                var pplInfo = _aiPeopleCount > 0 ? $" • {_aiPeopleCount} people" : "";
                 aiFolderText.Text = hasFolder
-                    ? $"Folder AI Index: {_aiIndexedCount} / {_aiTotalCount} photos ({_aiDbBytes / (1024.0 * 1024.0):F1} MB)"
+                    ? $"Folder AI Index: {_aiIndexedCount}/{_aiTotalCount} photos{vidInfo}{pplInfo} ({_aiDbBytes / (1024.0 * 1024.0):F1} MB)"
                     : "Select or add a locked backup folder to index photos.";
-                aiIndexBtn.Content = _aiIndexing ? "Pause Indexing" : "Index Photos Now";
+                aiIndexBtn.Content = _aiIndexing ? "Pause Indexing" : "Index Photos & Videos Now";
                 aiIndexBtn.IsEnabled = hasFolder && _aiEnabled && _aiReady;
-                aiClearIdxBtn.IsEnabled = hasFolder && (_aiDbBytes > 0 || _aiIndexedCount > 0);
+                aiClearIdxBtn.IsEnabled = hasFolder && (_aiDbBytes > 0 || _aiIndexedCount > 0 || _aiVideoIndexedCount > 0);
                 aiDeleteModelsBtn.IsEnabled = _aiReady || _aiModelsBytes > 0;
             }
             _aiSettingsRefreshUi = RefreshAiUi;
             RefreshAiUi();
 
+            aiFacesSw.Toggled += (_, _) => { _aiFacesEnabled = aiFacesSw.IsOn; SaveConfigs(); };
+            aiVideosSw.Toggled += (_, _) => { _aiVideosEnabled = aiVideosSw.IsOn; SaveConfigs(); UpdateAiPromptBanner(); };
             aiSw.Toggled += (_, _) =>
             {
                 _aiEnabled = aiSw.IsOn;
@@ -1225,8 +1311,11 @@ public sealed partial class MainWindow : Window
                 {
                     _worker?.Send(new { type = "ai_pause_index", udid = _activeUdid ?? "global" });
                     _aiIndexing = false;
+                    _selectedPersonClusterId = null;
+                    _personFilterPaths.Clear();
                     _aiSearchQuery = "";
                     _aiSearchScores.Clear();
+                    RefreshPeopleBar();
                     RefreshViews();
                 }
                 RefreshAiUi();
@@ -1244,21 +1333,29 @@ public sealed partial class MainWindow : Window
                 else
                 {
                     _aiIndexing = true;
-                    _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir });
+                    _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled });
                 }
                 RefreshAiUi();
+                UpdateAiPromptBanner();
             };
             aiClearIdxBtn.Click += (_, _) =>
             {
                 if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
                 EnsureWorkerStarted();
                 _aiIndexedCount = 0;
+                _aiVideoIndexedCount = 0;
+                _aiPeopleCount = 0;
+                _aiPeople.Clear();
+                _selectedPersonClusterId = null;
+                _personFilterPaths.Clear();
                 _aiDbBytes = 0;
                 _aiSearchQuery = "";
                 _aiSearchScores.Clear();
                 _worker?.Send(new { type = "ai_clear_index", udid = _activeUdid, backup_dir = _backupDir });
+                RefreshPeopleBar();
                 RefreshViews();
                 RefreshAiUi();
+                UpdateAiPromptBanner();
             };
             aiDeleteModelsBtn.Click += (_, _) =>
             {
@@ -1383,6 +1480,9 @@ public sealed partial class MainWindow : Window
             panel.Children.Add(migrateBtn);
             panel.Children.Add(wifiSw);
             panel.Children.Add(aiSw);
+            panel.Children.Add(aiFacesSw);
+            panel.Children.Add(aiVideosSw);
+            panel.Children.Add(aiDownloadBar);
             panel.Children.Add(aiStatusText);
             panel.Children.Add(aiFolderText);
             panel.Children.Add(aiBtnRow);
@@ -1422,23 +1522,181 @@ public sealed partial class MainWindow : Window
 
     private void UpdateAiPromptBanner()
     {
-        if (AiPromptBanner is null) return;
-        var shouldShow = !_aiEnabled && !_aiPromptDismissed && !_aiDownloading
-            && (_aiIndexedCount > 0 || _aiDbBytes > 0);
-        AiPromptBanner.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
-        if (shouldShow)
+        if (AiPromptBanner is not null)
         {
-            if (AiPromptText is not null)
+            var shouldShow = !_aiEnabled && !_aiPromptDismissed && !_aiDownloading
+                && (_aiIndexedCount > 0 || _aiDbBytes > 0);
+            AiPromptBanner.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
+            if (shouldShow)
             {
-                AiPromptText.Text = _aiReady
-                    ? $"This folder has an AI search index ({_aiIndexedCount} photos). Enable AI Search here?"
-                    : $"This folder has an AI search index ({_aiIndexedCount} photos). Download ~150 MB models to enable AI Search?";
-            }
-            if (AiPromptAcceptBtn is not null)
-            {
-                AiPromptAcceptBtn.Content = _aiReady ? "Enable AI Search" : "Enable & Download";
+                if (AiPromptText is not null)
+                {
+                    AiPromptText.Text = _aiReady
+                        ? $"This folder has an AI search index ({_aiIndexedCount} photos). Enable AI Search here?"
+                        : $"This folder has an AI search index ({_aiIndexedCount} photos). Download ~165 MB models to enable AI Search?";
+                }
+                if (AiPromptAcceptBtn is not null)
+                {
+                    AiPromptAcceptBtn.Content = _aiReady ? "Enable AI Search" : "Enable & Download";
+                }
             }
         }
+        UpdateAiWorkBar();
+        RefreshPeopleBar();
+    }
+
+    private void UpdateAiWorkBar()
+    {
+        if (AiWorkBar is null) return;
+        var unindexed = Math.Max(0, _aiTotalCount - _aiIndexedCount)
+            + (_aiVideosEnabled ? Math.Max(0, _aiVideoTotalCount - _aiVideoIndexedCount) : 0);
+        if (_aiDownloading)
+        {
+            AiWorkBar.Visibility = Visibility.Visible;
+            AiWorkLabel.Text = _aiDownloadDetail;
+            AiWorkProgress.Visibility = Visibility.Visible;
+            AiWorkProgress.Value = _aiDownloadProgress;
+            AiWorkDismissBtn.Visibility = Visibility.Collapsed;
+            AiWorkActionBtn.Visibility = Visibility.Collapsed;
+        }
+        else if (_aiIndexing)
+        {
+            AiWorkBar.Visibility = Visibility.Visible;
+            var tot = Math.Max(1, _aiIndexTotal);
+            AiWorkLabel.Text = $"Indexing AI: {_aiIndexDone} / {_aiIndexTotal}";
+            AiWorkProgress.Visibility = Visibility.Visible;
+            AiWorkProgress.Value = Math.Min(1.0, (double)_aiIndexDone / tot);
+            AiWorkDismissBtn.Visibility = Visibility.Collapsed;
+            AiWorkActionBtn.Visibility = Visibility.Visible;
+            AiWorkActionBtn.Content = "Pause";
+        }
+        else if (_aiEnabled && _aiReady && !_isDriveDisconnected && !_aiUnindexedDismissed && unindexed > 0 && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
+        {
+            AiWorkBar.Visibility = Visibility.Visible;
+            AiWorkLabel.Text = $"{unindexed} backed-up item(s) ready for AI indexing";
+            AiWorkProgress.Visibility = Visibility.Collapsed;
+            AiWorkDismissBtn.Visibility = Visibility.Visible;
+            AiWorkActionBtn.Visibility = Visibility.Visible;
+            AiWorkActionBtn.Content = "Index Now";
+        }
+        else
+        {
+            AiWorkBar.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnAiWorkDismissClick(object sender, RoutedEventArgs e)
+    {
+        _aiUnindexedDismissed = true;
+        UpdateAiWorkBar();
+    }
+
+    private void OnAiWorkActionClick(object sender, RoutedEventArgs e)
+    {
+        if (_activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        EnsureWorkerStarted();
+        if (_aiIndexing)
+        {
+            _aiIndexing = false;
+            _worker?.Send(new { type = "ai_pause_index", udid = _activeUdid });
+        }
+        else
+        {
+            _aiIndexing = true;
+            _aiUnindexedDismissed = false;
+            _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled });
+        }
+        UpdateAiWorkBar();
+    }
+
+    private void RefreshPeopleBar()
+    {
+        if (PeopleBar is null || PeopleFilterCombo is null) return;
+        var visible = _aiEnabled && _aiPeople.Count > 0;
+        PeopleBar.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (!visible) return;
+
+        _suppressPersonEvent = true;
+        PeopleFilterCombo.Items.Clear();
+        PeopleFilterCombo.Items.Add("All People");
+        int selIdx = 0;
+        for (int i = 0; i < _aiPeople.Count; i++)
+        {
+            var p = _aiPeople[i];
+            var label = string.IsNullOrWhiteSpace(p.Name) ? $"Person #{p.ClusterId}" : p.Name;
+            PeopleFilterCombo.Items.Add($"{label} ({p.PhotoCount})");
+            if (_selectedPersonClusterId == p.ClusterId) selIdx = i + 1;
+        }
+        PeopleFilterCombo.SelectedIndex = selIdx;
+        _suppressPersonEvent = false;
+
+        var hasSel = _selectedPersonClusterId is not null;
+        PersonRenameBtn.Visibility = hasSel ? Visibility.Visible : Visibility.Collapsed;
+        PersonMergeBtn.Visibility = hasSel && _aiPeople.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        PersonHideBtn.Visibility = hasSel ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnPersonSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressPersonEvent || PeopleFilterCombo is null || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var idx = PeopleFilterCombo.SelectedIndex;
+        if (idx <= 0 || idx - 1 >= _aiPeople.Count)
+        {
+            _selectedPersonClusterId = null;
+            _personFilterPaths.Clear();
+            RefreshPeopleBar();
+            RefreshViews();
+            return;
+        }
+        var person = _aiPeople[idx - 1];
+        _selectedPersonClusterId = person.ClusterId;
+        _personFilterPaths.Clear();
+        RefreshPeopleBar();
+        _worker?.Send(new { type = "ai_person_photos", udid = _activeUdid, backup_dir = _backupDir, cluster_id = person.ClusterId });
+    }
+
+    private async void OnRenamePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedPersonClusterId is not long cid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var current = _aiPeople.FirstOrDefault(p => p.ClusterId == cid).Name ?? "";
+        var box = new TextBox { Text = current, PlaceholderText = "Enter name" };
+        var dlg = new ContentDialog { Title = "Rename Person", Content = box, PrimaryButtonText = "Save", CloseButtonText = "Cancel", XamlRoot = Content.XamlRoot };
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary)
+        {
+            _worker?.Send(new { type = "ai_rename_person", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, name = box.Text ?? "" });
+        }
+    }
+
+    private async void OnMergePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedPersonClusterId is not long srcCid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        var others = _aiPeople.Where(p => p.ClusterId != srcCid).ToList();
+        if (others.Count == 0) return;
+        var combo = new ComboBox { MinWidth = 220 };
+        foreach (var o in others)
+        {
+            var label = string.IsNullOrWhiteSpace(o.Name) ? $"Person #{o.ClusterId}" : o.Name;
+            combo.Items.Add($"{label} ({o.PhotoCount})");
+        }
+        combo.SelectedIndex = 0;
+        var dlg = new ContentDialog { Title = "Merge Into Person", Content = combo, PrimaryButtonText = "Merge", CloseButtonText = "Cancel", XamlRoot = Content.XamlRoot };
+        if (await dlg.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0)
+        {
+            var targetCid = others[combo.SelectedIndex].ClusterId;
+            _selectedPersonClusterId = targetCid;
+            _worker?.Send(new { type = "ai_merge_people", udid = _activeUdid, backup_dir = _backupDir, source_cluster_id = srcCid, target_cluster_id = targetCid });
+            _worker?.Send(new { type = "ai_person_photos", udid = _activeUdid, backup_dir = _backupDir, cluster_id = targetCid });
+        }
+    }
+
+    private void OnHidePersonClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedPersonClusterId is not long cid || _activeUdid is null || string.IsNullOrEmpty(_backupDir)) return;
+        _selectedPersonClusterId = null;
+        _personFilterPaths.Clear();
+        _worker?.Send(new { type = "ai_hide_person", udid = _activeUdid, backup_dir = _backupDir, cluster_id = cid, hidden = true });
+        RefreshPeopleBar();
+        RefreshViews();
     }
 
     private void OnAiPromptAcceptClick(object sender, RoutedEventArgs e)
@@ -1470,6 +1728,7 @@ public sealed partial class MainWindow : Window
         EnsureWorkerStarted();
         _worker?.Send(new { type = "scan", udid = _activeUdid, backup_dir = _backupDir, include_videos = _includeVideos, include_aae = _includeAae });
         _worker?.Send(new { type = "ai_status", udid = _activeUdid, backup_dir = _backupDir });
+        _worker?.Send(new { type = "ai_list_people", udid = _activeUdid, backup_dir = _backupDir });
     }
 
     private void UpdateRetryFailedButton()

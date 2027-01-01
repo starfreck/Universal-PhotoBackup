@@ -15,6 +15,8 @@ pub const MODEL_ID: &str = "mobileclip2-s0-onnx";
 pub const VISION_MODEL_FILE: &str = "vision_model.onnx";
 pub const TEXT_MODEL_FILE: &str = "text_model_quantized.onnx";
 pub const TOKENIZER_FILE: &str = "tokenizer.json";
+pub const FACE_DET_MODEL_FILE: &str = "det_500m.onnx";
+pub const FACE_REC_MODEL_FILE: &str = "w600k_mbf.onnx";
 const PENDING_DELETE_MARKER: &str = ".pending_delete";
 
 #[derive(Clone, Copy)]
@@ -43,6 +45,18 @@ const MODEL_ASSETS: &[ModelAsset] = &[
         url: "https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json",
         expected_bytes: 2_224_041,
         sha256: "b556ac8c99757ffb677208af34bc8c6721572114111a6e0aaf5fa69ff0b8d842",
+    },
+    ModelAsset {
+        filename: FACE_DET_MODEL_FILE,
+        url: "https://huggingface.co/WePrompt/buffalo_sc/resolve/main/det_500m.onnx",
+        expected_bytes: 2_524_817,
+        sha256: "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
+    },
+    ModelAsset {
+        filename: FACE_REC_MODEL_FILE,
+        url: "https://huggingface.co/WePrompt/buffalo_sc/resolve/main/w600k_mbf.onnx",
+        expected_bytes: 13_616_099,
+        sha256: "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
     },
 ];
 
@@ -121,11 +135,19 @@ pub fn tokenizer_path(dir: &Path) -> PathBuf {
     dir.join(TOKENIZER_FILE)
 }
 
+pub fn face_det_model_path(dir: &Path) -> PathBuf {
+    dir.join(FACE_DET_MODEL_FILE)
+}
+
+pub fn face_rec_model_path(dir: &Path) -> PathBuf {
+    dir.join(FACE_REC_MODEL_FILE)
+}
+
 pub fn ort_library_path(dir: &Path) -> Option<PathBuf> {
     current_ort_spec().map(|s| dir.join(s.primary_lib_name))
 }
 
-/// True when all MobileCLIP2 assets and the OS ONNX Runtime library exist on disk.
+/// True when core CLIP + ORT exist on disk (use `is_face_ai_ready_in` for face models).
 pub fn is_ai_ready_in(dir: &Path) -> bool {
     if dir.join(PENDING_DELETE_MARKER).exists() {
         return false;
@@ -139,8 +161,18 @@ pub fn is_ai_ready_in(dir: &Path) -> bool {
         && ort_path.exists()
 }
 
+pub fn is_face_ai_ready_in(dir: &Path) -> bool {
+    is_ai_ready_in(dir)
+        && face_det_model_path(dir).exists()
+        && face_rec_model_path(dir).exists()
+}
+
 pub fn is_ai_ready() -> bool {
     is_ai_ready_in(&ai_cache_dir())
+}
+
+pub fn is_face_ai_ready() -> bool {
+    is_face_ai_ready_in(&ai_cache_dir())
 }
 
 /// Total bytes currently used in `dir` by downloaded AI models & runtime.
@@ -445,6 +477,11 @@ mod tests {
             fs::write(ort_path, b"ort").unwrap();
 
             assert!(is_ai_ready_in(tmp.path()));
+            assert!(!is_face_ai_ready_in(tmp.path()));
+            fs::write(face_det_model_path(tmp.path()), b"det").unwrap();
+            fs::write(face_rec_model_path(tmp.path()), b"rec").unwrap();
+            assert!(is_face_ai_ready_in(tmp.path()));
+
             assert!(ai_disk_usage_bytes_in(tmp.path()) > 0);
             let remaining = delete_ai_assets_in(tmp.path()).unwrap();
             assert_eq!(remaining, 0);

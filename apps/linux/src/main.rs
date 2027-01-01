@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use backup_core::device::ConnectedDevice;
-use backup_core::ipc::{FileStatus, MediaItemInfo, WorkerCommand, WorkerEvent};
+use backup_core::ipc::{AiPersonDto, FileStatus, MediaItemInfo, WorkerCommand, WorkerEvent};
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -151,10 +151,20 @@ struct DeviceSession {
     mock_source_dir: Option<PathBuf>,
     ai_indexed_count: usize,
     ai_total_count: usize,
+    ai_video_indexed_count: usize,
+    ai_video_total_count: usize,
+    ai_people_count: usize,
+    ai_index_done: usize,
+    ai_index_total: usize,
     ai_db_bytes: u64,
     ai_indexing: bool,
+    ai_unindexed_dismissed: bool,
+    ai_people: Vec<AiPersonDto>,
+    selected_person_cluster_id: Option<i64>,
+    person_filter_paths: HashSet<String>,
     ai_search_query: String,
     ai_search_scores: HashMap<String, f32>,
+    ai_search_timestamps: HashMap<String, u64>,
     ai_search_gen: u64,
 }
 
@@ -164,7 +174,13 @@ fn item_matches_filter(
     query: &str,
     ai_active: bool,
     ai_scores: &HashMap<String, f32>,
+    person_paths: Option<&HashSet<String>>,
 ) -> bool {
+    if let Some(paths) = person_paths
+        && !paths.contains(&item.remote_path)
+    {
+        return false;
+    }
     let is_aae = item
         .file_name
         .rsplit_once('.')
@@ -200,10 +216,15 @@ fn filtered_items<'a>(sess: &'a DeviceSession, ai_enabled: bool) -> Vec<&'a Medi
         && q.len() >= 2
         && sess.ai_search_query == q
         && !sess.ai_search_scores.is_empty();
+    let person_paths = sess
+        .selected_person_cluster_id
+        .map(|_| &sess.person_filter_paths);
     let mut list: Vec<&MediaItemInfo> = sess
         .items
         .iter()
-        .filter(|item| item_matches_filter(item, sess.filter, q, ai_active, &sess.ai_search_scores))
+        .filter(|item| {
+            item_matches_filter(item, sess.filter, q, ai_active, &sess.ai_search_scores, person_paths)
+        })
         .collect();
     if ai_active {
         let q_lower = q.to_ascii_lowercase();
@@ -258,10 +279,20 @@ impl DeviceSession {
             mock_source_dir,
             ai_indexed_count: 0,
             ai_total_count: 0,
+            ai_video_indexed_count: 0,
+            ai_video_total_count: 0,
+            ai_people_count: 0,
+            ai_index_done: 0,
+            ai_index_total: 0,
             ai_db_bytes: 0,
             ai_indexing: false,
+            ai_unindexed_dismissed: false,
+            ai_people: Vec::new(),
+            selected_person_cluster_id: None,
+            person_filter_paths: HashSet::new(),
             ai_search_query: String::new(),
             ai_search_scores: HashMap::new(),
+            ai_search_timestamps: HashMap::new(),
             ai_search_gen: 0,
         }
     }
@@ -280,8 +311,12 @@ impl DeviceSession {
                 mock_source_dir: self.mock_source_dir.clone(),
             });
             w.send(&WorkerCommand::AiStatus {
+                udid: udid.clone(),
+                backup_dir: Some(bdir.clone()),
+            });
+            w.send(&WorkerCommand::AiListPeople {
                 udid,
-                backup_dir: Some(bdir),
+                backup_dir: bdir,
             });
         }
     }
@@ -428,10 +463,13 @@ struct AppState {
     allow_wifi: bool,
     demo_mode: bool,
     ai_enabled: bool,
+    ai_faces_enabled: bool,
+    ai_videos_enabled: bool,
     ai_prompt_dismissed: bool,
     ai_ready: bool,
     ai_models_bytes: u64,
     ai_downloading: bool,
+    ai_download_fraction: f64,
     ai_download_detail: String,
     ai_control_worker: Option<WorkerHandle>,
 }
@@ -459,46 +497,41 @@ impl AppState {
     }
 }
 
-fn ai_pref_path() -> PathBuf {
+fn pref_path(name: &str) -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("iphone-backup")
-        .join("ai_enabled")
+        .join(name)
+}
+
+fn load_bool_pref(name: &str, default: bool) -> bool {
+    fs::read_to_string(pref_path(name))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(default)
+}
+
+fn save_bool_pref(name: &str, val: bool) {
+    let p = pref_path(name);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(p, if val { "1" } else { "0" });
 }
 
 fn load_ai_enabled() -> bool {
-    fs::read_to_string(ai_pref_path())
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+    load_bool_pref("ai_enabled", false)
 }
 
 fn save_ai_enabled(val: bool) {
-    let p = ai_pref_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(p, if val { "1" } else { "0" });
-}
-
-fn ai_dismissed_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("iphone-backup")
-        .join("ai_prompt_dismissed")
+    save_bool_pref("ai_enabled", val);
 }
 
 fn load_ai_dismissed() -> bool {
-    fs::read_to_string(ai_dismissed_path())
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+    load_bool_pref("ai_prompt_dismissed", false)
 }
 
 fn save_ai_dismissed(val: bool) {
-    let p = ai_dismissed_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(p, if val { "1" } else { "0" });
+    save_bool_pref("ai_prompt_dismissed", val);
 }
 
 fn worker_binary() -> PathBuf {
@@ -648,10 +681,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         allow_wifi: false,
         demo_mode,
         ai_enabled: load_ai_enabled(),
+        ai_faces_enabled: load_bool_pref("ai_faces_enabled", true),
+        ai_videos_enabled: load_bool_pref("ai_videos_enabled", true),
         ai_prompt_dismissed: load_ai_dismissed(),
         ai_ready: false,
         ai_models_bytes: 0,
         ai_downloading: false,
+        ai_download_fraction: 0.0,
         ai_download_detail: String::new(),
         ai_control_worker: None,
     }));
@@ -871,9 +907,23 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         .child(&no_folder_choose_btn)
         .build();
 
+    let search_empty_index_btn = gtk4::Button::builder()
+        .label("Index Photos Now")
+        .halign(gtk4::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .visible(false)
+        .build();
+    let search_empty_page = adw::StatusPage::builder()
+        .icon_name("system-search-symbolic")
+        .title("No Matches")
+        .description("Try different keywords or clear filters. AI search applies to backed-up files only.")
+        .child(&search_empty_index_btn)
+        .build();
+
     let stack = gtk4::Stack::builder().vexpand(true).build();
     stack.add_named(&empty_page, Some("empty"));
     stack.add_named(&no_folder_page, Some("no_folder"));
+    stack.add_named(&search_empty_page, Some("search_empty"));
     stack.add_named(&grid_scroll, Some("grid"));
     stack.add_named(&table_scroll, Some("table"));
 
@@ -957,10 +1007,81 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
     ai_prompt_bar.append(&ai_prompt_dismiss_btn);
     ai_prompt_bar.append(&ai_prompt_accept_btn);
 
+    let ai_work_bar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(8)
+        .visible(false)
+        .build();
+    let ai_work_label = gtk4::Label::builder()
+        .label("")
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption"])
+        .build();
+    let ai_work_progress = gtk4::ProgressBar::builder()
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .visible(false)
+        .build();
+    let ai_work_pause_btn = gtk4::Button::builder()
+        .label("Pause")
+        .visible(false)
+        .build();
+    let ai_work_start_btn = gtk4::Button::builder()
+        .label("Index Now")
+        .css_classes(["suggested-action"])
+        .visible(false)
+        .build();
+    let ai_work_dismiss_btn = gtk4::Button::builder()
+        .label("Dismiss")
+        .visible(false)
+        .build();
+    ai_work_bar.append(&gtk4::Image::from_icon_name("system-search-symbolic"));
+    ai_work_bar.append(&ai_work_label);
+    ai_work_bar.append(&ai_work_progress);
+    ai_work_bar.append(&ai_work_pause_btn);
+    ai_work_bar.append(&ai_work_start_btn);
+    ai_work_bar.append(&ai_work_dismiss_btn);
+
+    let people_bar = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_bottom(8)
+        .visible(false)
+        .build();
+    let people_list_model = gtk4::StringList::new(&["All People"]);
+    let people_dropdown = gtk4::DropDown::builder()
+        .model(&people_list_model)
+        .build();
+    let people_rename_btn = gtk4::Button::builder()
+        .label("Rename")
+        .visible(false)
+        .build();
+    let people_merge_btn = gtk4::Button::builder()
+        .label("Merge Into...")
+        .visible(false)
+        .build();
+    let people_hide_btn = gtk4::Button::builder()
+        .label("Hide")
+        .visible(false)
+        .build();
+    people_bar.append(&gtk4::Label::builder().label("People:").css_classes(["caption", "dim-label"]).build());
+    people_bar.append(&people_dropdown);
+    people_bar.append(&people_rename_btn);
+    people_bar.append(&people_merge_btn);
+    people_bar.append(&people_hide_btn);
+    let people_syncing = Rc::new(std::cell::Cell::new(false));
+
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     body.append(&subbar);
     body.append(&progress_bar);
     body.append(&ai_prompt_bar);
+    body.append(&ai_work_bar);
+    body.append(&people_bar);
     body.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     body.append(&main_split);
 
@@ -1046,6 +1167,21 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
         let ai_prompt_bar = ai_prompt_bar.clone();
         let ai_prompt_label = ai_prompt_label.clone();
         let ai_prompt_accept_btn = ai_prompt_accept_btn.clone();
+        let ai_work_bar = ai_work_bar.clone();
+        let ai_work_label = ai_work_label.clone();
+        let ai_work_progress = ai_work_progress.clone();
+        let ai_work_pause_btn = ai_work_pause_btn.clone();
+        let ai_work_start_btn = ai_work_start_btn.clone();
+        let ai_work_dismiss_btn = ai_work_dismiss_btn.clone();
+        let people_bar = people_bar.clone();
+        let people_list_model = people_list_model.clone();
+        let people_dropdown = people_dropdown.clone();
+        let people_rename_btn = people_rename_btn.clone();
+        let people_merge_btn = people_merge_btn.clone();
+        let people_hide_btn = people_hide_btn.clone();
+        let people_syncing = Rc::clone(&people_syncing);
+        let search_empty_page = search_empty_page.clone();
+        let search_empty_index_btn = search_empty_index_btn.clone();
 
         Rc::new(move || {
             let st = state.borrow();
@@ -1087,6 +1223,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 free_phone_btn.set_sensitive(false);
                 retry_failed_btn.set_visible(false);
                 backup_btn.set_sensitive(false);
+                ai_prompt_bar.set_visible(false);
+                ai_work_bar.set_visible(false);
+                people_bar.set_visible(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
@@ -1097,6 +1236,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 free_phone_btn.set_sensitive(false);
                 retry_failed_btn.set_visible(false);
                 backup_btn.set_sensitive(false);
+                ai_prompt_bar.set_visible(false);
+                ai_work_bar.set_visible(false);
+                people_bar.set_visible(false);
                 stack.set_visible_child_name("empty");
                 return;
             };
@@ -1123,6 +1265,8 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
 
             if !has_folder {
                 ai_prompt_bar.set_visible(false);
+                ai_work_bar.set_visible(false);
+                people_bar.set_visible(false);
                 title_widget.set_title(&sess.device.name);
                 title_widget.set_subtitle("No folder locked");
                 no_folder_page.set_title(&format!("Choose Backup Folder for {}", sess.device.name));
@@ -1144,11 +1288,86 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     ai_prompt_accept_btn.set_label("Enable AI Search");
                 } else {
                     ai_prompt_label.set_text(&format!(
-                        "This folder has an AI search index ({} photos). Download ~150 MB models to enable AI Search?",
+                        "This folder has an AI search index ({} photos). Download ~165 MB models to enable AI Search?",
                         sess.ai_indexed_count
                     ));
                     ai_prompt_accept_btn.set_label("Enable & Download");
                 }
+            }
+
+            let unindexed_photos = sess.ai_total_count.saturating_sub(sess.ai_indexed_count);
+            let unindexed_videos = if st.ai_videos_enabled {
+                sess.ai_video_total_count.saturating_sub(sess.ai_video_indexed_count)
+            } else {
+                0
+            };
+            let unindexed_total = unindexed_photos + unindexed_videos;
+            if st.ai_downloading {
+                ai_work_bar.set_visible(true);
+                let msg = if st.ai_download_detail.is_empty() {
+                    "Downloading AI models...".to_string()
+                } else {
+                    st.ai_download_detail.clone()
+                };
+                ai_work_label.set_text(&msg);
+                ai_work_progress.set_visible(true);
+                ai_work_progress.set_fraction(st.ai_download_fraction.clamp(0.0, 1.0));
+                ai_work_pause_btn.set_visible(false);
+                ai_work_start_btn.set_visible(false);
+                ai_work_dismiss_btn.set_visible(false);
+            } else if sess.ai_indexing {
+                ai_work_bar.set_visible(true);
+                let tot = sess.ai_index_total.max(1);
+                ai_work_label.set_text(&format!("AI Indexing {} / {} items...", sess.ai_index_done, sess.ai_index_total));
+                ai_work_progress.set_visible(true);
+                ai_work_progress.set_fraction((sess.ai_index_done as f64 / tot as f64).clamp(0.0, 1.0));
+                ai_work_pause_btn.set_visible(true);
+                ai_work_start_btn.set_visible(false);
+                ai_work_dismiss_btn.set_visible(false);
+            } else if st.ai_enabled && st.ai_ready && !sess.ai_unindexed_dismissed && unindexed_total > 0 {
+                ai_work_bar.set_visible(true);
+                ai_work_label.set_text(&format!(
+                    "{unindexed_total} backed-up item(s) ready for AI indexing"
+                ));
+                ai_work_progress.set_visible(false);
+                ai_work_pause_btn.set_visible(false);
+                ai_work_start_btn.set_visible(true);
+                ai_work_dismiss_btn.set_visible(true);
+            } else {
+                ai_work_bar.set_visible(false);
+            }
+
+            let show_people = st.ai_enabled && st.ai_faces_enabled && !sess.ai_people.is_empty();
+            people_bar.set_visible(show_people);
+            if show_people {
+                people_syncing.set(true);
+                let mut labels: Vec<String> = Vec::with_capacity(sess.ai_people.len() + 1);
+                labels.push("All People".to_string());
+                let mut sel_idx: u32 = 0;
+                for (i, p) in sess.ai_people.iter().enumerate() {
+                    labels.push(format!("{} ({})", p.name, p.photo_count));
+                    if sess.selected_person_cluster_id == Some(p.cluster_id) {
+                        sel_idx = (i + 1) as u32;
+                    }
+                }
+                let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let cur_n = people_list_model.n_items();
+                let needs_rebuild = cur_n as usize != refs.len()
+                    || (0..cur_n).any(|idx| {
+                        people_list_model
+                            .string(idx)
+                            .map(|s| s.as_str() != refs[idx as usize])
+                            .unwrap_or(true)
+                    });
+                if needs_rebuild {
+                    people_list_model.splice(0, cur_n, &refs);
+                }
+                people_dropdown.set_selected(sel_idx);
+                let has_sel = sess.selected_person_cluster_id.is_some();
+                people_rename_btn.set_visible(has_sel);
+                people_merge_btn.set_visible(has_sel && sess.ai_people.len() > 1);
+                people_hide_btn.set_visible(has_sel);
+                people_syncing.set(false);
             }
 
             let folder_name = st
@@ -1230,83 +1449,114 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 table_list.remove(&c);
             }
 
-            match sess.view_mode {
-                ViewMode::Grid => {
-                    stack.set_visible_child_name("grid");
-                    for item in &filtered {
-                        let tile = gtk4::Box::builder()
-                            .orientation(gtk4::Orientation::Vertical)
-                            .width_request(148)
-                            .height_request(148)
-                            .spacing(4)
-                            .css_classes(["card"])
-                            .overflow(gtk4::Overflow::Hidden)
-                            .build();
-                        let thumb_widget: gtk4::Widget =
+            let has_search_or_person = !sess.search_query.trim().is_empty()
+                || sess.selected_person_cluster_id.is_some();
+            if filtered.is_empty() && has_search_or_person {
+                if !st.ai_enabled {
+                    search_empty_page.set_title("No Filename Matches");
+                    search_empty_page.set_description(Some(
+                        "AI Search is Off. Turn on On-Device AI Search in Settings to search photos and videos by scene or object.",
+                    ));
+                    search_empty_index_btn.set_visible(false);
+                } else if !st.ai_ready {
+                    search_empty_page.set_title("Downloading AI Models...");
+                    search_empty_page.set_description(Some(
+                        "On-Device AI models are still downloading. Filename search remains active.",
+                    ));
+                    search_empty_index_btn.set_visible(false);
+                } else if sess.ai_indexed_count == 0 && sess.ai_video_indexed_count == 0 {
+                    search_empty_page.set_title("No AI Index Yet");
+                    search_empty_page.set_description(Some(
+                        "Photos and videos in this folder have not been indexed yet. Backed-up items only.",
+                    ));
+                    search_empty_index_btn.set_visible(true);
+                } else {
+                    search_empty_page.set_title("No Matches");
+                    search_empty_page.set_description(Some(
+                        "Try different keywords or clear filters. AI search applies to backed-up files only.",
+                    ));
+                    search_empty_index_btn.set_visible(false);
+                }
+                stack.set_visible_child_name("search_empty");
+            } else {
+                match sess.view_mode {
+                    ViewMode::Grid => {
+                        stack.set_visible_child_name("grid");
+                        for item in &filtered {
+                            let tile = gtk4::Box::builder()
+                                .orientation(gtk4::Orientation::Vertical)
+                                .width_request(148)
+                                .height_request(148)
+                                .spacing(4)
+                                .css_classes(["card"])
+                                .overflow(gtk4::Overflow::Hidden)
+                                .build();
+                            let thumb_widget: gtk4::Widget =
+                                if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
+                                    let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
+                                    pic.set_size_request(148, 118);
+                                    pic.set_content_fit(gtk4::ContentFit::Cover);
+                                    pic.set_can_shrink(true);
+                                    pic.upcast()
+                                } else {
+                                    gtk4::Image::builder()
+                                        .icon_name("image-x-generic-symbolic")
+                                        .pixel_size(48)
+                                        .height_request(118)
+                                        .build()
+                                        .upcast()
+                                };
+                            let badge_icon = match item.status {
+                                FileStatus::BackedUp => "emblem-ok-symbolic",
+                                FileStatus::Pending => "emblem-synchronizing-symbolic",
+                                FileStatus::Archived => "drive-harddisk-symbolic",
+                                FileStatus::Failed => "dialog-error-symbolic",
+                            };
+                            let badge = gtk4::Image::builder()
+                                .icon_name(badge_icon)
+                                .pixel_size(16)
+                                .halign(gtk4::Align::End)
+                                .valign(gtk4::Align::End)
+                                .margin_end(6)
+                                .margin_bottom(6)
+                                .build();
+                            let overlay = gtk4::Overlay::new();
+                            overlay.set_child(Some(&thumb_widget));
+                            overlay.add_overlay(&badge);
+                            tile.append(&overlay);
+                            tile.append(
+                                &gtk4::Label::builder()
+                                    .label(&item.file_name)
+                                    .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+                                    .css_classes(["caption"])
+                                    .build(),
+                            );
+                            flow_grid.insert(&tile, -1);
+                        }
+                    }
+                    ViewMode::Table => {
+                        stack.set_visible_child_name("table");
+                        for item in &filtered {
+                            let (status_str, badge_icon) = match item.status {
+                                FileStatus::BackedUp => ("Backed Up", "emblem-ok-symbolic"),
+                                FileStatus::Pending => ("Pending", "emblem-synchronizing-symbolic"),
+                                FileStatus::Archived => ("On Disk Only", "drive-harddisk-symbolic"),
+                                FileStatus::Failed => ("Failed", "dialog-error-symbolic"),
+                            };
+                            let row = adw::ActionRow::builder()
+                                .title(&item.file_name)
+                                .subtitle(format!("{} bytes • {status_str}", item.size))
+                                .build();
                             if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
                                 let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
-                                pic.set_size_request(148, 118);
-                                pic.set_content_fit(gtk4::ContentFit::Cover);
-                                pic.set_can_shrink(true);
-                                pic.upcast()
+                                pic.set_size_request(36, 36);
+                                row.add_prefix(&pic);
                             } else {
-                                gtk4::Image::builder()
-                                    .icon_name("image-x-generic-symbolic")
-                                    .pixel_size(48)
-                                    .height_request(118)
-                                    .build()
-                                    .upcast()
-                            };
-                        let badge_icon = match item.status {
-                            FileStatus::BackedUp => "emblem-ok-symbolic",
-                            FileStatus::Pending => "emblem-synchronizing-symbolic",
-                            FileStatus::Archived => "drive-harddisk-symbolic",
-                            FileStatus::Failed => "dialog-error-symbolic",
-                        };
-                        let badge = gtk4::Image::builder()
-                            .icon_name(badge_icon)
-                            .pixel_size(16)
-                            .halign(gtk4::Align::End)
-                            .valign(gtk4::Align::End)
-                            .margin_end(6)
-                            .margin_bottom(6)
-                            .build();
-                        let overlay = gtk4::Overlay::new();
-                        overlay.set_child(Some(&thumb_widget));
-                        overlay.add_overlay(&badge);
-                        tile.append(&overlay);
-                        tile.append(
-                            &gtk4::Label::builder()
-                                .label(&item.file_name)
-                                .ellipsize(gtk4::pango::EllipsizeMode::Middle)
-                                .css_classes(["caption"])
-                                .build(),
-                        );
-                        flow_grid.insert(&tile, -1);
-                    }
-                }
-                ViewMode::Table => {
-                    stack.set_visible_child_name("table");
-                    for item in &filtered {
-                        let (status_str, badge_icon) = match item.status {
-                            FileStatus::BackedUp => ("Backed Up", "emblem-ok-symbolic"),
-                            FileStatus::Pending => ("Pending", "emblem-synchronizing-symbolic"),
-                            FileStatus::Archived => ("On Disk Only", "drive-harddisk-symbolic"),
-                            FileStatus::Failed => ("Failed", "dialog-error-symbolic"),
-                        };
-                        let row = adw::ActionRow::builder()
-                            .title(&item.file_name)
-                            .subtitle(format!("{} bytes • {status_str}", item.size))
-                            .build();
-                        if let Some(tp) = sess.thumbnails.get(&item.remote_path) {
-                            let pic = gtk4::Picture::for_file(&gtk4::gio::File::for_path(tp));
-                            pic.set_size_request(36, 36);
-                            row.add_prefix(&pic);
-                        } else {
-                            row.add_prefix(&gtk4::Image::from_icon_name("image-x-generic-symbolic"));
+                                row.add_prefix(&gtk4::Image::from_icon_name("image-x-generic-symbolic"));
+                            }
+                            row.add_suffix(&gtk4::Image::from_icon_name(badge_icon));
+                            table_list.append(&row);
                         }
-                        row.add_suffix(&gtk4::Image::from_icon_name(badge_icon));
-                        table_list.append(&row);
                     }
                 }
             }
@@ -1314,7 +1564,15 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
             if let Some(sel) = &sess.selected_item {
                 inspector_box.set_visible(true);
                 insp_name.set_text(&sel.file_name);
-                insp_meta.set_text(&format!("{} bytes", sel.size));
+                let ts_note = sess
+                    .ai_search_timestamps
+                    .get(&sel.remote_path)
+                    .map(|ms| {
+                        let secs = ms / 1000;
+                        format!(" • match @ {:02}:{:02}", secs / 60, secs % 60)
+                    })
+                    .unwrap_or_default();
+                insp_meta.set_text(&format!("{} bytes{ts_note}", sel.size));
                 let full_path = st
                     .configs
                     .get(&thumb_udid)
@@ -1537,9 +1795,10 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                     s.search_query = text.clone();
                     s.ai_search_gen = s.ai_search_gen.wrapping_add(1);
                     let trimmed = text.trim();
-                    if !ai_on || trimmed.len() < 2 || s.ai_indexed_count == 0 {
+                    if !ai_on || trimmed.len() < 2 || (s.ai_indexed_count == 0 && s.ai_video_indexed_count == 0) {
                         s.ai_search_query.clear();
                         s.ai_search_scores.clear();
+                        s.ai_search_timestamps.clear();
                     } else {
                         schedule_args = Some((udid, s.ai_search_gen));
                     }
@@ -1560,7 +1819,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         && s.ai_search_gen == search_gen
                     {
                         let q = s.search_query.trim().to_string();
-                        if q.len() >= 2 && s.ai_indexed_count > 0 {
+                        if q.len() >= 2 && (s.ai_indexed_count > 0 || s.ai_video_indexed_count > 0) {
                             if let Some(w) = &mut s.worker {
                                 w.send(&WorkerCommand::AiSearch {
                                     udid: udid.clone(),
@@ -1735,6 +1994,245 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 }
             });
             dialog.present(Some(&win));
+        });
+    }
+
+    // Wire AI Work Bar + Search Empty CTA + People Bar
+    {
+        let start_ai_index = {
+            let st = Rc::clone(&state);
+            let ref_ui = Rc::clone(&refresh_ui);
+            move || {
+                {
+                    let mut st = st.borrow_mut();
+                    let faces = st.ai_faces_enabled;
+                    let videos = st.ai_videos_enabled;
+                    if let Some(u) = st.selected_udid.clone()
+                        && let Some(cfg) = st.configs.get(&u).cloned()
+                        && !cfg.backup_dir.as_os_str().is_empty()
+                        && let Some(s) = st.sessions.get_mut(&u)
+                    {
+                        s.ai_unindexed_dismissed = false;
+                        s.ai_indexing = true;
+                        if let Some(w) = &mut s.worker {
+                            w.send(&WorkerCommand::AiStartIndex {
+                                udid: u,
+                                backup_dir: cfg.backup_dir,
+                                index_faces: faces,
+                                index_videos: videos,
+                            });
+                        }
+                    }
+                }
+                ref_ui();
+            }
+        };
+        let s1 = start_ai_index.clone();
+        ai_work_start_btn.connect_clicked(move |_| s1());
+        search_empty_index_btn.connect_clicked(move |_| start_ai_index());
+    }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        ai_work_pause_btn.connect_clicked(move |_| {
+            {
+                let mut st = st.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.ai_indexing = false;
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiPauseIndex { udid: u });
+                    }
+                }
+            }
+            ref_ui();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        ai_work_dismiss_btn.connect_clicked(move |_| {
+            {
+                let mut st = st.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    s.ai_unindexed_dismissed = true;
+                }
+            }
+            ref_ui();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let syncing = Rc::clone(&people_syncing);
+        let ref_ui = Rc::clone(&refresh_ui);
+        people_dropdown.connect_selected_notify(move |dd| {
+            if syncing.get() {
+                return;
+            }
+            let sel_idx = dd.selected();
+            let mut need_refresh = false;
+            {
+                let mut st = st.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(cfg) = st.configs.get(&u).cloned()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                {
+                    if sel_idx == 0 {
+                        s.selected_person_cluster_id = None;
+                        s.person_filter_paths.clear();
+                        need_refresh = true;
+                    } else if let Some(person) = s.ai_people.get((sel_idx - 1) as usize).cloned() {
+                        s.selected_person_cluster_id = Some(person.cluster_id);
+                        s.person_filter_paths.clear();
+                        if let Some(w) = &mut s.worker {
+                            w.send(&WorkerCommand::AiPersonPhotos {
+                                udid: u,
+                                backup_dir: cfg.backup_dir,
+                                cluster_id: person.cluster_id,
+                            });
+                        }
+                        need_refresh = true;
+                    }
+                }
+            }
+            if need_refresh {
+                ref_ui();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        people_rename_btn.connect_clicked(move |_| {
+            let (udid, bdir, cid, cur_name) = {
+                let st = st.borrow();
+                let Some(u) = st.selected_udid.clone() else { return; };
+                let Some(cfg) = st.configs.get(&u) else { return; };
+                let Some(s) = st.sessions.get(&u) else { return; };
+                let Some(cid) = s.selected_person_cluster_id else { return; };
+                let cur = s.ai_people.iter().find(|p| p.cluster_id == cid).map(|p| p.name.clone()).unwrap_or_default();
+                (u, cfg.backup_dir.clone(), cid, cur)
+            };
+            let entry = gtk4::Entry::builder().text(&cur_name).placeholder_text("Person name").build();
+            let dialog = adw::AlertDialog::builder()
+                .heading("Rename Person")
+                .body("Enter a name for this person:")
+                .extra_child(&entry)
+                .default_response("save")
+                .close_response("cancel")
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("save", "Save");
+            dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+            let st_cb = Rc::clone(&st);
+            dialog.connect_response(None, move |_, resp| {
+                let name = entry.text().trim().to_string();
+                if resp == "save" && !name.is_empty() {
+                    let mut st = st_cb.borrow_mut();
+                    if let Some(s) = st.sessions.get_mut(&udid)
+                        && let Some(w) = &mut s.worker
+                    {
+                        w.send(&WorkerCommand::AiRenamePerson {
+                            udid: udid.clone(),
+                            backup_dir: bdir.clone(),
+                            cluster_id: cid,
+                            name,
+                        });
+                    }
+                }
+            });
+            dialog.present(Some(&win));
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win = window.clone();
+        people_merge_btn.connect_clicked(move |_| {
+            let (udid, bdir, cid, cur_name, targets) = {
+                let st = st.borrow();
+                let Some(u) = st.selected_udid.clone() else { return; };
+                let Some(cfg) = st.configs.get(&u) else { return; };
+                let Some(s) = st.sessions.get(&u) else { return; };
+                let Some(cid) = s.selected_person_cluster_id else { return; };
+                let cur = s.ai_people.iter().find(|p| p.cluster_id == cid).map(|p| p.name.clone()).unwrap_or_default();
+                let targets: Vec<(i64, String)> = s
+                    .ai_people
+                    .iter()
+                    .filter(|p| p.cluster_id != cid)
+                    .map(|p| (p.cluster_id, format!("{} ({})", p.name, p.photo_count)))
+                    .collect();
+                (u, cfg.backup_dir.clone(), cid, cur, targets)
+            };
+            if targets.is_empty() {
+                return;
+            }
+            let labels: Vec<&str> = targets.iter().map(|(_, s)| s.as_str()).collect();
+            let list = gtk4::StringList::new(&labels);
+            let dd = gtk4::DropDown::new(Some(list), gtk4::Expression::NONE);
+            let dialog = adw::AlertDialog::builder()
+                .heading(&format!("Merge {cur_name} Into"))
+                .body("Combine all face detections from this person into the selected person:")
+                .extra_child(&dd)
+                .default_response("merge")
+                .close_response("cancel")
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("merge", "Merge");
+            dialog.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
+            let st_cb = Rc::clone(&st);
+            dialog.connect_response(None, move |_, resp| {
+                if resp == "merge" {
+                    let idx = dd.selected() as usize;
+                    if let Some(&(target_id, _)) = targets.get(idx) {
+                        let mut st = st_cb.borrow_mut();
+                        if let Some(s) = st.sessions.get_mut(&udid) {
+                            s.selected_person_cluster_id = Some(target_id);
+                            if let Some(w) = &mut s.worker {
+                                w.send(&WorkerCommand::AiMergePeople {
+                                    udid: udid.clone(),
+                                    backup_dir: bdir.clone(),
+                                    source_cluster_id: cid,
+                                    target_cluster_id: target_id,
+                                });
+                                w.send(&WorkerCommand::AiPersonPhotos {
+                                    udid: udid.clone(),
+                                    backup_dir: bdir.clone(),
+                                    cluster_id: target_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            dialog.present(Some(&win));
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let ref_ui = Rc::clone(&refresh_ui);
+        people_hide_btn.connect_clicked(move |_| {
+            {
+                let mut st = st.borrow_mut();
+                if let Some(u) = st.selected_udid.clone()
+                    && let Some(cfg) = st.configs.get(&u).cloned()
+                    && let Some(s) = st.sessions.get_mut(&u)
+                    && let Some(cid) = s.selected_person_cluster_id.take()
+                {
+                    s.person_filter_paths.clear();
+                    if let Some(w) = &mut s.worker {
+                        w.send(&WorkerCommand::AiHidePerson {
+                            udid: u,
+                            backup_dir: cfg.backup_dir,
+                            cluster_id: cid,
+                            hidden: true,
+                        });
+                    }
+                }
+            }
+            ref_ui();
         });
     }
 
@@ -1968,6 +2466,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             models_bytes,
                             indexed_count,
                             total_count,
+                            video_indexed_count,
+                            video_total_count,
+                            people_count,
                             ai_db_bytes,
                             indexing,
                             ..
@@ -1975,9 +2476,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             st.ai_ready = *ready;
                             st.ai_models_bytes = *models_bytes;
                             st.ai_downloading = false;
+                            st.ai_download_fraction = 0.0;
                             if let Some(s) = st.sessions.get_mut(&udid) {
                                 s.ai_indexed_count = *indexed_count;
                                 s.ai_total_count = *total_count;
+                                s.ai_video_indexed_count = *video_indexed_count;
+                                s.ai_video_total_count = *video_total_count;
+                                s.ai_people_count = *people_count;
                                 s.ai_db_bytes = *ai_db_bytes;
                                 s.ai_indexing = *indexing;
                             }
@@ -1992,6 +2497,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             st.ai_downloading = true;
                             let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
                             let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                            st.ai_download_fraction = if *total_bytes > 0 {
+                                (*downloaded_bytes as f64 / *total_bytes as f64).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
                             st.ai_download_detail = format!("Downloading {file}: {dl_mb:.1} / {tot_mb:.1} MB");
                             continue;
                         }
@@ -2001,30 +2511,98 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             ..
                         } => {
                             st.ai_downloading = false;
+                            st.ai_download_fraction = 0.0;
                             st.ai_download_detail.clear();
                             st.ai_ready = *ready;
                             st.ai_models_bytes = *models_bytes;
+                            let bdir = st.configs.get(&udid).map(|c| c.backup_dir.clone());
+                            if let Some(s) = st.sessions.get_mut(&udid)
+                                && let Some(w) = &mut s.worker
+                            {
+                                w.send(&WorkerCommand::AiStatus {
+                                    udid: udid.clone(),
+                                    backup_dir: bdir.clone(),
+                                });
+                                if let Some(dir) = bdir {
+                                    w.send(&WorkerCommand::AiListPeople {
+                                        udid: udid.clone(),
+                                        backup_dir: dir,
+                                    });
+                                }
+                            }
                             continue;
                         }
                         WorkerEvent::AiIndexProgress { indexed, total, .. } => {
                             if let Some(s) = st.sessions.get_mut(&udid) {
                                 s.ai_indexing = true;
-                                s.ai_indexed_count = *indexed;
-                                s.ai_total_count = *total;
+                                s.ai_index_done = *indexed;
+                                s.ai_index_total = *total;
                             }
                             continue;
                         }
                         WorkerEvent::AiIndexComplete {
                             indexed,
                             total,
+                            video_indexed,
+                            video_total,
+                            people_count,
                             ai_db_bytes,
                             ..
                         } => {
+                            let bdir = st.configs.get(&udid).map(|c| c.backup_dir.clone());
                             if let Some(s) = st.sessions.get_mut(&udid) {
                                 s.ai_indexing = false;
                                 s.ai_indexed_count = *indexed;
                                 s.ai_total_count = *total;
+                                s.ai_video_indexed_count = *video_indexed;
+                                s.ai_video_total_count = *video_total;
+                                s.ai_people_count = *people_count;
+                                s.ai_index_done = *indexed + *video_indexed;
+                                s.ai_index_total = *total + *video_total;
                                 s.ai_db_bytes = *ai_db_bytes;
+                                if let Some(dir) = bdir
+                                    && let Some(w) = &mut s.worker
+                                {
+                                    w.send(&WorkerCommand::AiListPeople {
+                                        udid: udid.clone(),
+                                        backup_dir: dir,
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiPeopleList { people, .. } => {
+                            let bdir = st.configs.get(&udid).map(|c| c.backup_dir.clone());
+                            if let Some(s) = st.sessions.get_mut(&udid) {
+                                s.ai_people_count = people.len();
+                                if let Some(cid) = s.selected_person_cluster_id
+                                    && !people.iter().any(|p| p.cluster_id == cid)
+                                {
+                                    s.selected_person_cluster_id = None;
+                                    s.person_filter_paths.clear();
+                                } else if let Some(cid) = s.selected_person_cluster_id
+                                    && let Some(dir) = bdir
+                                    && let Some(w) = &mut s.worker
+                                {
+                                    w.send(&WorkerCommand::AiPersonPhotos {
+                                        udid: udid.clone(),
+                                        backup_dir: dir,
+                                        cluster_id: cid,
+                                    });
+                                }
+                                s.ai_people = people.clone();
+                            }
+                            continue;
+                        }
+                        WorkerEvent::AiPersonPhotos {
+                            cluster_id,
+                            remote_paths,
+                            ..
+                        } => {
+                            if let Some(s) = st.sessions.get_mut(&udid)
+                                && s.selected_person_cluster_id == Some(*cluster_id)
+                            {
+                                s.person_filter_paths = remote_paths.iter().cloned().collect();
                             }
                             continue;
                         }
@@ -2035,11 +2613,16 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                     .iter()
                                     .map(|m| (m.remote_path.clone(), m.score))
                                     .collect();
+                                s.ai_search_timestamps = matches
+                                    .iter()
+                                    .filter_map(|m| m.timestamp_ms.map(|ts| (m.remote_path.clone(), ts)))
+                                    .collect();
                             }
                             continue;
                         }
                         WorkerEvent::Error { .. } => {
                             st.ai_downloading = false;
+                            st.ai_download_fraction = 0.0;
                         }
                         _ => {}
                     }
@@ -2337,15 +2920,22 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         st.ai_ready = ready;
                         st.ai_models_bytes = models_bytes;
                         st.ai_downloading = false;
+                        st.ai_download_fraction = 0.0;
                     }
                     WorkerEvent::AiDownloadProgress { downloaded_bytes, total_bytes, file, .. } => {
                         st.ai_downloading = true;
                         let dl_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
                         let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                        st.ai_download_fraction = if total_bytes > 0 {
+                            (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         st.ai_download_detail = format!("Downloading {file}: {dl_mb:.1} / {tot_mb:.1} MB");
                     }
                     WorkerEvent::AiDownloadComplete { ready, models_bytes, .. } => {
                         st.ai_downloading = false;
+                        st.ai_download_fraction = 0.0;
                         st.ai_download_detail.clear();
                         st.ai_ready = ready;
                         st.ai_models_bytes = models_bytes;
@@ -2772,15 +3362,31 @@ fn open_settings_dialog(
 
     let ai_group = adw::PreferencesGroup::builder()
         .title("On-Device AI Search (Opt-In)")
-        .description("100% offline semantic photo search using MobileCLIP2-S0 (~150 MB download). Disable or remove models anytime to reclaim space.")
+        .description("100% offline semantic search, face clustering, and video keyframe indexing (~165 MB download). Disable or remove models anytime to reclaim space.")
         .build();
     let sw_ai = adw::SwitchRow::builder()
         .title("Enable On-Device AI Search")
         .active(state.borrow().ai_enabled)
         .build();
+    let sw_ai_faces = adw::SwitchRow::builder()
+        .title("Detect Faces & People")
+        .active(state.borrow().ai_faces_enabled)
+        .build();
+    let sw_ai_videos = adw::SwitchRow::builder()
+        .title("Index Video Keyframes")
+        .active(state.borrow().ai_videos_enabled)
+        .build();
     let ai_models_row = adw::ActionRow::builder()
         .title("Models & Runtime")
         .subtitle("Checking status...")
+        .build();
+    let ai_dl_progress = gtk4::ProgressBar::builder()
+        .show_text(false)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(4)
+        .margin_bottom(4)
+        .visible(false)
         .build();
     let ai_delete_models_btn = gtk4::Button::builder()
         .label("Delete Models")
@@ -2830,6 +3436,7 @@ fn open_settings_dialog(
                         s.ai_indexing = false;
                         s.ai_search_query.clear();
                         s.ai_search_scores.clear();
+                        s.ai_search_timestamps.clear();
                         if let Some(w) = &mut s.worker {
                             w.send(&WorkerCommand::AiPauseIndex { udid: u.clone() });
                         }
@@ -2837,6 +3444,32 @@ fn open_settings_dialog(
                 }
             }
             ref_ai();
+        });
+    }
+    {
+        let st_f = Rc::clone(&state);
+        let ref_f = Rc::clone(&refresh_ui);
+        sw_ai_faces.connect_active_notify(move |row| {
+            let val = row.is_active();
+            {
+                let mut st = st_f.borrow_mut();
+                st.ai_faces_enabled = val;
+                save_bool_pref("ai_faces_enabled", val);
+            }
+            ref_f();
+        });
+    }
+    {
+        let st_v = Rc::clone(&state);
+        let ref_v = Rc::clone(&refresh_ui);
+        sw_ai_videos.connect_active_notify(move |row| {
+            let val = row.is_active();
+            {
+                let mut st = st_v.borrow_mut();
+                st.ai_videos_enabled = val;
+                save_bool_pref("ai_videos_enabled", val);
+            }
+            ref_v();
         });
     }
     {
@@ -2853,11 +3486,15 @@ fn open_settings_dialog(
                 st.ai_ready = false;
                 st.ai_models_bytes = 0;
                 st.ai_downloading = false;
+                st.ai_download_fraction = 0.0;
                 st.ai_download_detail.clear();
                 for s in st.sessions.values_mut() {
                     s.ai_indexing = false;
                     s.ai_search_query.clear();
                     s.ai_search_scores.clear();
+                    s.ai_search_timestamps.clear();
+                    s.selected_person_cluster_id = None;
+                    s.person_filter_paths.clear();
                 }
                 st.send_ai_cmd(|udid, backup_dir| WorkerCommand::AiDeleteModels { udid, backup_dir });
             }
@@ -2869,6 +3506,8 @@ fn open_settings_dialog(
         let st_idx = Rc::clone(&state);
         ai_index_btn.connect_clicked(move |_| {
             let mut st = st_idx.borrow_mut();
+            let faces = st.ai_faces_enabled;
+            let videos = st.ai_videos_enabled;
             let Some(u) = st.selected_udid.clone() else { return; };
             let Some(cfg) = st.configs.get(&u).cloned() else { return; };
             if cfg.backup_dir.as_os_str().is_empty() {
@@ -2886,6 +3525,8 @@ fn open_settings_dialog(
                         w.send(&WorkerCommand::AiStartIndex {
                             udid: u,
                             backup_dir: cfg.backup_dir,
+                            index_faces: faces,
+                            index_videos: videos,
                         });
                     }
                 }
@@ -2904,9 +3545,15 @@ fn open_settings_dialog(
                     && let Some(s) = st.sessions.get_mut(&u)
                 {
                     s.ai_indexed_count = 0;
+                    s.ai_video_indexed_count = 0;
+                    s.ai_people_count = 0;
+                    s.ai_people.clear();
+                    s.selected_person_cluster_id = None;
+                    s.person_filter_paths.clear();
                     s.ai_db_bytes = 0;
                     s.ai_search_query.clear();
                     s.ai_search_scores.clear();
+                    s.ai_search_timestamps.clear();
                     if let Some(w) = &mut s.worker {
                         w.send(&WorkerCommand::AiClearIndex {
                             udid: u,
@@ -2920,7 +3567,10 @@ fn open_settings_dialog(
     }
 
     ai_group.add(&sw_ai);
+    ai_group.add(&sw_ai_faces);
+    ai_group.add(&sw_ai_videos);
     ai_group.add(&ai_models_row);
+    ai_group.add(&ai_dl_progress);
     ai_group.add(&ai_folder_row);
     general_page.add(&ai_group);
 
@@ -2932,6 +3582,7 @@ fn open_settings_dialog(
     {
         let st_poll = Rc::clone(&state);
         let m_row = ai_models_row.clone();
+        let dl_prog = ai_dl_progress.clone();
         let f_row = ai_folder_row.clone();
         let del_btn = ai_delete_models_btn.clone();
         let idx_btn = ai_index_btn.clone();
@@ -2945,10 +3596,15 @@ fn open_settings_dialog(
             let mb = st.ai_models_bytes as f64 / (1024.0 * 1024.0);
             if st.ai_downloading {
                 m_row.set_subtitle(&st.ai_download_detail);
-            } else if st.ai_ready {
-                m_row.set_subtitle(&format!("Downloaded ({mb:.1} MB)"));
+                dl_prog.set_visible(true);
+                dl_prog.set_fraction(st.ai_download_fraction.clamp(0.0, 1.0));
             } else {
-                m_row.set_subtitle("Not downloaded");
+                dl_prog.set_visible(false);
+                if st.ai_ready {
+                    m_row.set_subtitle(&format!("Downloaded ({mb:.1} MB)"));
+                } else {
+                    m_row.set_subtitle("Not downloaded");
+                }
             }
             del_btn.set_sensitive(st.ai_ready || st.ai_models_bytes > 0);
 
@@ -2964,12 +3620,19 @@ fn open_settings_dialog(
                     String::new()
                 };
                 f_row.set_subtitle(&format!(
-                    "{} / {} photos indexed{}",
-                    s.ai_indexed_count, s.ai_total_count, db_info
+                    "{} / {} photos • {} / {} videos • {} people{}",
+                    s.ai_indexed_count,
+                    s.ai_total_count,
+                    s.ai_video_indexed_count,
+                    s.ai_video_total_count,
+                    s.ai_people_count,
+                    db_info
                 ));
                 idx_btn.set_sensitive(st.ai_enabled && st.ai_ready);
                 idx_btn.set_label(if s.ai_indexing { "Pause Indexing" } else { "Index Photos Now" });
-                clr_btn.set_sensitive(s.ai_db_bytes > 0 || s.ai_indexed_count > 0);
+                clr_btn.set_sensitive(
+                    s.ai_db_bytes > 0 || s.ai_indexed_count > 0 || s.ai_video_indexed_count > 0,
+                );
             } else {
                 f_row.set_subtitle("Select or add a locked backup folder first");
                 idx_btn.set_sensitive(false);

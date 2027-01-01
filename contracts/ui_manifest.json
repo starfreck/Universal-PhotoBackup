@@ -16,7 +16,12 @@
     "ai_start_index",
     "ai_pause_index",
     "ai_clear_index",
-    "ai_search"
+    "ai_search",
+    "ai_list_people",
+    "ai_rename_person",
+    "ai_merge_people",
+    "ai_hide_person",
+    "ai_person_photos"
   ],
   "settings": [
     { "key": "backup_dir", "type": "path", "default": "", "description": "Dedicated locked folder per device UDID" },
@@ -27,7 +32,9 @@
     { "key": "date_prefix", "type": "bool", "default": false, "description": "Prefix filenames with YYYY-MM-DD_" },
     { "key": "organize_by_month", "type": "bool", "default": false, "description": "Organize newly backed-up files into YYYY/MM/ subfolders" },
     { "key": "allow_wifi", "type": "bool", "default": false, "description": "Discover paired iOS devices over local Wi-Fi via usbmuxd" },
-    { "key": "ai_enabled", "type": "bool", "default": false, "description": "Opt-in on-device MobileCLIP2-S0 semantic search stored in .uphotobackup/ai.db (full opt-out deletes index and downloaded models/runtime)" }
+    { "key": "ai_enabled", "type": "bool", "default": false, "description": "Opt-in on-device MobileCLIP2-S0 semantic search stored in .uphotobackup/ai.db (full opt-out deletes index and downloaded models/runtime)" },
+    { "key": "ai_faces_enabled", "type": "bool", "default": true, "description": "Detect faces (SCRFD-500M) and cluster people (MobileFaceNet) into .uphotobackup/ai.db during AI indexing" },
+    { "key": "ai_videos_enabled", "type": "bool", "default": true, "description": "Extract up to 8 keyframes per backed-up video and index with MobileCLIP2-S0 for semantic video search" }
   ],
   "filter_tabs": [
     { "id": "all", "label": "All", "excludes_aae": true },
@@ -44,6 +51,7 @@
     "backup_folder_list_management": "Users can remove/unlink any backup folder from the UI list (deleting no files on disk) and add existing locked backup folders (.uphotobackup/udid, or legacy .iphone-backup/udid which auto-migrates) back offline or online across all four UIs.",
     "external_drive_resilience": "Detect unmounted/unplugged external HDDs or SSDs via drive_disconnected without creating phantom folders on mountpoints, disable destructive/copy actions cleanly, and auto-rescan once mounted back.",
     "ai_prompt_on_indexed_folder": "When opening or scanning a folder containing .uphotobackup/ai.db on a machine where AI Search is OFF and not previously dismissed, display a non-blocking one-click prompt ([Enable & Download] / [No Thanks]) without auto-downloading.",
+    "ai_progress_and_empty_states": "Display live AI model download and indexing progress bars (with Pause) plus a one-click [Index Now] / [Dismiss] bar for unindexed backed-up items on the main window, Settings download ProgressBar, clear Search empty states (No Filename Matches / No AI Index Yet / No Matches), and People filter bar (Filter, Rename, Merge Into, Hide).",
     "nested_zip_import": "Import recursively walks nested folders and extracts .zip archives with BLAKE3 deduplication. Folder and .zip import prompt to keep source files (default) or delete verified originals after BLAKE3 verification (a .zip is deleted only if 100% of items succeed with 0 failures and no non-media/filtered files; clear error messages explain kept archives/failures, and live stage progress shows scanning, hashing, unzipping, and verification)."
   },
   "shortcuts": {

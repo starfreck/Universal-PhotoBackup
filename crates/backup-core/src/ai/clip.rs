@@ -42,14 +42,11 @@ fn ensure_ort_env(ai_dir: &Path) -> Result<&'static ort::environment::Environmen
         .ok_or_else(|| BackupError::Device("Failed storing ONNX Runtime env".into()))
 }
 
-fn build_session(
-    env: &ort::environment::Environment,
-    model_file: &Path,
-) -> Result<Session, BackupError> {
+pub(crate) fn build_cpu_session(ai_dir: &Path, model_file: &Path) -> Result<Session, BackupError> {
+    let env = ensure_ort_env(ai_dir)?;
     let builder = Session::builder(env)
         .map_err(|e| BackupError::Device(format!("ORT SessionBuilder failed: {e}")))?;
-    // FastViT/MobileCLIP2 FP32 activations can overflow FP16 CoreML EP to NaN;
-    // official ONNX Runtime CPU EP preserves exact FP32 numerical parity across all OSes.
+    // FastViT/MobileCLIP2 & ArcFace FP32 activations stay numerically identical across all OSes on CPU EP.
     let builder = builder
         .with_execution_providers([ort::ep::CPU::default().build()])
         .map_err(|e| BackupError::Device(format!("CPU EP config failed: {e}")))?;
@@ -72,9 +69,8 @@ pub struct MobileClipEngine {
 
 impl MobileClipEngine {
     pub fn load(ai_dir: &Path) -> Result<Self, BackupError> {
-        let env = ensure_ort_env(ai_dir)?;
-        let vision = build_session(env, &vision_model_path(ai_dir))?;
-        let text = build_session(env, &text_model_path(ai_dir))?;
+        let vision = build_cpu_session(ai_dir, &vision_model_path(ai_dir))?;
+        let text = build_cpu_session(ai_dir, &text_model_path(ai_dir))?;
         let tokenizer = tokenizers::from_file(tokenizer_path(ai_dir))
             .map_err(|e| BackupError::Device(format!("Failed loading CLIP tokenizer: {e}")))?;
 

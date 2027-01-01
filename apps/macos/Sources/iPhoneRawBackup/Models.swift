@@ -89,6 +89,18 @@ struct ConnectedDevice: Codable, Identifiable, Hashable {
     }
 }
 
+struct AiPersonInfo: Identifiable, Hashable {
+    let clusterId: Int64
+    var name: String
+    let photoCount: Int
+    let coverDestName: String?
+
+    var id: Int64 { clusterId }
+    var displayName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Person #\(clusterId)" : name
+    }
+}
+
 struct MediaItemInfo: Codable, Identifiable, Hashable {
     let remotePath: String
     let fileName: String
@@ -299,10 +311,22 @@ final class DeviceSession: ObservableObject {
     @Published var aiDownloadDetail: String = ""
     @Published var aiIndexedCount: Int = 0
     @Published var aiTotalCount: Int = 0
+    @Published var aiVideoIndexedCount: Int = 0
+    @Published var aiVideoTotalCount: Int = 0
+    @Published var aiIndexProgressDone: Int = 0
+    @Published var aiIndexProgressTotal: Int = 0
+    @Published var aiPeopleCount: Int = 0
+    @Published var aiPeople: [AiPersonInfo] = []
+    @Published var selectedPersonClusterId: Int64?
+    @Published var personFilterPaths: Set<String> = []
     @Published var aiDbBytes: UInt64 = 0
     @Published var aiIndexing: Bool = false
+    @Published var aiUnindexedDismissed: Bool = false
     @Published var aiSearchScores: [String: Double] = [:]
+    @Published var aiSearchTimestamps: [String: UInt64] = [:]
     @Published var aiSearchQuery: String = ""
+    @Published var renamingPerson: AiPersonInfo?
+    @Published var renamePersonDraft: String = ""
     var onAiGlobalEvent: (([String: Any]) -> Void)?
 
     var mockSourceDir: String?
@@ -352,7 +376,10 @@ final class DeviceSession: ObservableObject {
     func refreshAiStatus(cfg: DeviceConfig) {
         lastConfig = cfg
         var cmd: [String: Any] = ["type": "ai_status", "udid": device.udid]
-        if !cfg.backupDir.isEmpty { cmd["backup_dir"] = cfg.backupDir }
+        if !cfg.backupDir.isEmpty {
+            cmd["backup_dir"] = cfg.backupDir
+            worker?.send(["type": "ai_list_people", "udid": device.udid, "backup_dir": cfg.backupDir])
+        }
         worker?.send(cmd)
     }
 
@@ -376,14 +403,70 @@ final class DeviceSession: ObservableObject {
         clearAiSearch()
     }
 
-    func startAiIndex(cfg: DeviceConfig) {
+    func startAiIndex(cfg: DeviceConfig, indexFaces: Bool = true, indexVideos: Bool = true) {
         guard !cfg.backupDir.isEmpty else { return }
         lastConfig = cfg
         aiIndexing = true
+        aiUnindexedDismissed = false
+        aiIndexProgressDone = aiIndexedCount + (indexVideos ? aiVideoIndexedCount : 0)
+        aiIndexProgressTotal = max(1, aiTotalCount + (indexVideos ? aiVideoTotalCount : 0))
         worker?.send([
             "type": "ai_start_index",
             "udid": device.udid,
             "backup_dir": cfg.backupDir,
+            "index_faces": indexFaces,
+            "index_videos": indexVideos,
+        ])
+    }
+
+    func selectPerson(_ clusterId: Int64?, cfg: DeviceConfig) {
+        selectedPersonClusterId = clusterId
+        personFilterPaths = []
+        guard let clusterId, !cfg.backupDir.isEmpty else { return }
+        worker?.send([
+            "type": "ai_person_photos",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "cluster_id": clusterId,
+        ])
+    }
+
+    func renamePerson(clusterId: Int64, name: String, cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        worker?.send([
+            "type": "ai_rename_person",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "cluster_id": clusterId,
+            "name": name,
+        ])
+    }
+
+    func mergePeople(sourceClusterId: Int64, targetClusterId: Int64, cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty, sourceClusterId != targetClusterId else { return }
+        selectedPersonClusterId = targetClusterId
+        worker?.send([
+            "type": "ai_merge_people",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "source_cluster_id": sourceClusterId,
+            "target_cluster_id": targetClusterId,
+        ])
+        selectPerson(targetClusterId, cfg: cfg)
+    }
+
+    func hidePerson(clusterId: Int64, cfg: DeviceConfig) {
+        guard !cfg.backupDir.isEmpty else { return }
+        if selectedPersonClusterId == clusterId {
+            selectedPersonClusterId = nil
+            personFilterPaths = []
+        }
+        worker?.send([
+            "type": "ai_hide_person",
+            "udid": device.udid,
+            "backup_dir": cfg.backupDir,
+            "cluster_id": clusterId,
+            "hidden": true,
         ])
     }
 
@@ -400,6 +483,11 @@ final class DeviceSession: ObservableObject {
             "backup_dir": cfg.backupDir,
         ])
         aiIndexedCount = 0
+        aiVideoIndexedCount = 0
+        aiPeopleCount = 0
+        aiPeople = []
+        selectedPersonClusterId = nil
+        personFilterPaths = []
         aiDbBytes = 0
         clearAiSearch()
     }
@@ -409,14 +497,16 @@ final class DeviceSession: ObservableObject {
         aiSearchTask = nil
         aiSearchQuery = ""
         aiSearchScores = [:]
+        aiSearchTimestamps = [:]
     }
 
     func scheduleAiSearch(query: String, cfg: DeviceConfig) {
         aiSearchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, !cfg.backupDir.isEmpty, aiReady, aiIndexedCount > 0 else {
+        guard trimmed.count >= 2, !cfg.backupDir.isEmpty, aiReady, (aiIndexedCount + aiVideoIndexedCount) > 0 else {
             aiSearchQuery = ""
             aiSearchScores = [:]
+            aiSearchTimestamps = [:]
             return
         }
         aiSearchTask = Task { [weak self] in
@@ -864,6 +954,9 @@ final class DeviceSession: ObservableObject {
             self.aiModelsBytes = (event["models_bytes"] as? NSNumber)?.uint64Value ?? 0
             self.aiIndexedCount = event["indexed_count"] as? Int ?? 0
             self.aiTotalCount = event["total_count"] as? Int ?? 0
+            self.aiVideoIndexedCount = event["video_indexed_count"] as? Int ?? 0
+            self.aiVideoTotalCount = event["video_total_count"] as? Int ?? 0
+            self.aiPeopleCount = event["people_count"] as? Int ?? 0
             self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
             self.aiIndexing = event["indexing"] as? Bool ?? false
             self.aiDownloading = false
@@ -887,26 +980,58 @@ final class DeviceSession: ObservableObject {
             onAiGlobalEvent?(event)
         case "ai_index_progress":
             self.aiIndexing = true
-            self.aiIndexedCount = event["indexed"] as? Int ?? 0
-            self.aiTotalCount = event["total"] as? Int ?? 0
+            self.aiIndexProgressDone = event["indexed"] as? Int ?? 0
+            self.aiIndexProgressTotal = event["total"] as? Int ?? 0
         case "ai_index_complete":
             self.aiIndexing = false
             self.aiIndexedCount = event["indexed"] as? Int ?? 0
             self.aiTotalCount = event["total"] as? Int ?? 0
+            self.aiVideoIndexedCount = event["video_indexed"] as? Int ?? 0
+            self.aiVideoTotalCount = event["video_total"] as? Int ?? 0
+            self.aiPeopleCount = event["people_count"] as? Int ?? 0
+            self.aiIndexProgressDone = self.aiIndexedCount + self.aiVideoIndexedCount
+            self.aiIndexProgressTotal = self.aiTotalCount + self.aiVideoTotalCount
             self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
         case "ai_search_results":
             let q = event["query"] as? String ?? ""
             var map: [String: Double] = [:]
+            var tsMap: [String: UInt64] = [:]
             if let arr = event["matches"] as? [[String: Any]] {
                 for m in arr {
                     if let rp = m["remote_path"] as? String,
                        let score = (m["score"] as? NSNumber)?.doubleValue {
                         map[rp] = score
+                        if let ts = (m["timestamp_ms"] as? NSNumber)?.uint64Value {
+                            tsMap[rp] = ts
+                        }
                     }
                 }
             }
             self.aiSearchQuery = q
             self.aiSearchScores = map
+            self.aiSearchTimestamps = tsMap
+        case "ai_people_list":
+            var parsed: [AiPersonInfo] = []
+            if let arr = event["people"] as? [[String: Any]] {
+                for p in arr {
+                    if let cid = (p["cluster_id"] as? NSNumber)?.int64Value {
+                        parsed.append(AiPersonInfo(
+                            clusterId: cid,
+                            name: p["name"] as? String ?? "",
+                            photoCount: p["photo_count"] as? Int ?? 0,
+                            coverDestName: p["cover_dest_name"] as? String
+                        ))
+                    }
+                }
+            }
+            self.aiPeople = parsed
+            self.aiPeopleCount = parsed.count
+        case "ai_person_photos":
+            let cid = (event["cluster_id"] as? NSNumber)?.int64Value
+            if cid == self.selectedPersonClusterId,
+               let arr = event["remote_paths"] as? [String] {
+                self.personFilterPaths = Set(arr)
+            }
         case "error":
             self.aiDownloading = false
             self.aiIndexing = false
@@ -947,6 +1072,16 @@ final class AppStore: ObservableObject {
     @Published var aiPromptDismissed: Bool = UserDefaults.standard.bool(forKey: "ai_prompt_dismissed") {
         didSet {
             UserDefaults.standard.set(aiPromptDismissed, forKey: "ai_prompt_dismissed")
+        }
+    }
+    @Published var aiFacesEnabled: Bool = UserDefaults.standard.object(forKey: "ai_faces_enabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(aiFacesEnabled, forKey: "ai_faces_enabled")
+        }
+    }
+    @Published var aiVideosEnabled: Bool = UserDefaults.standard.object(forKey: "ai_videos_enabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(aiVideosEnabled, forKey: "ai_videos_enabled")
         }
     }
     @Published var aiReady: Bool = false

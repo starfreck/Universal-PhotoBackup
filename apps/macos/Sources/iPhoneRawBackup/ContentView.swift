@@ -207,6 +207,9 @@ struct DeviceDetailView: View {
             case .aae: item.isAae
             }
             guard matchesFilter else { return false }
+            if session.selectedPersonClusterId != nil && !session.personFilterPaths.contains(item.remotePath) {
+                return false
+            }
             if query.isEmpty { return true }
             if item.fileName.localizedCaseInsensitiveContains(query) { return true }
             return useAi && session.aiSearchScores[item.remotePath] != nil
@@ -221,6 +224,17 @@ struct DeviceDetailView: View {
             }
         }
         return matches
+    }
+
+    private var unindexedAiCount: Int {
+        let p = max(0, session.aiTotalCount - session.aiIndexedCount)
+        let v = store.aiVideosEnabled ? max(0, session.aiVideoTotalCount - session.aiVideoIndexedCount) : 0
+        return p + v
+    }
+
+    private func formatTimestampMs(_ ms: UInt64) -> String {
+        let secs = Int(ms / 1000)
+        return String(format: "%d:%02d", secs / 60, secs % 60)
     }
 
     var body: some View {
@@ -259,6 +273,32 @@ struct DeviceDetailView: View {
                             systemImage: session.device.symbolName,
                             description: Text("Click Scan to load photos from \(session.device.name).")
                         )
+                    } else if !session.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let qTrim = session.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) == 0 && !session.aiIndexing {
+                            ContentUnavailableView {
+                                Label("No AI Index Yet", systemImage: "sparkles")
+                            } description: {
+                                Text(store.aiReady
+                                    ? "Index your backed-up photos to search by scene, people, or objects."
+                                    : "Download AI models in Settings to enable semantic search.")
+                            } actions: {
+                                if store.aiReady {
+                                    Button("Index Photos Now") {
+                                        session.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                            }
+                        } else {
+                            ContentUnavailableView(
+                                "No Matches",
+                                systemImage: "magnifyingglass",
+                                description: Text(session.filter == .pending && store.aiEnabled
+                                    ? "No items match \"\(qTrim)\". AI search applies to backed-up or on-disk files only."
+                                    : "No photos or videos match \"\(qTrim)\".")
+                            )
+                        }
                     } else {
                         ContentUnavailableView(
                             "All Caught Up",
@@ -417,6 +457,141 @@ struct DeviceDetailView: View {
                     }
                 }
 
+                if store.aiEnabled && !session.aiPeople.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Button {
+                                session.selectPerson(nil, cfg: cfg)
+                            } label: {
+                                Label("All People", systemImage: "person.2")
+                                    .font(.caption.weight(session.selectedPersonClusterId == nil ? .semibold : .regular))
+                                    .foregroundStyle(session.selectedPersonClusterId == nil ? Color.white : Color.primary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(session.selectedPersonClusterId == nil ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
+                            }
+                            .buttonStyle(.plain)
+
+                            ForEach(session.aiPeople) { person in
+                                let active = session.selectedPersonClusterId == person.clusterId
+                                Button {
+                                    session.selectPerson(active ? nil : person.clusterId, cfg: cfg)
+                                } label: {
+                                    Text("\(person.displayName) (\(person.photoCount))")
+                                        .font(.caption.weight(active ? .semibold : .regular))
+                                        .foregroundStyle(active ? Color.white : Color.primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(active ? Color.accentColor : Color.secondary.opacity(0.18), in: .capsule)
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Rename...") {
+                                        session.renamePersonDraft = person.name
+                                        session.renamingPerson = person
+                                    }
+                                    if session.aiPeople.count > 1 {
+                                        Menu("Merge Into...") {
+                                            ForEach(session.aiPeople.filter { $0.clusterId != person.clusterId }) { target in
+                                                Button(target.displayName) {
+                                                    session.mergePeople(sourceClusterId: person.clusterId, targetClusterId: target.clusterId, cfg: cfg)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Button("Hide Person", role: .destructive) {
+                                        session.hidePerson(clusterId: person.clusterId, cfg: cfg)
+                                    }
+                                }
+                            }
+
+                            if let selId = session.selectedPersonClusterId,
+                               let selPerson = session.aiPeople.first(where: { $0.clusterId == selId }) {
+                                Button("Rename") {
+                                    session.renamePersonDraft = selPerson.name
+                                    session.renamingPerson = selPerson
+                                }
+                                .controlSize(.mini)
+                                if session.aiPeople.count > 1 {
+                                    Menu("Merge...") {
+                                        ForEach(session.aiPeople.filter { $0.clusterId != selId }) { target in
+                                            Button(target.displayName) {
+                                                session.mergePeople(sourceClusterId: selId, targetClusterId: target.clusterId, cfg: cfg)
+                                            }
+                                        }
+                                    }
+                                    .controlSize(.mini)
+                                }
+                                Button("Hide", role: .destructive) {
+                                    session.hidePerson(clusterId: selId, cfg: cfg)
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                    }
+                }
+
+                if store.aiDownloading || session.aiDownloading {
+                    let frac = store.aiDownloading ? store.aiDownloadProgress : session.aiDownloadProgress
+                    let msg = !store.aiDownloadDetail.isEmpty ? store.aiDownloadDetail : session.aiDownloadDetail
+                    HStack(spacing: 10) {
+                        ProgressView(value: frac)
+                            .tint(.accentColor)
+                        Text(msg.isEmpty ? "Downloading AI models..." : msg)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                } else if session.aiIndexing {
+                    let done = session.aiIndexProgressDone
+                    let tot = max(1, session.aiIndexProgressTotal)
+                    HStack(spacing: 10) {
+                        ProgressView(value: Double(done), total: Double(tot))
+                            .tint(.accentColor)
+                        Text("Indexing AI: \(done) / \(session.aiIndexProgressTotal)")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Button("Pause") {
+                            session.pauseAiIndex()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                } else if store.aiEnabled && (store.aiReady || session.aiReady) && !session.isDriveDisconnected && !session.aiUnindexedDismissed && unindexedAiCount > 0 {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(Color.accentColor)
+                        Text("\(unindexedAiCount) backed-up item(s) ready for AI indexing")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("Dismiss") {
+                            session.aiUnindexedDismissed = true
+                        }
+                        .controlSize(.small)
+                        Button("Index Now") {
+                            session.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color(nsColor: .windowBackgroundColor).opacity(0.92), in: RoundedRectangle(cornerRadius: 12))
+                    .background(.thickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.15), lineWidth: 1))
+                }
+
                 if !store.aiEnabled && !store.aiPromptDismissed && !store.aiDownloading && (session.aiIndexedCount > 0 || session.aiDbBytes > 0) {
                     HStack(spacing: 10) {
                         Image(systemName: "sparkles")
@@ -502,10 +677,27 @@ struct DeviceDetailView: View {
         .navigationSubtitle(URL(fileURLWithPath: cfg.backupDir).lastPathComponent)
         .searchable(
             text: $session.searchText,
-            prompt: store.aiEnabled && session.aiIndexedCount > 0
-                ? "Search photos or describe scene..."
+            prompt: store.aiEnabled && (session.aiIndexedCount + session.aiVideoIndexedCount) > 0
+                ? "Search photos, videos, or describe scene..."
                 : "Search photos & videos"
         )
+        .alert("Rename Person", isPresented: Binding(
+            get: { session.renamingPerson != nil },
+            set: { if !$0 { session.renamingPerson = nil } }
+        )) {
+            TextField("Name", text: $session.renamePersonDraft)
+            Button("Save") {
+                if let target = session.renamingPerson {
+                    session.renamePerson(clusterId: target.clusterId, name: session.renamePersonDraft, cfg: cfg)
+                    session.renamingPerson = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                session.renamingPerson = nil
+            }
+        } message: {
+            Text("Enter a name for this person.")
+        }
         .onChange(of: session.searchText) { _, newQuery in
             if store.aiEnabled {
                 session.scheduleAiSearch(query: newQuery, cfg: cfg)

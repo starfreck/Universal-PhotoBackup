@@ -52,15 +52,31 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(bool organizeByMonth READ organizeByMonth WRITE setOrganizeByMonth NOTIFY settingsChanged)
     Q_PROPERTY(bool allowWifi READ allowWifi WRITE setAllowWifi NOTIFY settingsChanged)
     Q_PROPERTY(bool aiEnabled READ aiEnabled WRITE setAiEnabled NOTIFY aiChanged)
+    Q_PROPERTY(bool aiFacesEnabled READ aiFacesEnabled WRITE setAiFacesEnabled NOTIFY aiChanged)
+    Q_PROPERTY(bool aiVideosEnabled READ aiVideosEnabled WRITE setAiVideosEnabled NOTIFY aiChanged)
     Q_PROPERTY(bool aiReady READ aiReady NOTIFY aiChanged)
     Q_PROPERTY(bool showAiPrompt READ showAiPrompt NOTIFY aiChanged)
     Q_PROPERTY(bool aiDownloading READ aiDownloading NOTIFY aiChanged)
+    Q_PROPERTY(double aiDownloadFraction READ aiDownloadFraction NOTIFY aiChanged)
+    Q_PROPERTY(QString aiDownloadDetail READ aiDownloadDetail NOTIFY aiChanged)
     Q_PROPERTY(bool aiIndexing READ aiIndexing NOTIFY aiChanged)
+    Q_PROPERTY(double aiIndexFraction READ aiIndexFraction NOTIFY aiChanged)
+    Q_PROPERTY(QString aiIndexProgressText READ aiIndexProgressText NOTIFY aiChanged)
+    Q_PROPERTY(int aiUnindexedCount READ aiUnindexedCount NOTIFY aiChanged)
+    Q_PROPERTY(bool showAiUnindexedBar READ showAiUnindexedBar NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasIndex READ aiHasIndex NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasModels READ aiHasModels NOTIFY aiChanged)
     Q_PROPERTY(int aiIndexedCount READ aiIndexedCount NOTIFY aiChanged)
     Q_PROPERTY(QString aiModelsText READ aiModelsText NOTIFY aiChanged)
     Q_PROPERTY(QString aiFolderText READ aiFolderText NOTIFY aiChanged)
+    Q_PROPERTY(QVariantList aiPeople READ aiPeople NOTIFY aiChanged)
+    Q_PROPERTY(QStringList aiPeopleOptions READ aiPeopleOptions NOTIFY aiChanged)
+    Q_PROPERTY(int selectedPersonClusterId READ selectedPersonClusterId NOTIFY aiChanged)
+    Q_PROPERTY(int selectedPersonIndex READ selectedPersonIndex NOTIFY aiChanged)
+    Q_PROPERTY(bool hasSearchOrPerson READ hasSearchOrPerson NOTIFY filterChanged)
+    Q_PROPERTY(QString emptySearchTitle READ emptySearchTitle NOTIFY aiChanged)
+    Q_PROPERTY(QString emptySearchSubtitle READ emptySearchSubtitle NOTIFY aiChanged)
+    Q_PROPERTY(bool emptySearchCanIndex READ emptySearchCanIndex NOTIFY aiChanged)
 
 public:
     explicit WorkerBridge(QObject* parent = nullptr) : QObject(parent) {
@@ -76,7 +92,7 @@ public:
         aiSearchTimer_.setInterval(220);
         connect(&aiSearchTimer_, &QTimer::timeout, this, [this]() {
             const QString q = searchText_.trimmed();
-            if (aiEnabled_ && aiReady_ && aiIndexedCount_ > 0 && q.size() >= 2
+            if (aiEnabled_ && aiReady_ && (aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0) && q.size() >= 2
                 && !activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
                 send({{"type", "ai_search"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"query", q}, {"limit", 200}});
             }
@@ -164,27 +180,90 @@ public:
     bool organizeByMonth() const { return organizeByMonth_; }
     bool allowWifi() const { return allowWifi_; }
     bool aiEnabled() const { return aiEnabled_; }
+    bool aiFacesEnabled() const { return aiFacesEnabled_; }
+    bool aiVideosEnabled() const { return aiVideosEnabled_; }
     bool aiReady() const { return aiReady_; }
     bool showAiPrompt() const {
         return !aiEnabled_ && !aiPromptDismissed_ && !aiDownloading_
             && (aiIndexedCount_ > 0 || aiDbBytes_ > 0);
     }
     bool aiDownloading() const { return aiDownloading_; }
+    double aiDownloadFraction() const { return aiDownloadFraction_; }
+    QString aiDownloadDetail() const {
+        return aiDownloadDetail_.isEmpty() ? QStringLiteral("Downloading AI models...") : aiDownloadDetail_;
+    }
     bool aiIndexing() const { return aiIndexing_; }
-    bool aiHasIndex() const { return aiDbBytes_ > 0 || aiIndexedCount_ > 0; }
+    double aiIndexFraction() const {
+        return aiIndexTotal_ > 0 ? qBound(0.0, double(aiIndexDone_) / double(aiIndexTotal_), 1.0) : 0.0;
+    }
+    QString aiIndexProgressText() const {
+        return QString("AI Indexing %1 / %2 items...").arg(aiIndexDone_).arg(aiIndexTotal_);
+    }
+    int aiUnindexedCount() const {
+        const int photos = qMax(0, aiTotalCount_ - aiIndexedCount_);
+        const int videos = aiVideosEnabled_ ? qMax(0, aiVideoTotalCount_ - aiVideoIndexedCount_) : 0;
+        return photos + videos;
+    }
+    bool showAiUnindexedBar() const {
+        return !activeUdid_.isEmpty() && !backupDir_.isEmpty()
+            && aiEnabled_ && aiReady_ && !aiDownloading_ && !aiIndexing_
+            && !aiUnindexedDismissed_ && aiUnindexedCount() > 0;
+    }
+    bool aiHasIndex() const { return aiDbBytes_ > 0 || aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0; }
     bool aiHasModels() const { return aiReady_ || aiModelsBytes_ > 0; }
     int aiIndexedCount() const { return aiIndexedCount_; }
+    QVariantList aiPeople() const { return aiPeople_; }
+    QStringList aiPeopleOptions() const {
+        QStringList out{QStringLiteral("All People")};
+        for (const auto& v : aiPeople_) {
+            const QVariantMap m = v.toMap();
+            out.append(QString("%1 (%2)").arg(m["name"].toString()).arg(m["photo_count"].toInt()));
+        }
+        return out;
+    }
+    int selectedPersonClusterId() const { return int(selectedPersonClusterId_); }
+    int selectedPersonIndex() const {
+        if (selectedPersonClusterId_ < 0) return 0;
+        for (int i = 0; i < aiPeople_.size(); ++i) {
+            if (aiPeople_[i].toMap()["cluster_id"].toLongLong() == selectedPersonClusterId_) return i + 1;
+        }
+        return 0;
+    }
+    bool hasSearchOrPerson() const {
+        return !searchText_.trimmed().isEmpty() || selectedPersonClusterId_ >= 0;
+    }
+    QString emptySearchTitle() const {
+        if (!aiEnabled_) return QStringLiteral("No Filename Matches");
+        if (!aiReady_) return QStringLiteral("Downloading AI Models...");
+        if (aiIndexedCount_ == 0 && aiVideoIndexedCount_ == 0) return QStringLiteral("No AI Index Yet");
+        return QStringLiteral("No Matches");
+    }
+    QString emptySearchSubtitle() const {
+        if (!aiEnabled_) return QStringLiteral("AI Search is Off. Turn on On-Device AI Search in Settings to search photos and videos by scene or object.");
+        if (!aiReady_) return QStringLiteral("On-Device AI models are still downloading. Filename search remains active.");
+        if (aiIndexedCount_ == 0 && aiVideoIndexedCount_ == 0) return QStringLiteral("Photos and videos in this folder have not been indexed yet. Backed-up items only.");
+        return QStringLiteral("Try different keywords or clear filters. AI search applies to backed-up files only.");
+    }
+    bool emptySearchCanIndex() const {
+        return aiEnabled_ && aiReady_ && aiIndexedCount_ == 0 && aiVideoIndexedCount_ == 0 && !aiIndexing_;
+    }
     QString aiModelsText() const {
         if (aiDownloading_) return aiDownloadDetail_.isEmpty() ? QStringLiteral("Downloading...") : aiDownloadDetail_;
         if (aiReady_) return QString("Models ready (%1 MB)").arg(aiModelsBytes_ / (1024.0 * 1024.0), 0, 'f', 1);
-        return QStringLiteral("Models not downloaded (~150 MB when enabled)");
+        return QStringLiteral("Models not downloaded (~165 MB when enabled)");
     }
     QString aiFolderText() const {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return QStringLiteral("Select or add a locked backup folder first");
-        if (aiDbBytes_ > 0) {
-            return QString("%1 / %2 photos (%3 MB index)").arg(aiIndexedCount_).arg(aiTotalCount_).arg(aiDbBytes_ / (1024.0 * 1024.0), 0, 'f', 1);
-        }
-        return QString("%1 / %2 photos indexed").arg(aiIndexedCount_).arg(aiTotalCount_);
+        const QString dbStr = aiDbBytes_ > 0
+            ? QString(" (%1 MB index)").arg(aiDbBytes_ / (1024.0 * 1024.0), 0, 'f', 1)
+            : QString();
+        return QString("%1 / %2 photos • %3 / %4 videos • %5 people%6")
+            .arg(aiIndexedCount_)
+            .arg(aiTotalCount_)
+            .arg(aiVideoIndexedCount_)
+            .arg(aiVideoTotalCount_)
+            .arg(aiPeopleCount_)
+            .arg(dbStr);
     }
 
     void setFilterMode(const QString& m) { filterMode_ = m; emit filterChanged(); rebuildFiltered(); }
@@ -192,10 +271,11 @@ public:
         searchText_ = q;
         emit filterChanged();
         const QString trimmed = q.trimmed();
-        if (!aiEnabled_ || !aiReady_ || aiIndexedCount_ == 0 || trimmed.size() < 2) {
+        if (!aiEnabled_ || !aiReady_ || (aiIndexedCount_ == 0 && aiVideoIndexedCount_ == 0) || trimmed.size() < 2) {
             aiSearchTimer_.stop();
             aiSearchQuery_.clear();
             aiSearchScores_.clear();
+            aiSearchTimestamps_.clear();
         } else {
             aiSearchTimer_.start();
         }
@@ -204,12 +284,13 @@ public:
 
     void setAiEnabled(bool v) {
         aiEnabled_ = v;
-        saveAiPref(v);
+        saveBoolPref("ai_enabled", v);
         if (v) {
             aiPromptDismissed_ = false;
-            saveAiDismissed(false);
+            saveBoolPref("ai_prompt_dismissed", false);
             if (!aiReady_) {
                 aiDownloading_ = true;
+                aiDownloadFraction_ = 0.0;
                 aiDownloadDetail_ = QStringLiteral("Starting download...");
                 QJsonObject cmd{{"type", "ai_download_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}};
                 if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
@@ -220,9 +301,20 @@ public:
             aiIndexing_ = false;
             aiSearchQuery_.clear();
             aiSearchScores_.clear();
+            aiSearchTimestamps_.clear();
             send({{"type", "ai_pause_index"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}});
             rebuildFiltered();
         }
+        emit aiChanged();
+    }
+    void setAiFacesEnabled(bool v) {
+        aiFacesEnabled_ = v;
+        saveBoolPref("ai_faces_enabled", v);
+        emit aiChanged();
+    }
+    void setAiVideosEnabled(bool v) {
+        aiVideosEnabled_ = v;
+        saveBoolPref("ai_videos_enabled", v);
         emit aiChanged();
     }
 
@@ -330,10 +422,26 @@ public:
         items_.clear();
         filteredItems_.clear();
         selectedItem_.clear();
+        aiPeople_.clear();
+        selectedPersonClusterId_ = -1;
+        personFilterPaths_.clear();
+        aiUnindexedDismissed_ = false;
+        aiSearchQuery_.clear();
+        aiSearchScores_.clear();
+        aiSearchTimestamps_.clear();
+        aiIndexedCount_ = 0;
+        aiTotalCount_ = 0;
+        aiVideoIndexedCount_ = 0;
+        aiVideoTotalCount_ = 0;
+        aiPeopleCount_ = 0;
+        aiDbBytes_ = 0;
+        aiIndexing_ = false;
         applyConfigFor(udid);
         emit itemsChanged();
         emit selectedItemChanged();
         emit settingsChanged();
+        emit filterChanged();
+        emit aiChanged();
         scan();
     }
 
@@ -450,6 +558,7 @@ public:
         emit settingsChanged();
         send({{"type", "scan"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"include_videos", includeVideos_}, {"include_aae", includeAae_}});
         send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+        send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
     }
 
     Q_INVOKABLE void refreshAiStatus() {
@@ -464,20 +573,111 @@ public:
             aiIndexing_ = false;
             send({{"type", "ai_pause_index"}, {"udid", activeUdid_}});
         } else {
+            aiUnindexedDismissed_ = false;
             aiIndexing_ = true;
-            send({{"type", "ai_start_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+            send({{"type", "ai_start_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"index_faces", aiFacesEnabled_}, {"index_videos", aiVideosEnabled_}});
         }
         emit aiChanged();
+    }
+
+    Q_INVOKABLE void startAiIndexNow() {
+        if (!aiIndexing_) toggleAiIndex();
+    }
+
+    Q_INVOKABLE void dismissAiUnindexedBar() {
+        aiUnindexedDismissed_ = true;
+        emit aiChanged();
+    }
+
+    Q_INVOKABLE void selectPersonAtIndex(int idx) {
+        if (idx <= 0 || idx - 1 >= aiPeople_.size()) {
+            selectedPersonClusterId_ = -1;
+            personFilterPaths_.clear();
+        } else {
+            const qint64 cid = aiPeople_[idx - 1].toMap()["cluster_id"].toLongLong();
+            selectedPersonClusterId_ = cid;
+            personFilterPaths_.clear();
+            if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+                send({{"type", "ai_person_photos"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}});
+            }
+        }
+        emit filterChanged();
+        emit aiChanged();
+        rebuildFiltered();
+    }
+
+    Q_INVOKABLE QString selectedPersonName() const {
+        for (const auto& v : aiPeople_) {
+            const QVariantMap m = v.toMap();
+            if (m["cluster_id"].toLongLong() == selectedPersonClusterId_) return m["name"].toString();
+        }
+        return QString();
+    }
+
+    Q_INVOKABLE void renameSelectedPerson(const QString& newName) {
+        const QString trimmed = newName.trimmed();
+        if (selectedPersonClusterId_ < 0 || trimmed.isEmpty() || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        send({{"type", "ai_rename_person"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", selectedPersonClusterId_}, {"name", trimmed}});
+    }
+
+    Q_INVOKABLE QStringList mergeTargetLabels() const {
+        QStringList out;
+        for (const auto& v : aiPeople_) {
+            const QVariantMap m = v.toMap();
+            if (m["cluster_id"].toLongLong() != selectedPersonClusterId_) {
+                out.append(QString("%1 (%2)").arg(m["name"].toString()).arg(m["photo_count"].toInt()));
+            }
+        }
+        return out;
+    }
+
+    Q_INVOKABLE void mergeSelectedPersonAt(int otherIdx) {
+        if (selectedPersonClusterId_ < 0 || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        int cur = 0;
+        for (const auto& v : aiPeople_) {
+            const QVariantMap m = v.toMap();
+            const qint64 tid = m["cluster_id"].toLongLong();
+            if (tid == selectedPersonClusterId_) continue;
+            if (cur == otherIdx) {
+                const qint64 src = selectedPersonClusterId_;
+                selectedPersonClusterId_ = tid;
+                personFilterPaths_.clear();
+                send({{"type", "ai_merge_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"source_cluster_id", src}, {"target_cluster_id", tid}});
+                send({{"type", "ai_person_photos"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", tid}});
+                emit aiChanged();
+                rebuildFiltered();
+                return;
+            }
+            cur++;
+        }
+    }
+
+    Q_INVOKABLE void hideSelectedPerson() {
+        if (selectedPersonClusterId_ < 0 || activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
+        const qint64 cid = selectedPersonClusterId_;
+        selectedPersonClusterId_ = -1;
+        personFilterPaths_.clear();
+        send({{"type", "ai_hide_person"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", cid}, {"hidden", true}});
+        emit filterChanged();
+        emit aiChanged();
+        rebuildFiltered();
     }
 
     Q_INVOKABLE void clearAiIndex() {
         if (activeUdid_.isEmpty() || backupDir_.isEmpty()) return;
         aiIndexedCount_ = 0;
+        aiVideoIndexedCount_ = 0;
+        aiPeopleCount_ = 0;
+        aiPeople_.clear();
+        selectedPersonClusterId_ = -1;
+        personFilterPaths_.clear();
         aiDbBytes_ = 0;
         aiSearchQuery_.clear();
         aiSearchScores_.clear();
+        aiSearchTimestamps_.clear();
         send({{"type", "ai_clear_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
         rebuildFiltered();
+        emit filterChanged();
         emit aiChanged();
     }
 
@@ -487,7 +687,7 @@ public:
 
     Q_INVOKABLE void dismissAiPrompt() {
         aiPromptDismissed_ = true;
-        saveAiDismissed(true);
+        saveBoolPref("ai_prompt_dismissed", true);
         emit aiChanged();
     }
 
@@ -497,16 +697,21 @@ public:
         aiReady_ = false;
         aiModelsBytes_ = 0;
         aiDownloading_ = false;
+        aiDownloadFraction_ = 0.0;
         aiDownloadDetail_.clear();
         aiIndexing_ = false;
         aiSearchQuery_.clear();
         aiSearchScores_.clear();
-        saveAiPref(false);
-        saveAiDismissed(true);
+        aiSearchTimestamps_.clear();
+        selectedPersonClusterId_ = -1;
+        personFilterPaths_.clear();
+        saveBoolPref("ai_enabled", false);
+        saveBoolPref("ai_prompt_dismissed", true);
         QJsonObject cmd{{"type", "ai_delete_models"}, {"udid", activeUdid_.isEmpty() ? QStringLiteral("global") : activeUdid_}};
         if (!backupDir_.isEmpty()) cmd["backup_dir"] = backupDir_;
         send(cmd);
         rebuildFiltered();
+        emit filterChanged();
         emit aiChanged();
     }
 
@@ -653,29 +858,24 @@ signals:
     void aiChanged();
 
 private:
-    static QString aiPrefPath() {
+    static QString prefPath(const QString& name) {
         QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
         QDir().mkpath(dir);
-        return dir + "/ai_enabled";
+        return dir + "/" + name;
     }
 
-    static void saveAiPref(bool enabled) {
-        QFile f(aiPrefPath());
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(enabled ? "1" : "0");
+    static bool loadBoolPref(const QString& name, bool defVal) {
+        QFile f(prefPath(name));
+        if (f.open(QIODevice::ReadOnly)) {
+            return QString::fromUtf8(f.readAll()).trimmed() == "1";
         }
+        return defVal;
     }
 
-    static QString aiDismissedPath() {
-        QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        QDir().mkpath(dir);
-        return dir + "/ai_prompt_dismissed";
-    }
-
-    static void saveAiDismissed(bool dismissed) {
-        QFile f(aiDismissedPath());
+    static void saveBoolPref(const QString& name, bool val) {
+        QFile f(prefPath(name));
         if (f.open(QIODevice::WriteOnly)) {
-            f.write(dismissed ? "1" : "0");
+            f.write(val ? "1" : "0");
         }
     }
 
@@ -695,14 +895,10 @@ private:
         if (f.open(QIODevice::ReadOnly)) {
             configs_ = QJsonDocument::fromJson(f.readAll()).object();
         }
-        QFile af(aiPrefPath());
-        if (af.open(QIODevice::ReadOnly)) {
-            aiEnabled_ = (QString::fromUtf8(af.readAll()).trimmed() == "1");
-        }
-        QFile df(aiDismissedPath());
-        if (df.open(QIODevice::ReadOnly)) {
-            aiPromptDismissed_ = (QString::fromUtf8(df.readAll()).trimmed() == "1");
-        }
+        aiEnabled_ = loadBoolPref("ai_enabled", false);
+        aiPromptDismissed_ = loadBoolPref("ai_prompt_dismissed", false);
+        aiFacesEnabled_ = loadBoolPref("ai_faces_enabled", true);
+        aiVideosEnabled_ = loadBoolPref("ai_videos_enabled", true);
     }
 
     void saveActiveConfig() {
@@ -790,12 +986,13 @@ private:
         filteredItems_.clear();
         const QString qTrim = searchText_.trimmed();
         const QString q = qTrim.toLower();
-        const bool useAi = aiEnabled_ && aiReady_ && aiIndexedCount_ > 0
+        const bool useAi = aiEnabled_ && aiReady_ && (aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0)
             && qTrim.size() >= 2 && aiSearchQuery_ == qTrim && !aiSearchScores_.isEmpty();
         for (const auto& v : items_) {
             QVariantMap m = v.toMap();
             const QString status = m["status"].toString();
             const QString rp = m["remote_path"].toString();
+            if (selectedPersonClusterId_ >= 0 && !personFilterPaths_.contains(rp)) continue;
             const bool isAae = m["file_name"].toString().endsWith(QStringLiteral(".aae"), Qt::CaseInsensitive);
             if (filterMode_ == "aae") {
                 if (!isAae) continue;
@@ -811,6 +1008,7 @@ private:
                 if (!nameHit && !aiHit) continue;
             }
             m["thumb_path"] = thumbs_.value(rp);
+            m["match_timestamp_ms"] = aiSearchTimestamps_.contains(rp) ? QVariant::fromValue(aiSearchTimestamps_.value(rp)) : QVariant(-1);
             filteredItems_.append(m);
         }
         if (useAi) {
@@ -1009,41 +1207,93 @@ private:
             aiModelsBytes_ = ev["models_bytes"].toDouble(0.0);
             aiIndexedCount_ = ev["indexed_count"].toInt(0);
             aiTotalCount_ = ev["total_count"].toInt(0);
+            aiVideoIndexedCount_ = ev["video_indexed_count"].toInt(0);
+            aiVideoTotalCount_ = ev["video_total_count"].toInt(0);
+            aiPeopleCount_ = ev["people_count"].toInt(0);
             aiDbBytes_ = ev["ai_db_bytes"].toDouble(0.0);
             aiIndexing_ = ev["indexing"].toBool(false);
             aiDownloading_ = false;
+            aiDownloadFraction_ = 0.0;
             emit aiChanged();
         } else if (type == "ai_download_progress") {
-            const double dl = ev["downloaded_bytes"].toDouble(0.0) / (1024.0 * 1024.0);
-            const double tot = ev["total_bytes"].toDouble(0.0) / (1024.0 * 1024.0);
+            const double rawDl = ev["downloaded_bytes"].toDouble(0.0);
+            const double rawTot = ev["total_bytes"].toDouble(0.0);
+            const double dl = rawDl / (1024.0 * 1024.0);
+            const double tot = rawTot / (1024.0 * 1024.0);
             const QString file = ev["file"].toString();
             aiDownloading_ = true;
+            aiDownloadFraction_ = rawTot > 0.0 ? qBound(0.0, rawDl / rawTot, 1.0) : 0.0;
             aiDownloadDetail_ = QString("Downloading %1: %2 / %3 MB").arg(file).arg(dl, 0, 'f', 1).arg(tot, 0, 'f', 1);
             emit aiChanged();
         } else if (type == "ai_download_complete") {
             aiDownloading_ = false;
+            aiDownloadFraction_ = 0.0;
             aiDownloadDetail_.clear();
             aiReady_ = ev["ready"].toBool(false);
             aiModelsBytes_ = ev["models_bytes"].toDouble(0.0);
+            if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+                send({{"type", "ai_status"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+                send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+            }
             emit aiChanged();
         } else if (type == "ai_index_progress") {
             aiIndexing_ = true;
-            aiIndexedCount_ = ev["indexed"].toInt(0);
-            aiTotalCount_ = ev["total"].toInt(0);
+            aiIndexDone_ = ev["indexed"].toInt(0);
+            aiIndexTotal_ = ev["total"].toInt(0);
             emit aiChanged();
         } else if (type == "ai_index_complete") {
             aiIndexing_ = false;
             aiIndexedCount_ = ev["indexed"].toInt(0);
             aiTotalCount_ = ev["total"].toInt(0);
+            aiVideoIndexedCount_ = ev["video_indexed"].toInt(0);
+            aiVideoTotalCount_ = ev["video_total"].toInt(0);
+            aiPeopleCount_ = ev["people_count"].toInt(0);
+            aiIndexDone_ = aiIndexedCount_ + aiVideoIndexedCount_;
+            aiIndexTotal_ = aiTotalCount_ + aiVideoTotalCount_;
             aiDbBytes_ = ev["ai_db_bytes"].toDouble(0.0);
+            if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+                send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
+            }
             emit aiChanged();
+        } else if (type == "ai_people_list") {
+            aiPeople_.clear();
+            bool stillExists = false;
+            for (const auto& v : ev["people"].toArray()) {
+                const QVariantMap m = v.toObject().toVariantMap();
+                if (m["cluster_id"].toLongLong() == selectedPersonClusterId_) stillExists = true;
+                aiPeople_.append(m);
+            }
+            aiPeopleCount_ = aiPeople_.size();
+            if (selectedPersonClusterId_ >= 0 && !stillExists) {
+                selectedPersonClusterId_ = -1;
+                personFilterPaths_.clear();
+                rebuildFiltered();
+                emit filterChanged();
+            } else if (selectedPersonClusterId_ >= 0 && !activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
+                send({{"type", "ai_person_photos"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"cluster_id", selectedPersonClusterId_}});
+            }
+            emit aiChanged();
+        } else if (type == "ai_person_photos") {
+            if (ev["cluster_id"].toInteger(-1) == selectedPersonClusterId_) {
+                personFilterPaths_.clear();
+                for (const auto& v : ev["remote_paths"].toArray()) {
+                    personFilterPaths_.insert(v.toString());
+                }
+                rebuildFiltered();
+            }
         } else if (type == "ai_search_results") {
             aiSearchScores_.clear();
+            aiSearchTimestamps_.clear();
             aiSearchQuery_ = ev["query"].toString();
             for (const auto& v : ev["matches"].toArray()) {
                 const QJsonObject m = v.toObject();
                 const QString rp = m["remote_path"].toString();
-                if (!rp.isEmpty()) aiSearchScores_[rp] = m["score"].toDouble(0.0);
+                if (!rp.isEmpty()) {
+                    aiSearchScores_[rp] = m["score"].toDouble(0.0);
+                    if (!m["timestamp_ms"].isNull()) {
+                        aiSearchTimestamps_[rp] = m["timestamp_ms"].toInteger(0);
+                    }
+                }
             }
             rebuildFiltered();
         } else if (type == "drive_disconnected") {
@@ -1114,17 +1364,30 @@ private:
     bool allowWifi_{false};
     QTimer aiSearchTimer_;
     bool aiEnabled_{false};
+    bool aiFacesEnabled_{true};
+    bool aiVideosEnabled_{true};
     bool aiPromptDismissed_{false};
     bool aiReady_{false};
     double aiModelsBytes_{0.0};
     bool aiDownloading_{false};
+    double aiDownloadFraction_{0.0};
     QString aiDownloadDetail_;
     int aiIndexedCount_{0};
     int aiTotalCount_{0};
+    int aiVideoIndexedCount_{0};
+    int aiVideoTotalCount_{0};
+    int aiPeopleCount_{0};
+    int aiIndexDone_{0};
+    int aiIndexTotal_{0};
     double aiDbBytes_{0.0};
     bool aiIndexing_{false};
+    bool aiUnindexedDismissed_{false};
+    QVariantList aiPeople_;
+    qint64 selectedPersonClusterId_{-1};
+    QSet<QString> personFilterPaths_;
     QString aiSearchQuery_;
     QHash<QString, double> aiSearchScores_;
+    QHash<QString, qint64> aiSearchTimestamps_;
 };
 
 int main(int argc, char** argv) {

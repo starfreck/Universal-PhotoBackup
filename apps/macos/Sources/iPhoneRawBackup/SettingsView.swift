@@ -170,12 +170,16 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Section("On-Device AI Search (Opt-In)") {
+            Section("On-Device AI Search & People (Opt-In)") {
                 Toggle("Enable On-Device AI Search", isOn: Binding(
                     get: { store.aiEnabled },
                     set: { store.setAiEnabled($0, activeUdid: activeSettingsUdid) }
                 ))
-                Text("100% offline semantic photo search using MobileCLIP2-S0 (~150 MB download). Turn off anytime or remove models below to reclaim all space.")
+                if store.aiEnabled {
+                    Toggle("Detect Faces & People", isOn: $store.aiFacesEnabled)
+                    Toggle("Index Video Keyframes", isOn: $store.aiVideosEnabled)
+                }
+                Text("100% offline semantic search, face clustering, and video keyframes (~165 MB download). Turn off anytime or remove models below to reclaim space.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -200,7 +204,9 @@ struct SettingsView: View {
                     let dbStr = sess.aiDbBytes > 0
                         ? " (\(ByteCountFormatter.string(fromByteCount: Int64(sess.aiDbBytes), countStyle: .file)))"
                         : ""
-                    LabeledContent("Folder AI Index", value: "\(sess.aiIndexedCount) / \(sess.aiTotalCount) photos\(dbStr)")
+                    let vidStr = sess.aiVideoTotalCount > 0 ? " • \(sess.aiVideoIndexedCount)/\(sess.aiVideoTotalCount) videos" : ""
+                    let pplStr = sess.aiPeopleCount > 0 ? " • \(sess.aiPeopleCount) people" : ""
+                    LabeledContent("Folder AI Index", value: "\(sess.aiIndexedCount)/\(sess.aiTotalCount) photos\(vidStr)\(pplStr)\(dbStr)")
 
                     HStack(spacing: 8) {
                         if store.aiEnabled && (store.aiReady || sess.aiReady) {
@@ -209,8 +215,8 @@ struct SettingsView: View {
                                     sess.pauseAiIndex()
                                 }
                             } else {
-                                Button("Index Photos Now") {
-                                    sess.startAiIndex(cfg: cfg)
+                                Button("Index Photos & Videos Now") {
+                                    sess.startAiIndex(cfg: cfg, indexFaces: store.aiFacesEnabled, indexVideos: store.aiVideosEnabled)
                                 }
                                 .buttonStyle(.borderedProminent)
                             }

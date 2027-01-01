@@ -106,10 +106,14 @@ pub enum WorkerCommand {
         #[serde(default)]
         backup_dir: Option<PathBuf>,
     },
-    /// Incrementally index unindexed backed-up photos into `.uphotobackup/ai.db`.
+    /// Incrementally index unindexed backed-up photos (and optional faces/videos) into `.uphotobackup/ai.db`.
     AiStartIndex {
         udid: String,
         backup_dir: PathBuf,
+        #[serde(default)]
+        index_faces: bool,
+        #[serde(default)]
+        index_videos: bool,
     },
     /// Pause active AI indexing and unload ONNX sessions from RAM.
     AiPauseIndex {
@@ -127,6 +131,38 @@ pub enum WorkerCommand {
         query: String,
         #[serde(default)]
         limit: Option<usize>,
+    },
+    /// List detected person clusters in `.uphotobackup/ai.db`.
+    AiListPeople {
+        udid: String,
+        backup_dir: PathBuf,
+    },
+    /// Rename a detected person cluster.
+    AiRenamePerson {
+        udid: String,
+        backup_dir: PathBuf,
+        cluster_id: i64,
+        name: String,
+    },
+    /// Merge one person cluster into another.
+    AiMergePeople {
+        udid: String,
+        backup_dir: PathBuf,
+        source_cluster_id: i64,
+        target_cluster_id: i64,
+    },
+    /// Hide or unhide a detected person cluster.
+    AiHidePerson {
+        udid: String,
+        backup_dir: PathBuf,
+        cluster_id: i64,
+        hidden: bool,
+    },
+    /// Return remote_paths belonging to one person cluster for Grid/Table filtering.
+    AiPersonPhotos {
+        udid: String,
+        backup_dir: PathBuf,
+        cluster_id: i64,
     },
     /// Cancel any in-flight scan or backup cleanly.
     Cancel,
@@ -161,6 +197,17 @@ pub struct AiSearchMatchDto {
     pub remote_path: String,
     pub dest_name: String,
     pub score: f32,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
+}
+
+/// Summary of one person cluster detected in `.uphotobackup/ai.db`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiPersonDto {
+    pub cluster_id: i64,
+    pub name: String,
+    pub photo_count: usize,
+    pub cover_dest_name: Option<String>,
 }
 
 /// Events streamed from a per-device worker process to the GPUI supervisor over stdout.
@@ -274,6 +321,12 @@ pub enum WorkerEvent {
         models_bytes: u64,
         indexed_count: usize,
         total_count: usize,
+        #[serde(default)]
+        video_indexed_count: usize,
+        #[serde(default)]
+        video_total_count: usize,
+        #[serde(default)]
+        people_count: usize,
         ai_db_bytes: u64,
         indexing: bool,
     },
@@ -297,6 +350,12 @@ pub enum WorkerEvent {
         udid: String,
         indexed: usize,
         total: usize,
+        #[serde(default)]
+        video_indexed: usize,
+        #[serde(default)]
+        video_total: usize,
+        #[serde(default)]
+        people_count: usize,
         failed: usize,
         cancelled: bool,
         ai_db_bytes: u64,
@@ -305,6 +364,15 @@ pub enum WorkerEvent {
         udid: String,
         query: String,
         matches: Vec<AiSearchMatchDto>,
+    },
+    AiPeopleList {
+        udid: String,
+        people: Vec<AiPersonDto>,
+    },
+    AiPersonPhotos {
+        udid: String,
+        cluster_id: i64,
+        remote_paths: Vec<String>,
     },
     Error {
         udid: String,
