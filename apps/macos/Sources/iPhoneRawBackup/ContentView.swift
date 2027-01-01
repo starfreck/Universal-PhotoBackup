@@ -521,6 +521,23 @@ struct DeviceDetailView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
+                } else if let notice = session.aiNoticeMessage {
+                    Divider()
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(notice)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") {
+                            session.aiNoticeMessage = nil
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
                 } else if store.aiEnabled && (store.aiReady || session.aiReady) && !session.isDriveDisconnected && !session.aiUnindexedDismissed && unindexedAiCount > 0 {
                     Divider()
                     HStack(spacing: 10) {

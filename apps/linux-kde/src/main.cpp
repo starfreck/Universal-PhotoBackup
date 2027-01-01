@@ -64,6 +64,7 @@ class WorkerBridge : public QObject {
     Q_PROPERTY(QString aiIndexProgressText READ aiIndexProgressText NOTIFY aiChanged)
     Q_PROPERTY(int aiUnindexedCount READ aiUnindexedCount NOTIFY aiChanged)
     Q_PROPERTY(bool showAiUnindexedBar READ showAiUnindexedBar NOTIFY aiChanged)
+    Q_PROPERTY(QString aiNoticeMessage READ aiNoticeMessage NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasIndex READ aiHasIndex NOTIFY aiChanged)
     Q_PROPERTY(bool aiHasModels READ aiHasModels NOTIFY aiChanged)
     Q_PROPERTY(int aiIndexedCount READ aiIndexedCount NOTIFY aiChanged)
@@ -212,8 +213,9 @@ public:
     bool showAiUnindexedBar() const {
         return !activeUdid_.isEmpty() && !backupDir_.isEmpty()
             && aiEnabled_ && aiReady_ && !aiDownloading_ && !aiIndexing_
-            && !aiUnindexedDismissed_ && aiUnindexedCount() > 0;
+            && aiNoticeMessage_.isEmpty() && !aiUnindexedDismissed_ && aiUnindexedCount() > 0;
     }
+    QString aiNoticeMessage() const { return aiNoticeMessage_; }
     bool aiHasIndex() const { return aiDbBytes_ > 0 || aiIndexedCount_ > 0 || aiVideoIndexedCount_ > 0; }
     bool aiHasModels() const { return aiReady_ || aiModelsBytes_ > 0; }
     int aiIndexedCount() const { return aiIndexedCount_; }
@@ -521,6 +523,7 @@ public:
         aiPeopleCount_ = 0;
         aiDbBytes_ = 0;
         aiIndexing_ = false;
+        aiNoticeMessage_.clear();
         applyConfigFor(udid);
         emit itemsChanged();
         emit selectedItemChanged();
@@ -659,6 +662,7 @@ public:
             send({{"type", "ai_pause_index"}, {"udid", activeUdid_}});
         } else {
             aiUnindexedDismissed_ = false;
+            aiNoticeMessage_.clear();
             aiIndexing_ = true;
             send({{"type", "ai_start_index"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}, {"index_faces", aiFacesEnabled_}, {"index_videos", aiVideosEnabled_}});
         }
@@ -671,6 +675,11 @@ public:
 
     Q_INVOKABLE void dismissAiUnindexedBar() {
         aiUnindexedDismissed_ = true;
+        emit aiChanged();
+    }
+
+    Q_INVOKABLE void dismissAiNotice() {
+        aiNoticeMessage_.clear();
         emit aiChanged();
     }
 
@@ -1452,6 +1461,24 @@ private:
             aiIndexDone_ = aiIndexedCount_ + aiVideoIndexedCount_;
             aiIndexTotal_ = aiTotalCount_ + aiVideoTotalCount_;
             aiDbBytes_ = ev["ai_db_bytes"].toDouble(0.0);
+            const int failed = ev["failed"].toInt(0);
+            const bool cancelled = ev["cancelled"].toBool(false);
+            if (!cancelled && failed > 0) {
+                aiUnindexedDismissed_ = true;
+                QStringList samples;
+                for (const auto& s : ev["failed_samples"].toArray()) {
+                    if (!s.toString().isEmpty()) samples.append(s.toString());
+                }
+                const QString detail = samples.isEmpty() ? QString() : QString(" (%1)").arg(samples.join(", "));
+                aiNoticeMessage_ = QString("AI indexing skipped %1 unreadable file(s)%2").arg(failed).arg(detail);
+                statusLine_ = aiNoticeMessage_;
+                emit statusChanged();
+            } else if (!cancelled && (aiIndexedCount_ < aiTotalCount_ || aiVideoIndexedCount_ < aiVideoTotalCount_)) {
+                aiUnindexedDismissed_ = true;
+                aiNoticeMessage_ = QStringLiteral("Some backed-up items could not be AI indexed.");
+                statusLine_ = aiNoticeMessage_;
+                emit statusChanged();
+            }
             if (!activeUdid_.isEmpty() && !backupDir_.isEmpty()) {
                 send({{"type", "ai_list_people"}, {"udid", activeUdid_}, {"backup_dir", backupDir_}});
             }
@@ -1531,10 +1558,12 @@ private:
             emit settingsChanged();
             emit statusChanged();
         } else if (type == "error") {
+            const bool wasAiBusy = aiDownloading_ || aiIndexing_;
             aiDownloading_ = false;
             aiIndexing_ = false;
-            emit aiChanged();
             const QString msg = ev["message"].toString();
+            if (wasAiBusy) aiNoticeMessage_ = QString("AI error: %1").arg(msg);
+            emit aiChanged();
             if (isImporting_) {
                 statusLine_ = QString("Warning: %1").arg(msg);
                 emit statusChanged();
@@ -1603,6 +1632,7 @@ private:
     double aiDbBytes_{0.0};
     bool aiIndexing_{false};
     bool aiUnindexedDismissed_{false};
+    QString aiNoticeMessage_;
     QVariantList aiPeople_;
     QString activeSection_{"photos"};
     QString peopleSearch_;

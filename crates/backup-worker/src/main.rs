@@ -872,6 +872,10 @@ async fn main() {
                 }
 
                 let Some(engine) = ai_engine.as_ref().map(Arc::clone) else {
+                    emit_event(&WorkerEvent::Error {
+                        udid,
+                        message: "AI CLIP model could not be initialized.".into(),
+                    });
                     continue;
                 };
                 let fe_opt = if index_faces {
@@ -910,6 +914,7 @@ async fn main() {
                                 video_total: summary.video_total,
                                 people_count: summary.people_count,
                                 failed: summary.failed,
+                                failed_samples: summary.failed_samples,
                                 cancelled: summary.cancelled,
                                 ai_db_bytes: ai_db_size_bytes(&backup_dir),
                             });
@@ -977,6 +982,10 @@ async fn main() {
                     }
                 }
                 let Some(engine) = ai_engine.as_ref().map(Arc::clone) else {
+                    emit_event(&WorkerEvent::Error {
+                        udid,
+                        message: "AI CLIP model could not be initialized.".into(),
+                    });
                     continue;
                 };
                 let max_hits = limit.unwrap_or(200).clamp(1, 1000);

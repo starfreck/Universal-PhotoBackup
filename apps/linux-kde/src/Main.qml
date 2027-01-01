@@ -218,16 +218,20 @@ Kirigami.ApplicationWindow {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 4
-                visible: bridge.aiDownloading || bridge.aiIndexing || bridge.showAiUnindexedBar
+                visible: bridge.aiDownloading || bridge.aiIndexing || bridge.aiNoticeMessage.length > 0 || bridge.showAiUnindexedBar
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Kirigami.Units.smallSpacing
-                    Kirigami.Icon { source: "system-search"; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
+                    Kirigami.Icon {
+                        source: bridge.aiNoticeMessage.length > 0 ? "dialog-warning" : "system-search"
+                        Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                    }
                     Controls.Label {
                         Layout.fillWidth: true
                         text: bridge.aiDownloading ? bridge.aiDownloadDetail
                             : (bridge.aiIndexing ? bridge.aiIndexProgressText
-                            : (bridge.aiUnindexedCount + " backed-up item(s) ready for AI indexing"))
+                            : (bridge.aiNoticeMessage.length > 0 ? bridge.aiNoticeMessage
+                            : (bridge.aiUnindexedCount + " backed-up item(s) ready for AI indexing")))
                         elide: Text.ElideMiddle
                     }
                     Controls.Button {
@@ -242,9 +246,9 @@ Kirigami.ApplicationWindow {
                         onClicked: bridge.startAiIndexNow()
                     }
                     Controls.Button {
-                        visible: bridge.showAiUnindexedBar
+                        visible: bridge.showAiUnindexedBar || bridge.aiNoticeMessage.length > 0
                         text: "Dismiss"
-                        onClicked: bridge.dismissAiUnindexedBar()
+                        onClicked: bridge.aiNoticeMessage.length > 0 ? bridge.dismissAiNotice() : bridge.dismissAiUnindexedBar()
                     }
                 }
                 Controls.ProgressBar {

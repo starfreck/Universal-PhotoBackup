@@ -13,7 +13,7 @@ use crate::index::BackupIndex;
 use crate::lock::{INDEX_DB_NAME, META_DIR_NAME};
 
 pub const AI_DB_NAME: &str = "ai.db";
-pub const AI_SCHEMA_VERSION: u32 = 2;
+pub const AI_SCHEMA_VERSION: u32 = 3;
 const FACE_CLUSTER_COSINE_THRESHOLD: f32 = 0.42;
 
 /// One semantic search result matched against `.uphotobackup/index.db`.
@@ -115,6 +115,16 @@ impl AiDatabase {
                 );",
             )?;
         }
+        if version < 3 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ai_skipped (
+                    blake3_hex TEXT PRIMARY KEY,
+                    rel_path   TEXT NOT NULL,
+                    reason     TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );",
+            )?;
+        }
         if version < AI_SCHEMA_VERSION {
             conn.execute_batch(&format!("PRAGMA user_version = {AI_SCHEMA_VERSION};"))?;
         }
@@ -140,6 +150,39 @@ impl AiDatabase {
             |row| row.get(0),
         )?;
         Ok(count.max(0) as usize)
+    }
+
+    pub fn skipped_hashes(&self) -> Result<HashSet<String>, BackupError> {
+        let mut stmt = self.conn.prepare("SELECT blake3_hex FROM ai_skipped")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_skipped(&mut self, items: &[(String, String, String)]) -> Result<(), BackupError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = unix_now();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ai_skipped (blake3_hex, rel_path, reason, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(blake3_hex) DO UPDATE SET
+                    rel_path   = excluded.rel_path,
+                    reason     = excluded.reason,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (hash, rel_path, reason) in items {
+                stmt.execute(params![hash, rel_path, reason, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn indexed_video_hashes(&self, model_id: &str) -> Result<HashSet<String>, BackupError> {
@@ -871,6 +914,14 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].name, "Alice");
         assert_eq!(merged[0].photo_count, 1);
+
+        // Recording a skipped corrupt image excludes it from folder_ai_counts total_photos.
+        assert_eq!(crate::ai::folder_ai_counts(tmp.path()).unwrap().total_photos, 2);
+        db.record_skipped(&[("hash_dog".into(), "IMG_0002.JPG".into(), "corrupt".into())]).unwrap();
+        assert!(db.skipped_hashes().unwrap().contains("hash_dog"));
+        let counts = crate::ai::folder_ai_counts(tmp.path()).unwrap();
+        assert_eq!(counts.total_photos, 1);
+        assert_eq!(counts.total_videos, 1);
 
         drop(db);
         assert!(delete_ai_db(tmp.path()).unwrap());

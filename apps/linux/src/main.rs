@@ -168,6 +168,7 @@ struct DeviceSession {
     ai_db_bytes: u64,
     ai_indexing: bool,
     ai_unindexed_dismissed: bool,
+    ai_notice_message: Option<String>,
     ai_people: Vec<AiPersonDto>,
     selected_person_cluster_id: Option<i64>,
     loading_person_cluster_id: Option<i64>,
@@ -335,6 +336,7 @@ impl DeviceSession {
             ai_db_bytes: 0,
             ai_indexing: false,
             ai_unindexed_dismissed: false,
+            ai_notice_message: None,
             ai_people: Vec::new(),
             selected_person_cluster_id: None,
             loading_person_cluster_id: None,
@@ -1474,6 +1476,13 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 ai_work_pause_btn.set_visible(true);
                 ai_work_start_btn.set_visible(false);
                 ai_work_dismiss_btn.set_visible(false);
+            } else if let Some(notice) = &sess.ai_notice_message {
+                ai_work_bar.set_visible(true);
+                ai_work_label.set_text(notice);
+                ai_work_progress.set_visible(false);
+                ai_work_pause_btn.set_visible(false);
+                ai_work_start_btn.set_visible(false);
+                ai_work_dismiss_btn.set_visible(true);
             } else if st.ai_enabled && st.ai_ready && !sess.ai_unindexed_dismissed && unindexed_total > 0 {
                 ai_work_bar.set_visible(true);
                 ai_work_label.set_text(&format!(
@@ -2250,6 +2259,7 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                         && let Some(s) = st.sessions.get_mut(&u)
                     {
                         s.ai_unindexed_dismissed = false;
+                        s.ai_notice_message = None;
                         s.ai_indexing = true;
                         if let Some(w) = &mut s.worker {
                             w.send(&WorkerCommand::AiStartIndex {
@@ -2296,7 +2306,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                 if let Some(u) = st.selected_udid.clone()
                     && let Some(s) = st.sessions.get_mut(&u)
                 {
-                    s.ai_unindexed_dismissed = true;
+                    if s.ai_notice_message.is_some() {
+                        s.ai_notice_message = None;
+                    } else {
+                        s.ai_unindexed_dismissed = true;
+                    }
                 }
             }
             ref_ui();
@@ -2994,6 +3008,9 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             video_indexed,
                             video_total,
                             people_count,
+                            failed,
+                            failed_samples,
+                            cancelled,
                             ai_db_bytes,
                             ..
                         } => {
@@ -3009,6 +3026,22 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                                 s.ai_index_total = *total + *video_total;
                                 s.ai_db_bytes = *ai_db_bytes;
                                 s.person_paths_cache.clear();
+                                if !*cancelled && *failed > 0 {
+                                    s.ai_unindexed_dismissed = true;
+                                    let detail = if failed_samples.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" ({})", failed_samples.join(", "))
+                                    };
+                                    let msg = format!("AI indexing skipped {failed} unreadable file(s){detail}");
+                                    s.ai_notice_message = Some(msg.clone());
+                                    s.status_line = msg;
+                                } else if !*cancelled && (*indexed < *total || *video_indexed < *video_total) {
+                                    s.ai_unindexed_dismissed = true;
+                                    let msg = "Some backed-up items could not be AI indexed.".to_string();
+                                    s.ai_notice_message = Some(msg.clone());
+                                    s.status_line = msg;
+                                }
                                 if let Some(dir) = bdir
                                     && let Some(w) = &mut s.worker
                                 {
@@ -3358,7 +3391,11 @@ fn build_ui(app: &adw::Application, demo_mode: bool) {
                             }
                         }
                         WorkerEvent::Error { message, .. } => {
+                            let was_ai = sess.ai_indexing;
                             sess.ai_indexing = false;
+                            if was_ai {
+                                sess.ai_notice_message = Some(format!("AI error: {message}"));
+                            }
                             if sess.is_importing {
                                 sess.status_line = format!("Warning: {message}");
                             } else {

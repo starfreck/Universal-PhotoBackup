@@ -387,6 +387,8 @@ pub enum WorkerEvent {
         #[serde(default)]
         people_count: usize,
         failed: usize,
+        #[serde(default)]
+        failed_samples: Vec<String>,
         cancelled: bool,
         ai_db_bytes: u64,
     },

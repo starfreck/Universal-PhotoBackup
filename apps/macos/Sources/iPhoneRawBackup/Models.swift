@@ -435,6 +435,7 @@ final class DeviceSession: ObservableObject {
     @Published var aiDbBytes: UInt64 = 0
     @Published var aiIndexing: Bool = false
     @Published var aiUnindexedDismissed: Bool = false
+    @Published var aiNoticeMessage: String?
     @Published var aiSearchScores: [String: Double] = [:]
     @Published var aiSearchTimestamps: [String: UInt64] = [:]
     @Published var aiSearchQuery: String = ""
@@ -529,6 +530,7 @@ final class DeviceSession: ObservableObject {
         lastConfig = cfg
         aiIndexing = true
         aiUnindexedDismissed = false
+        aiNoticeMessage = nil
         aiIndexProgressDone = aiIndexedCount + (indexVideos ? aiVideoIndexedCount : 0)
         aiIndexProgressTotal = max(1, aiTotalCount + (indexVideos ? aiVideoTotalCount : 0))
         worker?.send([
@@ -1467,6 +1469,21 @@ final class DeviceSession: ObservableObject {
             self.aiIndexProgressTotal = self.aiTotalCount + self.aiVideoTotalCount
             self.aiDbBytes = (event["ai_db_bytes"] as? NSNumber)?.uint64Value ?? 0
             self.personPathsCache.removeAll()
+            let failed = event["failed"] as? Int ?? 0
+            let cancelled = event["cancelled"] as? Bool ?? false
+            let samples = event["failed_samples"] as? [String] ?? []
+            if !cancelled && failed > 0 {
+                self.aiUnindexedDismissed = true
+                let detail = samples.isEmpty ? "" : " (\(samples.joined(separator: ", ")))"
+                let msg = "AI indexing skipped \(failed) unreadable file(s)\(detail)"
+                self.aiNoticeMessage = msg
+                self.statusLine = msg
+            } else if !cancelled && (self.aiIndexedCount < self.aiTotalCount || self.aiVideoIndexedCount < self.aiVideoTotalCount) {
+                self.aiUnindexedDismissed = true
+                let msg = "Some backed-up items could not be AI indexed."
+                self.aiNoticeMessage = msg
+                self.statusLine = msg
+            }
         case "ai_search_results":
             let q = event["query"] as? String ?? ""
             var map: [String: Double] = [:]
@@ -1532,10 +1549,15 @@ final class DeviceSession: ObservableObject {
                 }
             }
         case "error":
+            let wasAiBusy = self.aiDownloading || self.aiIndexing
             self.aiDownloading = false
             self.aiIndexing = false
             onAiGlobalEvent?(event)
             let msg = event["message"] as? String ?? "unknown"
+            if wasAiBusy {
+                self.aiNoticeMessage = "AI error: \(msg)"
+                self.statusLine = "AI error: \(msg)"
+            }
             if isImporting {
                 statusLine = "Warning: \(msg)"
             } else {

@@ -664,9 +664,12 @@ fn decode_local_image_max_dim(
         }
     }
 
-    if matches!(ext.as_str(), "heic" | "heif") {
+    if matches!(
+        ext.as_str(),
+        "heic" | "heif" | "jpg" | "jpeg" | "png" | "gif" | "tiff" | "tif" | "webp"
+    ) {
         let _ = fs::create_dir_all(scratch_dir);
-        let tmp_out = scratch_dir.join(format!("ai_heic_{:?}.jpg", std::thread::current().id()));
+        let tmp_out = scratch_dir.join(format!("ai_dec_{:?}.jpg", std::thread::current().id()));
         let ok = os_thumbnail_for_media_dim(local_path, &tmp_out, &ext, heic_max_dim);
         let decoded = if ok {
             fs::read(&tmp_out).ok().and_then(|bytes| {

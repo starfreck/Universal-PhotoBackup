@@ -172,6 +172,7 @@ public sealed partial class MainWindow : Window
     private ulong _aiDbBytes;
     private bool _aiIndexing;
     private bool _aiUnindexedDismissed;
+    private string? _aiNoticeMessage;
     private string _aiSearchQuery = "";
     private readonly Dictionary<string, double> _aiSearchScores = new();
     private readonly List<PersonCardView> _aiPeople = new();
@@ -835,6 +836,30 @@ public sealed partial class MainWindow : Window
             _aiVideoTotalCount = root.TryGetProperty("video_total", out var vtc) ? vtc.GetInt32() : 0;
             _aiPeopleCount = root.TryGetProperty("people_count", out var pc) ? pc.GetInt32() : 0;
             _aiDbBytes = root.TryGetProperty("ai_db_bytes", out var db) ? db.GetUInt64() : 0;
+            var failed = root.TryGetProperty("failed", out var fl) ? fl.GetInt32() : 0;
+            var cancelled = root.TryGetProperty("cancelled", out var cx) && cx.GetBoolean();
+            if (!cancelled && failed > 0)
+            {
+                _aiUnindexedDismissed = true;
+                var samples = new List<string>();
+                if (root.TryGetProperty("failed_samples", out var fsArr) && fsArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var s in fsArr.EnumerateArray())
+                    {
+                        var str = s.GetString();
+                        if (!string.IsNullOrEmpty(str)) samples.Add(str);
+                    }
+                }
+                var detail = samples.Count > 0 ? $" ({string.Join(", ", samples)})" : "";
+                _aiNoticeMessage = $"AI indexing skipped {failed} unreadable file(s){detail}";
+                StatusText.Text = _aiNoticeMessage;
+            }
+            else if (!cancelled && (_aiIndexedCount < _aiTotalCount || _aiVideoIndexedCount < _aiVideoTotalCount))
+            {
+                _aiUnindexedDismissed = true;
+                _aiNoticeMessage = "Some backed-up items could not be AI indexed.";
+                StatusText.Text = _aiNoticeMessage;
+            }
             _aiSettingsRefreshUi?.Invoke();
             UpdateAiPromptBanner();
         }
@@ -949,10 +974,16 @@ public sealed partial class MainWindow : Window
         }
         else if (type == "error")
         {
+            var wasAiBusy = _aiDownloading || _aiIndexing;
             _aiDownloading = false;
             _aiIndexing = false;
             _aiSettingsRefreshUi?.Invoke();
             var msg = root.GetProperty("message").GetString() ?? "Unknown error";
+            if (wasAiBusy)
+            {
+                _aiNoticeMessage = $"AI error: {msg}";
+                UpdateAiPromptBanner();
+            }
             if (_isImporting)
             {
                 StatusText.Text = $"Warning: {msg}";
@@ -1683,6 +1714,14 @@ public sealed partial class MainWindow : Window
             AiWorkActionBtn.Visibility = Visibility.Visible;
             AiWorkActionBtn.Content = "Pause";
         }
+        else if (!string.IsNullOrEmpty(_aiNoticeMessage))
+        {
+            AiWorkBar.Visibility = Visibility.Visible;
+            AiWorkLabel.Text = _aiNoticeMessage;
+            AiWorkProgress.Visibility = Visibility.Collapsed;
+            AiWorkDismissBtn.Visibility = Visibility.Visible;
+            AiWorkActionBtn.Visibility = Visibility.Collapsed;
+        }
         else if (_aiEnabled && _aiReady && !_isDriveDisconnected && !_aiUnindexedDismissed && unindexed > 0 && _activeUdid is not null && !string.IsNullOrEmpty(_backupDir))
         {
             AiWorkBar.Visibility = Visibility.Visible;
@@ -1700,7 +1739,10 @@ public sealed partial class MainWindow : Window
 
     private void OnAiWorkDismissClick(object sender, RoutedEventArgs e)
     {
-        _aiUnindexedDismissed = true;
+        if (!string.IsNullOrEmpty(_aiNoticeMessage))
+            _aiNoticeMessage = null;
+        else
+            _aiUnindexedDismissed = true;
         UpdateAiWorkBar();
     }
 
@@ -1717,6 +1759,7 @@ public sealed partial class MainWindow : Window
         {
             _aiIndexing = true;
             _aiUnindexedDismissed = false;
+            _aiNoticeMessage = null;
             _worker?.Send(new { type = "ai_start_index", udid = _activeUdid, backup_dir = _backupDir, index_faces = _aiFacesEnabled, index_videos = _aiVideosEnabled });
         }
         UpdateAiWorkBar();

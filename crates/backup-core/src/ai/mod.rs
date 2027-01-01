@@ -85,16 +85,19 @@ pub fn folder_ai_counts(backup_dir: &Path) -> Result<FolderAiCounts, BackupError
         });
     }
     let db = AiDatabase::open_path(&ai_db_path)?;
+    let skipped = db.skipped_hashes().unwrap_or_default();
+    let eff_photos = total_photos.saturating_sub(photo_hashes.intersection(&skipped).count());
+    let eff_videos = total_videos.saturating_sub(video_hashes.intersection(&skipped).count());
     Ok(FolderAiCounts {
-        indexed_photos: db.count_embeddings(MODEL_ID)?.min(total_photos),
-        total_photos,
-        indexed_videos: db.count_video_embeddings(MODEL_ID)?.min(total_videos),
-        total_videos,
+        indexed_photos: db.count_embeddings(MODEL_ID)?.min(eff_photos),
+        total_photos: eff_photos,
+        indexed_videos: db.count_video_embeddings(MODEL_ID)?.min(eff_videos),
+        total_videos: eff_videos,
         people_count: db.count_visible_people()?,
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AiIndexSummary {
     pub indexed: usize,
     pub total: usize,
@@ -102,6 +105,7 @@ pub struct AiIndexSummary {
     pub video_total: usize,
     pub people_count: usize,
     pub failed: usize,
+    pub failed_samples: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -127,6 +131,7 @@ where
             video_total: 0,
             people_count: 0,
             failed: 0,
+            failed_samples: Vec::new(),
             cancelled: false,
         });
     }
@@ -137,6 +142,7 @@ where
     let mut ai_db = AiDatabase::open_for_backup(backup_dir)?;
 
     let already_clip = ai_db.indexed_hashes(MODEL_ID)?;
+    let already_skipped = ai_db.skipped_hashes()?;
     let already_faces = if face_engine.is_some() {
         ai_db.scanned_face_hashes()?
     } else {
@@ -150,17 +156,21 @@ where
 
     struct PhotoJob {
         hash: String,
+        rel_path: String,
         path: PathBuf,
         need_clip: bool,
         need_faces: bool,
     }
 
     let mut photo_jobs: Vec<PhotoJob> = Vec::new();
-    let mut video_jobs: Vec<(String, PathBuf)> = Vec::new();
+    let mut video_jobs: Vec<(String, PathBuf, String)> = Vec::new();
     let mut seen_photo_hashes = HashSet::new();
     let mut seen_video_hashes = HashSet::new();
     let mut total_photos = 0usize;
     let mut total_videos = 0usize;
+    let mut failed = 0usize;
+    let mut failed_samples: Vec<String> = Vec::new();
+    let mut new_skipped: Vec<(String, String, String)> = Vec::new();
 
     for (remote_path, info) in known {
         let rel_norm = info.dest_name.replace('\\', "/");
@@ -168,16 +178,27 @@ where
             if !seen_photo_hashes.insert(info.blake3_hex.clone()) {
                 continue;
             }
+            if already_skipped.contains(&info.blake3_hex) {
+                continue;
+            }
             total_photos += 1;
             let need_clip = !already_clip.contains(&info.blake3_hex);
             let need_faces = face_engine.is_some() && !already_faces.contains(&info.blake3_hex);
-            if (need_clip || need_faces) && existing_files.contains(&rel_norm) {
-                photo_jobs.push(PhotoJob {
-                    hash: info.blake3_hex,
-                    path: backup_dir.join(&info.dest_name),
-                    need_clip,
-                    need_faces,
-                });
+            if need_clip || need_faces {
+                if existing_files.contains(&rel_norm) {
+                    photo_jobs.push(PhotoJob {
+                        hash: info.blake3_hex,
+                        rel_path: rel_norm,
+                        path: backup_dir.join(&info.dest_name),
+                        need_clip,
+                        need_faces,
+                    });
+                } else {
+                    failed += 1;
+                    if failed_samples.len() < 5 {
+                        failed_samples.push(format!("{rel_norm}: missing on disk"));
+                    }
+                }
             }
         } else if index_videos
             && (is_indexable_video_ext(&remote_path) || is_indexable_video_ext(&info.dest_name))
@@ -185,9 +206,19 @@ where
             if !seen_video_hashes.insert(info.blake3_hex.clone()) {
                 continue;
             }
+            if already_skipped.contains(&info.blake3_hex) {
+                continue;
+            }
             total_videos += 1;
-            if !already_videos.contains(&info.blake3_hex) && existing_files.contains(&rel_norm) {
-                video_jobs.push((info.blake3_hex, backup_dir.join(&info.dest_name)));
+            if !already_videos.contains(&info.blake3_hex) {
+                if existing_files.contains(&rel_norm) {
+                    video_jobs.push((info.blake3_hex, backup_dir.join(&info.dest_name), rel_norm));
+                } else {
+                    failed += 1;
+                    if failed_samples.len() < 5 {
+                        failed_samples.push(format!("{rel_norm}: missing on disk"));
+                    }
+                }
             }
         }
     }
@@ -197,7 +228,6 @@ where
     on_progress(done_units, total_units);
 
     let scratch_dir = ai_cache_dir();
-    let mut failed = 0usize;
     let mut cancelled = false;
     let mut pending_clip_batch: Vec<(String, Vec<f32>)> = Vec::with_capacity(8);
 
@@ -223,6 +253,14 @@ where
                 }
                 let Some(img) = decoded else {
                     failed += 1;
+                    new_skipped.push((
+                        job.hash,
+                        job.rel_path.clone(),
+                        "unreadable or corrupt image".to_string(),
+                    ));
+                    if failed_samples.len() < 5 {
+                        failed_samples.push(format!("{}: unreadable or corrupt image", job.rel_path));
+                    }
                     done_units += 1;
                     continue;
                 };
@@ -236,8 +274,11 @@ where
                                 pending_clip_batch.clear();
                             }
                         }
-                        Err(_) => {
+                        Err(err) => {
                             failed += 1;
+                            if failed_samples.len() < 5 {
+                                failed_samples.push(format!("{}: {err}", job.rel_path));
+                            }
                         }
                     }
                 }
@@ -263,7 +304,7 @@ where
 
     if !cancelled && index_videos && !video_jobs.is_empty() {
         let scratch = ai_cache_dir();
-        for (hash, vpath) in video_jobs {
+        for (hash, vpath, rel_path) in video_jobs {
             if *cancel.borrow() {
                 cancelled = true;
                 break;
@@ -271,6 +312,14 @@ where
             let frames = extract_video_keyframes(&vpath, &scratch);
             if frames.is_empty() {
                 failed += 1;
+                new_skipped.push((
+                    hash,
+                    rel_path.clone(),
+                    "unreadable video or no keyframes".to_string(),
+                ));
+                if failed_samples.len() < 5 {
+                    failed_samples.push(format!("{rel_path}: unreadable video"));
+                }
                 done_units += 1;
                 continue;
             }
@@ -292,6 +341,17 @@ where
         }
     }
 
+    if !new_skipped.is_empty() {
+        ai_db.record_skipped(&new_skipped)?;
+        for (h, _, _) in &new_skipped {
+            if seen_photo_hashes.contains(h) {
+                total_photos = total_photos.saturating_sub(1);
+            } else if seen_video_hashes.contains(h) {
+                total_videos = total_videos.saturating_sub(1);
+            }
+        }
+    }
+
     if *cancel.borrow() {
         cancelled = true;
     }
@@ -308,6 +368,7 @@ where
         video_total: total_videos,
         people_count,
         failed,
+        failed_samples,
         cancelled,
     })
 }
