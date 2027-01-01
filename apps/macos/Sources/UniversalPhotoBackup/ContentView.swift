@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ImageIO
 import UniformTypeIdentifiers
 @preconcurrency import QuickLookUI
 
@@ -1175,6 +1176,16 @@ struct DeviceDetailView: View {
                                 Button("Cancel", role: .cancel) {}
                             }
                         }
+
+                        Divider()
+                            .padding(.vertical, 4)
+
+                        InspectorMetadataSection(item: item, fileURL: fullURL)
+                    } else {
+                        Divider()
+                            .padding(.vertical, 4)
+
+                        InspectorMetadataSection(item: item, fileURL: nil)
                     }
                     Spacer()
                 }
@@ -1648,4 +1659,88 @@ private func isErrorStatusLine(_ line: String) -> Bool {
         || line.hasPrefix("AI indexing skipped")
         || line.hasPrefix("Warning:")
         || line.contains("failed")
+}
+
+private struct InspectorMetadataSection: View {
+    let item: MediaItemInfo
+    let fileURL: URL?
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .short
+        return df
+    }()
+
+    private var rows: [(String, String)] {
+        var list: [(String, String)] = []
+        if item.mtimeSecs > 0 {
+            let d = Date(timeIntervalSince1970: TimeInterval(item.mtimeSecs))
+            list.append(("Date", Self.dateFormatter.string(from: d)))
+        }
+        let ext = URL(fileURLWithPath: item.fileName).pathExtension.uppercased()
+        if !ext.isEmpty {
+            list.append(("Type", ext))
+        }
+        list.append(("Size", ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file)))
+        if let loc = item.location, !loc.isEmpty {
+            list.append(("Location", loc))
+        }
+        if let url = fileURL,
+           let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
+               let orig = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+                   ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String) {
+                list.append(("EXIF Date", orig))
+            } else {
+                list.append(("EXIF Date", "None"))
+            }
+            if let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int {
+                list.append(("Dimensions", "\(w) × \(h)"))
+            }
+            if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                let make = (tiff[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+                let model = (tiff[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+                let cam = [make, model].filter { !$0.isEmpty }.joined(separator: " ")
+                if !cam.isEmpty {
+                    list.append(("Camera", cam))
+                }
+            }
+            if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+               let lat = gps[kCGImagePropertyGPSLatitude] as? Double,
+               let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
+                let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String) == "S" ? -lat : lat
+                let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String) == "W" ? -lon : lon
+                list.append(("GPS", String(format: "%.4f, %.4f", latRef, lonRef)))
+            }
+        }
+        if let dest = item.destName, !dest.isEmpty {
+            list.append(("Path", dest))
+        }
+        return list
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Metadata")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(rows, id: \.0) { label, value in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 68, alignment: .leading)
+                    Text(value)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
